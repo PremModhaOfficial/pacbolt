@@ -498,12 +498,27 @@ func createIsolatedSyncDB(ctx context.Context) (string, func(), error) {
 	}
 
 	fmt.Println("==> [pacman] Syncing isolated database (safe checkupdates mode)...")
-	cmd := exec.CommandContext(ctx, "fakeroot", "--", "pacman", "-Sy", "--dbpath", tmpDir, "--logfile", "/dev/null")
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	// pacman 7+ enables Landlock + DownloadUser=alpm sandboxing under fakeroot (euid==0),
+	// which fails with EPERM for non-root users; pass --disable-sandbox (fallback for pacman < 7).
+	runSync := func(disableSandbox bool) (string, error) {
+		args := []string{"--", "pacman", "-Sy"}
+		if disableSandbox {
+			args = append(args, "--disable-sandbox")
+		}
+		args = append(args, "--dbpath", tmpDir, "--logfile", "/dev/null")
+		cmd := exec.CommandContext(ctx, "fakeroot", args...)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		return stderr.String(), err
+	}
+	errOut, err := runSync(true)
+	if err != nil && strings.Contains(errOut, "unrecognized option '--disable-sandbox'") {
+		errOut, err = runSync(false)
+	}
+	if err != nil {
 		cleanup()
-		msg := strings.TrimSpace(stderr.String())
+		msg := strings.TrimSpace(errOut)
 		if msg != "" {
 			return "", nil, fmt.Errorf("isolated sync failed: %s", msg)
 		}
@@ -513,7 +528,7 @@ func createIsolatedSyncDB(ctx context.Context) (string, func(), error) {
 	// lines during normal failover even when a subsequent mirror succeeds and exits 0,
 	// whereas fatal DB/GPG errors (e.g. `missing required signature`, `failed to synchronize`)
 	// must fail closed.
-	if fatalErr := fatalSyncStderr(stderr.String()); fatalErr != "" {
+	if fatalErr := fatalSyncStderr(errOut); fatalErr != "" {
 		cleanup()
 		return "", nil, fmt.Errorf("isolated sync reported errors: %s", fatalErr)
 	}

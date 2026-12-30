@@ -235,7 +235,7 @@ fn create_isolated_sync_db() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Pro
         }
     }
     write_line("==> [pacman] Syncing isolated database (safe checkupdates mode)...")
-    let fr: Result<std.sys.Output, AppError> = try run_prog_status("fakeroot", ["--", "pacman", "-Sy", "--dbpath", tmp_dir.clone(), "--logfile", "/dev/null"])
+    let fr: Result<std.sys.Output, AppError> = try run_prog_status("fakeroot", ["--", "pacman", "-Sy", "--disable-sandbox", "--dbpath", tmp_dir.clone(), "--logfile", "/dev/null"])
     match fr {
         .Ok(o) => {
             if !exit_is_success(o.status) {

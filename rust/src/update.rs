@@ -365,20 +365,31 @@ fn create_isolated_sync_db(cancel: &Cancel) -> Result<(String, IsolatedDb), Stri
         return Err("context canceled".to_string());
     }
     println!("==> [pacman] Syncing isolated database (safe checkupdates mode)...");
-    let output = Command::new("fakeroot")
-        .arg("--")
-        .arg("pacman")
-        .arg("-Sy")
-        .arg("--dbpath")
-        .arg(&tmp_str)
-        .arg("--logfile")
-        .arg("/dev/null")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| e.to_string())?;
-    let stderr_text = String::from_utf8_lossy(&output.stderr);
+    // pacman 7+ enables Landlock + DownloadUser=alpm sandboxing when it sees euid==0
+    // (which fakeroot emulates), causing `setuid(alpm)` / Landlock to fail for non-root users.
+    // Pass `--disable-sandbox` (falling back for pacman < 7 if unrecognized).
+    let run_sync = |disable_sandbox: bool| -> Result<std::process::Output, String> {
+        let mut cmd = Command::new("fakeroot");
+        cmd.arg("--").arg("pacman").arg("-Sy");
+        if disable_sandbox {
+            cmd.arg("--disable-sandbox");
+        }
+        cmd.arg("--dbpath")
+            .arg(&tmp_str)
+            .arg("--logfile")
+            .arg("/dev/null")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| e.to_string())
+    };
+    let mut output = run_sync(true)?;
+    let mut stderr_text = String::from_utf8_lossy(&output.stderr).into_owned();
+    if !output.status.success() && stderr_text.contains("unrecognized option '--disable-sandbox'") {
+        output = run_sync(false)?;
+        stderr_text = String::from_utf8_lossy(&output.stderr).into_owned();
+    }
     if !output.status.success() {
         if let Some(msg) = isolated_sync_error_from_stderr(&stderr_text) {
             return Err(format!("isolated sync failed: {}", msg));
