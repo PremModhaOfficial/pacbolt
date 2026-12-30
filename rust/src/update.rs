@@ -10,11 +10,12 @@ use std::time::{Duration, Instant};
 use crate::aur;
 use crate::config::{self, PacmanConfig};
 use crate::downloader::{self, BatchResult, Task};
-use crate::tui::{self, Accent, NodeStatus, UpdateUi};
+use crate::metrics::{self, MirrorMetric, RunRecord};
+use crate::tui::{self, Accent, LiveMirror, NodeStatus, UpdateUi};
 use crate::util::{
     clean_path, create_dir_all_mode, create_temp_file, detect_arch, euid, exit_status_message,
-    glob_expand, io_err_string, join_paths, mkdir_temp, round_100ms_string, user_cache_dir, which,
-    Cancel, NS_PER_SEC,
+    glob_expand, io_err_string, join_paths, mkdir_temp, num_cpus, round_100ms_string,
+    user_cache_dir, which, Cancel, NS_PER_SEC,
 };
 
 #[derive(Clone, Debug)]
@@ -33,6 +34,7 @@ pub struct Options {
     pub cache_dir: String,
     pub stall_sec: i64,
     pub plain: bool,
+    pub metrics_json: String,
 }
 
 impl Default for Options {
@@ -52,6 +54,7 @@ impl Default for Options {
             cache_dir: String::new(),
             stall_sec: 8,
             plain: false,
+            metrics_json: String::new(),
         }
     }
 }
@@ -512,15 +515,18 @@ fn run_aur_phase(
     cancel: &Cancel,
     opts: &Options,
     prefetched: Option<&AurPrefetch>,
-) -> Result<(), String> {
+    ui: Option<Arc<UpdateUi>>,
+) -> Result<aur::BuildResult, String> {
     if opts.aur_helper {
-        return run_aur_helper(cancel);
+        run_aur_helper(cancel)?;
+        return Ok(aur::BuildResult::default());
     }
     let mut build_opts = aur::BuildOptions {
         concurrency: opts.aur_jobs,
         dry_run: opts.dry_run,
         no_install: opts.no_install,
         no_confirm_aur: opts.no_confirm_aur,
+        ui: ui.clone(),
         ..Default::default()
     };
     if let Some(ap) = prefetched {
@@ -528,22 +534,42 @@ fn run_aur_phase(
         build_opts.prechecked_outdated = ap.outdated.clone();
         build_opts.pre_synced = ap.synced.clone();
     }
-    let res = aur::run(cancel, build_opts)?;
+    let mut res = aur::run(cancel, build_opts)?;
+    if let Some(ap) = prefetched {
+        if res.foreign_count == 0 {
+            res.foreign_count = ap.foreign;
+        }
+    }
     if !res.failed.is_empty() {
-        println!("==> [AUR] {} failure(s):", res.failed.len());
-        for f in &res.failed {
-            println!("    - {}: {}", f.name, f.err);
+        if let Some(ref u) = ui {
+            u.info(
+                "aur-check",
+                &format!("==> [AUR] {} failure(s):", res.failed.len()),
+            );
+            for f in &res.failed {
+                u.info("aur-check", &format!("    - {}: {}", f.name, f.err));
+            }
+        } else {
+            println!("==> [AUR] {} failure(s):", res.failed.len());
+            for f in &res.failed {
+                println!("    - {}: {}", f.name, f.err);
+            }
         }
         return Err(format!("{} AUR package(s) failed", res.failed.len()));
     }
     if !res.outdated.is_empty() && !opts.dry_run {
-        println!(
+        let msg = format!(
             "==> [AUR] Finished in {} ({} built)",
             round_100ms_string(res.elapsed_ns),
             res.built_pkgs.len()
         );
+        if let Some(ref u) = ui {
+            u.info("aur-check", &msg);
+        } else {
+            println!("{}", msg);
+        }
     }
-    Ok(())
+    Ok(res)
 }
 
 fn short_host(raw: &str) -> String {
@@ -553,6 +579,24 @@ fn short_host(raw: &str) -> String {
         s = &s[..idx];
     }
     s.to_string()
+}
+
+#[derive(Default)]
+struct RunTelemetry {
+    official_downloaded: usize,
+    official_cached: usize,
+    official_failed: usize,
+    bytes_downloaded: i64,
+    avg_speed_mbs: f64,
+    mirror_failovers: usize,
+    mirrors: Vec<MirrorMetric>,
+    aur_foreign: usize,
+    aur_outdated: usize,
+    aur_built: usize,
+    aur_cached: usize,
+    aur_failed: usize,
+    aur_layers: usize,
+    aur_packages: Vec<metrics::AurPkgMetric>,
 }
 
 pub fn run(cancel: &Cancel, opts: Options) -> Result<(), String> {
@@ -572,15 +616,69 @@ pub fn run(cancel: &Cancel, opts: Options) -> Result<(), String> {
 
     let aur_cancel = cancel.child();
     let handle_slot: Mutex<Option<JoinHandle<AurPrefetch>>> = Mutex::new(None);
-    let interactive_tui = tui::should_enable_tui(opts.plain, opts.dry_run) && !opts.aur_only;
-    let ui = UpdateUi::start(cancel, interactive_tui);
-    let result = run_inner(cancel, &aur_cancel, &opts, &handle_slot, &ui);
+    let interactive_tui = tui::should_enable_tui(opts.plain, opts.dry_run);
+    let title = if opts.aur_only {
+        "pacbolt update --aur-only"
+    } else if opts.pacman_only {
+        "pacbolt update --pacman-only"
+    } else {
+        "pacbolt update"
+    };
+    let ui = UpdateUi::start_titled(cancel, interactive_tui, title);
+    let mut telem = RunTelemetry::default();
+    let result = run_inner(cancel, &aur_cancel, &opts, &handle_slot, &ui, &mut telem);
     if result.is_err() {
         aur_cancel.cancel();
         // Drop the prefetch handle so an error path never blocks on in-flight HTTP.
     } else if let Some(h) = handle_slot.into_inner().unwrap() {
         let _ = h.join();
     }
+
+    if !opts.dry_run {
+        let mode = if opts.no_install {
+            "no-install"
+        } else if opts.aur_only {
+            "aur-only"
+        } else if opts.pacman_only {
+            "pacman-only"
+        } else {
+            "full"
+        };
+        let rec = RunRecord {
+            timestamp_unix: metrics::now_unix_secs(),
+            version: crate::VERSION.to_string(),
+            command: "update".to_string(),
+            mode: mode.to_string(),
+            success: result.is_ok(),
+            error: result.as_ref().err().cloned().unwrap_or_default(),
+            duration_ms: ui.elapsed_ms(),
+            official_downloaded: telem.official_downloaded,
+            official_cached: telem.official_cached,
+            official_failed: telem.official_failed,
+            bytes_downloaded: telem.bytes_downloaded,
+            avg_speed_mbs: telem.avg_speed_mbs,
+            peak_speed_mbs: ui.peak_speed_mbs(),
+            mirror_failovers: telem.mirror_failovers,
+            aur_foreign: telem.aur_foreign,
+            aur_outdated: telem.aur_outdated,
+            aur_built: telem.aur_built,
+            aur_cached: telem.aur_cached,
+            aur_failed: telem.aur_failed,
+            aur_layers: telem.aur_layers,
+            peak_rss_kib: ui.peak_rss_kib(),
+            cpu_cores: num_cpus(),
+            mirrors: telem.mirrors,
+            aur_packages: telem.aur_packages,
+            spans: ui.snapshot_spans(),
+        };
+        if let Some(ledger) = metrics::record_run(&rec, &opts.metrics_json) {
+            ui.set_ledger_note(&format!(
+                "telemetry recorded ({}) · inspect with `pacbolt metrics`",
+                ledger
+            ));
+        }
+    }
+
     ui.finish();
     result
 }
@@ -591,6 +689,7 @@ fn run_inner(
     opts: &Options,
     handle_slot: &Mutex<Option<JoinHandle<AurPrefetch>>>,
     ui: &Arc<UpdateUi>,
+    telem: &mut RunTelemetry,
 ) -> Result<(), String> {
     let run_aur = !opts.pacman_only;
     if (opts.aur_only || run_aur) && euid() == 0 && !opts.dry_run {
@@ -598,7 +697,19 @@ fn run_inner(
     }
 
     if opts.aur_only {
-        return run_aur_phase(cancel, opts, None);
+        let res = run_aur_phase(cancel, opts, None, Some(ui.clone()))?;
+        telem.aur_foreign = res.foreign_count;
+        telem.aur_outdated = res.outdated.len();
+        telem.aur_built = res
+            .pkg_metrics
+            .iter()
+            .filter(|m| m.status == "built")
+            .count();
+        telem.aur_cached = res.cached_count;
+        telem.aur_failed = res.failed.len();
+        telem.aur_layers = res.layers_count;
+        telem.aur_packages = res.pkg_metrics;
+        return Ok(());
     }
 
     let pc = config::parse_pacman_conf("/etc/pacman.conf")
@@ -641,7 +752,7 @@ fn run_inner(
     if run_aur && !opts.aur_helper {
         ui.add_node(
             "aur-check",
-            "[aur]",
+            "[aur:rpc]",
             "AUR RPC v5 + clone",
             Accent::Amber,
             NodeStatus::Queued,
@@ -837,6 +948,7 @@ fn run_inner(
                 "==> [pacman] Official repo packages are up to date.",
             );
         } else if plan.tasks.is_empty() && plan.cached_count > 0 {
+            telem.official_cached = plan.cached_count;
             ui.finish_node(
                 "fetch",
                 NodeStatus::Done,
@@ -911,13 +1023,28 @@ fn run_inner(
                         } else {
                             0.0
                         };
-                        ui_dl.set_download_stats(
+                        let live_mirrors: Vec<LiveMirror> = p
+                            .top_mirrors
+                            .iter()
+                            .map(|m| LiveMirror {
+                                host: short_host(&m.url),
+                                downloads: m.downloads,
+                                failures: m.failures,
+                                ewma_mbs: m.ewma_speed / (1024.0 * 1024.0),
+                                cooldown: m.cooldown,
+                            })
+                            .collect();
+                        ui_dl.set_download_telemetry(
                             p.done_packages,
                             p.total_packages,
+                            p.skipped_cached,
                             p.bytes_done,
                             p.bytes_total,
                             p.speed_mbs,
                             p.failed,
+                            p.active_workers,
+                            p.mirror_failovers,
+                            live_mirrors,
                         );
                         ui_dl.update_detail(
                             "fetch",
@@ -982,6 +1109,29 @@ fn run_inner(
                         return Err(e);
                     }
                 };
+                telem.official_downloaded = dl_res.downloaded;
+                telem.official_cached = plan.cached_count + dl_res.skipped;
+                telem.official_failed = dl_res.failed.len();
+                telem.bytes_downloaded = dl_res.bytes;
+                telem.avg_speed_mbs = if dl_res.elapsed_ns > 0 {
+                    (dl_res.bytes as f64 / (1024.0 * 1024.0)) / (dl_res.elapsed_ns as f64 / 1e9)
+                } else {
+                    0.0
+                };
+                telem.mirror_failovers = dl_res.mirrors.iter().map(|m| m.failures).sum();
+                telem.mirrors = dl_res
+                    .mirrors
+                    .iter()
+                    .take(8)
+                    .map(|m| MirrorMetric {
+                        host: short_host(&m.url),
+                        downloads: m.downloads,
+                        failures: m.failures,
+                        bytes: m.bytes,
+                        ewma_mbs: m.ewma_speed / (1024.0 * 1024.0),
+                        cooldown: m.cooldown,
+                    })
+                    .collect();
                 let summary_line = format!(
                     "==> [pacman] Done in {}: {} downloaded, {} cached, {} failed ({:.1} MiB)",
                     round_100ms_string(dl_res.elapsed_ns),
@@ -1119,6 +1269,8 @@ fn run_inner(
         }
         return Ok(());
     }
+    telem.aur_foreign = ap.foreign;
+    telem.aur_outdated = ap.outdated.len();
     if ap.outdated.is_empty() {
         ui.info(
             "aur-check",
@@ -1129,34 +1281,17 @@ fn run_inner(
         );
         return Ok(());
     }
-    ui.add_node(
-        "aur-build",
-        "[aur]",
-        &format!("review & build {} pkg(s)", ap.outdated.len()),
-        Accent::Orange,
-        NodeStatus::Running,
-    );
-    ui.suspend(&format!(
-        "[AUR] Reviewing & building {} outdated AUR package(s)...",
-        ap.outdated.len()
-    ));
-    let res = run_aur_phase(cancel, opts, Some(&ap));
-    ui.resume();
-    match res {
-        Ok(()) => {
-            ui.finish_node(
-                "aur-build",
-                NodeStatus::Done,
-                &format!("{} AUR pkg(s) upgraded", ap.outdated.len()),
-            );
-            Ok(())
-        }
-        Err(e) => {
-            ui.push_log("aur-build", &e);
-            ui.finish_node("aur-build", NodeStatus::Failed, &e);
-            Err(e)
-        }
-    }
+    let res = run_aur_phase(cancel, opts, Some(&ap), Some(ui.clone()))?;
+    telem.aur_built = res
+        .pkg_metrics
+        .iter()
+        .filter(|m| m.status == "built")
+        .count();
+    telem.aur_cached = res.cached_count;
+    telem.aur_failed = res.failed.len();
+    telem.aur_layers = res.layers_count;
+    telem.aur_packages = res.pkg_metrics;
+    Ok(())
 }
 
 #[cfg(test)]

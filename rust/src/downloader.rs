@@ -41,6 +41,9 @@ pub struct Progress {
     pub bytes_done: i64,
     pub bytes_total: i64,
     pub speed_mbs: f64,
+    pub active_workers: usize,
+    pub mirror_failovers: usize,
+    pub top_mirrors: Vec<MirrorStat>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -218,6 +221,16 @@ impl MirrorPool {
             let cooldown_secs = (e.consec_fails as u64 * 15).min(120);
             e.cooldown_at = Some(Instant::now() + Duration::from_secs(cooldown_secs));
         }
+    }
+
+    fn failure_total(&self) -> usize {
+        let st = self.state.lock().unwrap();
+        st.entries.values().map(|e| e.failures).sum()
+    }
+
+    fn active_inflight(&self) -> usize {
+        let st = self.state.lock().unwrap();
+        st.entries.values().map(|e| e.inflight).sum()
     }
 
     fn stats(&self) -> Vec<MirrorStat> {
@@ -878,7 +891,7 @@ pub fn run(
     ordered.sort_by_key(|p| std::cmp::Reverse(p.task.expected_size));
 
     let mut total_bytes: i64 = 0;
-    let pool = MirrorPool::new();
+    let pool = Arc::new(MirrorPool::new());
     for pt in &ordered {
         total_bytes += pt.task.expected_size;
         pool.ensure(&pt.candidates);
@@ -899,6 +912,7 @@ pub fn run(
     let ticker_handle = if let Some(ref cb) = opts.on_progress {
         let cb = cb.clone();
         let stats = stats.clone();
+        let pool_t = pool.clone();
         let total_pkgs = ordered.len();
         Some(std::thread::spawn(move || {
             while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
@@ -911,6 +925,8 @@ pub fn run(
                 } else {
                     0.0
                 };
+                let mut top_m = pool_t.stats();
+                top_m.truncate(3);
                 cb(Progress {
                     done_packages: stats.done_pkgs.load(Ordering::SeqCst),
                     total_packages: total_pkgs,
@@ -919,6 +935,9 @@ pub fn run(
                     bytes_done: stats.progress_bytes.load(Ordering::SeqCst),
                     bytes_total: total_bytes,
                     speed_mbs: spd,
+                    active_workers: pool_t.active_inflight(),
+                    mirror_failovers: pool_t.failure_total(),
+                    top_mirrors: top_m,
                 });
             }
         }))
@@ -1014,7 +1033,14 @@ pub fn run(
                         }
                     };
                     match fetch_task(
-                        cancel, client, pool, pt, &dst, opts_ref, &mut buf, &on_bytes,
+                        cancel,
+                        client,
+                        pool.as_ref(),
+                        pt,
+                        &dst,
+                        opts_ref,
+                        &mut buf,
+                        &on_bytes,
                     ) {
                         Ok(chosen) => {
                             stats.downloaded.fetch_add(1, Ordering::SeqCst);
@@ -1060,6 +1086,8 @@ pub fn run(
         } else {
             0.0
         };
+        let mut top_m = res.mirrors.clone();
+        top_m.truncate(3);
         cb(Progress {
             done_packages: stats.done_pkgs.load(Ordering::SeqCst),
             total_packages: ordered.len(),
@@ -1068,6 +1096,9 @@ pub fn run(
             bytes_done: stats.progress_bytes.load(Ordering::SeqCst),
             bytes_total: total_bytes,
             speed_mbs: spd,
+            active_workers: 0,
+            mirror_failovers: pool.failure_total(),
+            top_mirrors: top_m,
         });
     }
     if cancel.is_cancelled() {

@@ -2,6 +2,7 @@ mod aur;
 mod config;
 mod diagnose;
 mod downloader;
+mod metrics;
 mod mirrors;
 mod net;
 #[cfg(test)]
@@ -19,7 +20,7 @@ use util::{
     NS_PER_MS, NS_PER_SEC,
 };
 
-const VERSION: &str = "0.3.0";
+pub const VERSION: &str = "0.3.0";
 
 fn print_usage() {
     println!(
@@ -31,6 +32,7 @@ Usage:
   pacbolt update  [flags]      Safe isolated-DB multi-mirror pacman + parallel AUR upgrade
   pacbolt aur     [flags]      Standalone fast AUR updater & -bin alternative finder
   pacbolt tune    [flags]      Preview or apply safe speed optimizations (pacman/makepkg.conf.d/reflector)
+  pacbolt metrics [flags]      Inspect observability telemetry, latency percentiles & Perfetto traces
   pacbolt version              Show version"
     );
 }
@@ -431,6 +433,12 @@ fn cmd_update(cancel: &Cancel, args: &[String]) -> Result<(), String> {
             usage: "Disable interactive Split-Pane Gantt+NOM TUI and use plain text output",
             default_display: "",
         },
+        FlagSpec {
+            name: "metrics-json",
+            kind: FlagKind::Str,
+            usage: "Write structured observability JSON snapshot for this run to path",
+            default_display: "",
+        },
     ];
     let values = match parse_flags("update", args, &specs) {
         Ok(v) => v,
@@ -454,6 +462,7 @@ fn cmd_update(cancel: &Cancel, args: &[String]) -> Result<(), String> {
         cache_dir: flag_str(&values, "cache", ""),
         stall_sec,
         plain: flag_bool(&values, "plain", false),
+        metrics_json: flag_str(&values, "metrics-json", ""),
     };
     update::run(cancel, opts)
 }
@@ -490,6 +499,18 @@ fn cmd_aur(cancel: &Cancel, args: &[String]) -> Result<(), String> {
             usage: "Parallel PKGBUILD clone, source prefetch, and build concurrency",
             default_display: "4",
         },
+        FlagSpec {
+            name: "plain",
+            kind: FlagKind::Bool,
+            usage: "Disable interactive Split-Pane Gantt+NOM TUI and use plain text output",
+            default_display: "",
+        },
+        FlagSpec {
+            name: "metrics-json",
+            kind: FlagKind::Str,
+            usage: "Write structured observability JSON snapshot for this run to path",
+            default_display: "",
+        },
     ];
     let values = match parse_flags("aur", args, &specs) {
         Ok(v) => v,
@@ -519,23 +540,146 @@ fn cmd_aur(cancel: &Cancel, args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    let res = aur::run(
+    let dry_run = flag_bool(&values, "dry-run", false);
+    let no_install = flag_bool(&values, "no-install", false);
+    let plain = flag_bool(&values, "plain", false);
+    let metrics_json = flag_str(&values, "metrics-json", "");
+    let interactive_tui = tui::should_enable_tui(plain, dry_run);
+    let ui = tui::UpdateUi::start_titled(cancel, interactive_tui, "pacbolt aur");
+
+    let run_res = aur::run(
         cancel,
         aur::BuildOptions {
             concurrency: flag_int(&values, "j", 4),
-            dry_run: flag_bool(&values, "dry-run", false),
-            no_install: flag_bool(&values, "no-install", false),
+            dry_run,
+            no_install,
             no_confirm_aur: flag_bool(&values, "noconfirm-aur", false),
+            ui: Some(ui.clone()),
             ..Default::default()
         },
-    )?;
-    if !res.failed.is_empty() {
-        println!("==> [AUR] {} failure(s):", res.failed.len());
-        for f in &res.failed {
-            println!("    - {}: {}", f.name, f.err);
+    );
+
+    let final_res: Result<(), String> = match &run_res {
+        Ok(res) if !res.failed.is_empty() => {
+            ui.info(
+                "aur-check",
+                &format!("==> [AUR] {} failure(s):", res.failed.len()),
+            );
+            for f in &res.failed {
+                ui.info("aur-check", &format!("    - {}: {}", f.name, f.err));
+            }
+            Err(format!("{} AUR package(s) failed", res.failed.len()))
         }
-        return Err(format!("{} AUR package(s) failed", res.failed.len()));
+        Ok(_) => Ok(()),
+        Err(e) => Err(e.clone()),
+    };
+
+    if !dry_run {
+        let mut rec = metrics::RunRecord {
+            timestamp_unix: metrics::now_unix_secs(),
+            version: VERSION.to_string(),
+            command: "aur".to_string(),
+            mode: if no_install {
+                "no-install".to_string()
+            } else {
+                "aur-only".to_string()
+            },
+            success: final_res.is_ok(),
+            error: final_res.as_ref().err().cloned().unwrap_or_default(),
+            duration_ms: ui.elapsed_ms(),
+            peak_rss_kib: ui.peak_rss_kib(),
+            cpu_cores: num_cpus(),
+            spans: ui.snapshot_spans(),
+            ..Default::default()
+        };
+        if let Ok(res) = &run_res {
+            rec.aur_foreign = res.foreign_count;
+            rec.aur_outdated = res.outdated.len();
+            rec.aur_built = res
+                .pkg_metrics
+                .iter()
+                .filter(|m| m.status == "built")
+                .count();
+            rec.aur_cached = res.cached_count;
+            rec.aur_failed = res.failed.len();
+            rec.aur_layers = res.layers_count;
+            rec.aur_packages = res.pkg_metrics.clone();
+        }
+        if let Some(ledger) = metrics::record_run(&rec, &metrics_json) {
+            ui.set_ledger_note(&format!(
+                "telemetry recorded ({}) · inspect with `pacbolt metrics`",
+                ledger
+            ));
+        }
     }
+
+    ui.finish();
+    final_res
+}
+
+fn cmd_metrics(args: &[String]) -> Result<(), String> {
+    let specs = [
+        FlagSpec {
+            name: "json",
+            kind: FlagKind::Bool,
+            usage: "Emit machine-readable JSON aggregate summary and recent runs",
+            default_display: "",
+        },
+        FlagSpec {
+            name: "last",
+            kind: FlagKind::Int,
+            usage: "Number of recent runs to display",
+            default_display: "10",
+        },
+        FlagSpec {
+            name: "export-chrome-trace",
+            kind: FlagKind::Str,
+            usage: "Export the most recent run's trace spans to a Chrome/Perfetto JSON file",
+            default_display: "",
+        },
+    ];
+    let values = match parse_flags("metrics", args, &specs) {
+        Ok(v) => v,
+        Err(FlagError::Help) => return Err("__help__".to_string()),
+        Err(FlagError::Message(m)) => return Err(m),
+    };
+    let as_json = flag_bool(&values, "json", false);
+    let last_n = flag_int(&values, "last", 10).max(1) as usize;
+    let trace_out = flag_str(&values, "export-chrome-trace", "");
+
+    let path = metrics::default_metrics_path()?;
+    let runs = metrics::load_runs(&path)?;
+
+    if !trace_out.is_empty() {
+        let Some(latest) = runs.last() else {
+            return Err("no recorded runs yet to export trace from".to_string());
+        };
+        let trace_json = metrics::export_chrome_trace(latest);
+        std::fs::write(&trace_out, format!("{}\n", trace_json))
+            .map_err(|e| format!("write {}: {}", trace_out, e))?;
+        println!(
+            "Exported Chrome/Perfetto trace ({} spans) to {} (open in https://ui.perfetto.dev)",
+            latest.spans.len(),
+            trace_out
+        );
+        return Ok(());
+    }
+
+    if as_json {
+        let summary = metrics::summarize_runs(&runs, &path);
+        let start = runs.len().saturating_sub(last_n);
+        let payload = serde_json::json!({
+            "summary": summary,
+            "recent_runs": &runs[start..],
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
+        );
+        return Ok(());
+    }
+
+    print!("{}", metrics::format_report(&runs, last_n, &path));
     Ok(())
 }
 
@@ -647,6 +791,7 @@ fn main() {
         "update" | "up" => cmd_update(&cancel, &args[2..]),
         "aur" => cmd_aur(&cancel, &args[2..]),
         "tune" => cmd_tune(&args[2..]),
+        "metrics" | "stats" => cmd_metrics(&args[2..]),
         "version" | "-v" | "--version" => {
             println!("pacbolt {}", VERSION);
             Ok(())

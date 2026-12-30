@@ -10,13 +10,14 @@ use crossterm::terminal::{
 };
 use crossterm::ExecutableCommand;
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Sparkline, Wrap};
 use ratatui::{Frame, Terminal};
 
-use crate::util::Cancel;
+use crate::metrics::{current_rss_kib, system_load_1m, SpanRecord};
+use crate::util::{num_cpus, Cancel};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NodeStatus {
@@ -27,12 +28,25 @@ pub enum NodeStatus {
     Failed,
 }
 
+impl NodeStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NodeStatus::Queued => "queued",
+            NodeStatus::Running => "running",
+            NodeStatus::Done => "done",
+            NodeStatus::Warn => "warn",
+            NodeStatus::Failed => "failed",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Accent {
     Cyan,
     Green,
     Orange,
     Amber,
+    Magenta,
     Red,
 }
 
@@ -43,6 +57,7 @@ impl Accent {
             Accent::Green => Color::Green,
             Accent::Orange => Color::Indexed(215),
             Accent::Amber => Color::Yellow,
+            Accent::Magenta => Color::Magenta,
             Accent::Red => Color::Red,
         }
     }
@@ -53,9 +68,19 @@ impl Accent {
             Accent::Green => "\x1b[38;5;78m",
             Accent::Orange => "\x1b[38;5;215m",
             Accent::Amber => "\x1b[38;5;221m",
+            Accent::Magenta => "\x1b[38;5;177m",
             Accent::Red => "\x1b[38;5;203m",
         }
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct LiveMirror {
+    pub host: String,
+    pub downloads: usize,
+    pub failures: usize,
+    pub ewma_mbs: f64,
+    pub cooldown: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -86,37 +111,74 @@ impl TaskNode {
 
 #[derive(Clone, Debug)]
 pub struct UiState {
+    pub title: String,
     pub started_at: Instant,
     pub done_pkgs: usize,
     pub total_pkgs: usize,
+    pub cached_pkgs: usize,
     pub bytes_done: i64,
     pub bytes_total: i64,
     pub speed_mbs: f64,
+    pub peak_speed_mbs: f64,
+    pub speed_history: Vec<u64>, // scaled 0.1 MiB/s units for ratatui Sparkline
+    pub active_workers: usize,
+    pub mirror_failovers: usize,
+    pub top_mirrors: Vec<LiveMirror>,
     pub aur_outdated: usize,
+    pub aur_built: usize,
+    pub aur_cached: usize,
+    pub aur_failed: usize,
+    pub aur_layer_cur: usize,
+    pub aur_layer_total: usize,
     pub failed_cnt: usize,
+    pub rss_kib: u64,
+    pub peak_rss_kib: u64,
+    pub load_1m: f64,
+    pub cpu_cores: usize,
+    pub ledger_note: String,
     pub nodes: Vec<TaskNode>,
     pub selected: usize,
     pub show_logs: bool,
     pub show_done: bool,
+    pub show_metrics: bool,
     pub suspended: bool,
     pub tick: u64,
 }
 
 impl UiState {
-    fn new() -> Self {
+    fn new(title: &str) -> Self {
+        let rss = current_rss_kib();
         Self {
+            title: title.to_string(),
             started_at: Instant::now(),
             done_pkgs: 0,
             total_pkgs: 0,
+            cached_pkgs: 0,
             bytes_done: 0,
             bytes_total: 0,
             speed_mbs: 0.0,
+            peak_speed_mbs: 0.0,
+            speed_history: Vec::new(),
+            active_workers: 0,
+            mirror_failovers: 0,
+            top_mirrors: Vec::new(),
             aur_outdated: 0,
+            aur_built: 0,
+            aur_cached: 0,
+            aur_failed: 0,
+            aur_layer_cur: 0,
+            aur_layer_total: 0,
             failed_cnt: 0,
+            rss_kib: rss,
+            peak_rss_kib: rss,
+            load_1m: system_load_1m(),
+            cpu_cores: num_cpus(),
+            ledger_note: String::new(),
             nodes: Vec::new(),
             selected: 0,
             show_logs: false,
             show_done: true,
+            show_metrics: true,
             suspended: false,
             tick: 0,
         }
@@ -199,8 +261,8 @@ pub struct UpdateUi {
 }
 
 impl UpdateUi {
-    pub fn start(cancel: &Cancel, interactive: bool) -> Arc<Self> {
-        let state = Arc::new(Mutex::new(UiState::new()));
+    pub fn start_titled(cancel: &Cancel, interactive: bool, title: &str) -> Arc<Self> {
+        let state = Arc::new(Mutex::new(UiState::new(title)));
         let stop = Arc::new(AtomicBool::new(false));
         let (active, term_opt) = if interactive {
             match enter_terminal() {
@@ -232,7 +294,6 @@ impl UpdateUi {
                         continue;
                     }
 
-                    // Non-blocking keyboard handling via crossterm
                     if event::poll(Duration::from_millis(65)).unwrap_or(false) {
                         if let Ok(Event::Key(k)) = event::read() {
                             if k.kind == KeyEventKind::Press {
@@ -262,6 +323,9 @@ impl UpdateUi {
                                     KeyCode::Enter | KeyCode::Char('l') => {
                                         s.show_logs = !s.show_logs;
                                     }
+                                    KeyCode::Char('m') => {
+                                        s.show_metrics = !s.show_metrics;
+                                    }
                                     KeyCode::Tab => {
                                         s.show_done = !s.show_done;
                                         s.clamp_selected();
@@ -278,6 +342,15 @@ impl UpdateUi {
                             None
                         } else {
                             s.tick = s.tick.wrapping_add(1);
+                            // Sample /proc health ~2x/sec to keep overhead negligible
+                            if s.tick.is_multiple_of(8) {
+                                let rss = current_rss_kib();
+                                s.rss_kib = rss;
+                                if rss > s.peak_rss_kib {
+                                    s.peak_rss_kib = rss;
+                                }
+                                s.load_1m = system_load_1m();
+                            }
                             Some(s.clone())
                         }
                     };
@@ -333,7 +406,9 @@ impl UpdateUi {
         let now_ms = s.now_ms();
         if let Some(n) = s.nodes.iter_mut().find(|n| n.id == id) {
             n.status = NodeStatus::Running;
-            n.start_ms = Some(now_ms);
+            if n.start_ms.is_none() {
+                n.start_ms = Some(now_ms);
+            }
             n.end_ms = None;
             if !detail.is_empty() {
                 n.detail = detail.to_string();
@@ -355,6 +430,13 @@ impl UpdateUi {
         }
     }
 
+    pub fn set_node_accent(&self, id: &str, accent: Accent) {
+        let mut s = self.state.lock().unwrap();
+        if let Some(n) = s.nodes.iter_mut().find(|n| n.id == id) {
+            n.accent = accent;
+        }
+    }
+
     pub fn push_log(&self, id: &str, line: &str) {
         let mut s = self.state.lock().unwrap();
         if let Some(n) = s.nodes.iter_mut().find(|n| n.id == id) {
@@ -363,7 +445,7 @@ impl UpdateUi {
                 if t.is_empty() {
                     continue;
                 }
-                if n.logs.len() >= 80 {
+                if n.logs.len() >= 120 {
                     n.logs.remove(0);
                 }
                 n.logs.push(t.to_string());
@@ -390,22 +472,39 @@ impl UpdateUi {
         }
     }
 
-    pub fn set_download_stats(
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_download_telemetry(
         &self,
         done: usize,
         total: usize,
+        cached: usize,
         bytes_done: i64,
         bytes_total: i64,
         speed_mbs: f64,
         failed: usize,
+        active_workers: usize,
+        mirror_failovers: usize,
+        top_mirrors: Vec<LiveMirror>,
     ) {
         let mut s = self.state.lock().unwrap();
         s.done_pkgs = done;
         s.total_pkgs = total;
+        s.cached_pkgs = cached;
         s.bytes_done = bytes_done;
         s.bytes_total = bytes_total;
         s.speed_mbs = speed_mbs;
+        if speed_mbs > s.peak_speed_mbs {
+            s.peak_speed_mbs = speed_mbs;
+        }
+        let sample = (speed_mbs * 10.0).round().max(0.0) as u64;
+        if s.speed_history.len() >= 36 {
+            s.speed_history.remove(0);
+        }
+        s.speed_history.push(sample);
         s.failed_cnt = failed;
+        s.active_workers = active_workers;
+        s.mirror_failovers = mirror_failovers;
+        s.top_mirrors = top_mirrors;
     }
 
     pub fn set_aur_outdated(&self, count: usize) {
@@ -413,11 +512,74 @@ impl UpdateUi {
         s.aur_outdated = count;
     }
 
+    pub fn set_aur_progress(
+        &self,
+        layer_cur: usize,
+        layer_total: usize,
+        built: usize,
+        cached: usize,
+        failed: usize,
+        active_workers: usize,
+    ) {
+        let mut s = self.state.lock().unwrap();
+        s.aur_layer_cur = layer_cur;
+        s.aur_layer_total = layer_total;
+        s.aur_built = built;
+        s.aur_cached = cached;
+        s.aur_failed = failed;
+        s.active_workers = active_workers;
+    }
+
+    pub fn set_ledger_note(&self, note: &str) {
+        let mut s = self.state.lock().unwrap();
+        s.ledger_note = note.to_string();
+    }
+
     pub fn info(&self, node_id: &str, msg: &str) {
         self.push_log(node_id, msg);
         if !self.interactive {
             println!("{}", msg);
         }
+    }
+
+    pub fn elapsed_ms(&self) -> u64 {
+        self.state.lock().unwrap().now_ms()
+    }
+
+    pub fn peak_speed_mbs(&self) -> f64 {
+        self.state.lock().unwrap().peak_speed_mbs
+    }
+
+    pub fn peak_rss_kib(&self) -> u64 {
+        let mut s = self.state.lock().unwrap();
+        let cur = current_rss_kib();
+        if cur > s.peak_rss_kib {
+            s.peak_rss_kib = cur;
+        }
+        s.peak_rss_kib
+    }
+
+    pub fn snapshot_spans(&self) -> Vec<SpanRecord> {
+        let s = self.state.lock().unwrap();
+        let now_ms = s.now_ms();
+        s.nodes
+            .iter()
+            .filter(|n| n.status != NodeStatus::Queued)
+            .map(|n| {
+                let st = n.start_ms.unwrap_or(now_ms);
+                let en = n.end_ms.unwrap_or(now_ms).max(st);
+                SpanRecord {
+                    id: n.id.clone(),
+                    tag: n.tag.clone(),
+                    label: n.label.clone(),
+                    status: n.status.as_str().to_string(),
+                    start_ms: st,
+                    end_ms: en,
+                    duration_ms: en.saturating_sub(st),
+                    detail: n.detail.clone(),
+                }
+            })
+            .collect()
     }
 
     /// Cleanly exit alt-screen and disable raw mode so interactive tools
@@ -452,7 +614,7 @@ impl UpdateUi {
         }
     }
 
-    /// Shut down ratatui cleanly and print a permanent Waterfall receipt in normal scrollback.
+    /// Shut down ratatui cleanly and print a permanent Waterfall + Observability receipt.
     pub fn finish(&self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(h) = self.render_thread.lock().unwrap().take() {
@@ -462,7 +624,11 @@ impl UpdateUi {
             leave_terminal(&mut term);
         }
         if self.interactive {
-            let s = self.state.lock().unwrap();
+            let mut s = self.state.lock().unwrap();
+            let cur = current_rss_kib();
+            if cur > s.peak_rss_kib {
+                s.peak_rss_kib = cur;
+            }
             print!("{}", render_receipt(&s, terminal_cols()));
             let _ = io::stdout().flush();
         }
@@ -530,7 +696,16 @@ fn status_glyph(status: NodeStatus, tick: u64) -> (&'static str, Color, &'static
     }
 }
 
-/// Ratatui cell-accurate layout renderer: zero manual border math, zero flicker, auto-resize.
+fn compute_eta(bytes_done: i64, bytes_total: i64, speed_mbs: f64) -> Option<String> {
+    if bytes_total <= 0 || bytes_done >= bytes_total || speed_mbs < 0.05 {
+        return None;
+    }
+    let rem_mib = (bytes_total - bytes_done) as f64 / (1024.0 * 1024.0);
+    let eta_ms = ((rem_mib / speed_mbs) * 1000.0) as u64;
+    Some(fmt_dur_ms(eta_ms))
+}
+
+/// Ratatui cell-accurate observability dashboard renderer.
 pub fn draw_ui(f: &mut Frame, s: &UiState) {
     let area = f.area();
     let now_ms = s.now_ms().max(1);
@@ -546,56 +721,88 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
         .unwrap_or(now_ms)
         .max(1000);
 
-    let show_log_pane = s.show_logs && area.height >= 16;
-    let vertical = if show_log_pane {
-        Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(3),
-                Constraint::Min(8),
-                Constraint::Length(8),
-                Constraint::Length(1),
-            ])
-            .split(area)
+    let show_metrics_bar = s.show_metrics && area.height >= 18;
+    let show_log_pane = s.show_logs && area.height >= if show_metrics_bar { 22 } else { 16 };
+
+    let mut constraints = vec![Constraint::Length(3)];
+    if show_metrics_bar {
+        constraints.push(Constraint::Length(4));
+    }
+    constraints.push(Constraint::Min(8));
+    if show_log_pane {
+        constraints.push(Constraint::Length(8));
+    }
+    constraints.push(Constraint::Length(1));
+
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(constraints)
+        .split(area);
+
+    let mut slot = 0usize;
+    let header_area = vertical[slot];
+    slot += 1;
+    let metrics_area = if show_metrics_bar {
+        let a = vertical[slot];
+        slot += 1;
+        Some(a)
     } else {
-        Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(3),
-                Constraint::Min(8),
-                Constraint::Length(1),
-            ])
-            .split(area)
+        None
     };
+    let main_area = vertical[slot];
+    slot += 1;
+    let log_area = if show_log_pane {
+        let a = vertical[slot];
+        slot += 1;
+        Some(a)
+    } else {
+        None
+    };
+    let footer_area = vertical[slot];
 
     // 1. Top Header Bar
+    let eta_str = compute_eta(s.bytes_done, s.bytes_total, s.speed_mbs)
+        .map(|e| format!(" · ETA {}", e))
+        .unwrap_or_default();
     let pkg_part = if s.total_pkgs > 0 {
         format!(
-            "{}/{} pkgs · {:.1}/{:.1} MiB · {:.1} MiB/s",
+            "{}/{} pkgs · {:.1}/{:.1} MiB · {:.1} MiB/s{}",
             s.done_pkgs,
             s.total_pkgs,
             s.bytes_done as f64 / (1024.0 * 1024.0),
             s.bytes_total as f64 / (1024.0 * 1024.0),
-            s.speed_mbs
+            s.speed_mbs,
+            eta_str
+        )
+    } else if s.aur_outdated > 0 {
+        format!(
+            "AUR {}/{} done{}",
+            s.aur_built + s.aur_cached,
+            s.aur_outdated,
+            if s.aur_layer_total > 0 {
+                format!(" · L{}/{}", s.aur_layer_cur, s.aur_layer_total)
+            } else {
+                String::new()
+            }
         )
     } else {
         "official + AUR".to_string()
     };
-    let aur_part = if s.aur_outdated > 0 {
-        format!(" · {} AUR outdated", s.aur_outdated)
+    let aur_badge = if s.total_pkgs > 0 && s.aur_outdated > 0 {
+        format!(" · AUR {}/{}", s.aur_built + s.aur_cached, s.aur_outdated)
     } else {
         String::new()
     };
     let hdr_line = Line::from(vec![
         Span::styled(
-            " pacbolt update ",
+            format!(" {} ", s.title),
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled("│ ", Style::default().fg(Color::DarkGray)),
         Span::styled(
-            format!("{}{}", pkg_part, aur_part),
+            format!("{}{}", pkg_part, aur_badge),
             Style::default().fg(Color::White),
         ),
         Span::styled(" │ ", Style::default().fg(Color::DarkGray)),
@@ -612,13 +819,161 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(Color::DarkGray)),
     );
-    f.render_widget(header, vertical[0]);
+    f.render_widget(header, header_area);
 
-    // 2. Main Split Panes: Left = Active NOM Tree (48%), Right = Live Waterfall Gantt (52%)
+    // 2. Observability Telemetry Strip (Sparkline + Mirror/System/AUR Health)
+    if let Some(ma) = metrics_area {
+        let m_split = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
+            .split(ma);
+
+        let cache_pct = if s.done_pkgs > 0 {
+            (s.cached_pkgs as f64 / s.done_pkgs as f64) * 100.0
+        } else {
+            0.0
+        };
+        let left_m_block = Block::default()
+            .title(Span::styled(
+                format!(
+                    " TELEMETRY · peak {:.1} MiB/s · cache {:.0}% · failovers {} ",
+                    s.peak_speed_mbs, cache_pct, s.mirror_failovers
+                ),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(Color::DarkGray));
+
+        if !s.speed_history.is_empty() && s.speed_history.iter().any(|&v| v > 0) {
+            let spark = Sparkline::default()
+                .block(left_m_block)
+                .data(&s.speed_history)
+                .style(Style::default().fg(Color::Green));
+            f.render_widget(spark, m_split[0]);
+        } else {
+            let active_nodes = s
+                .nodes
+                .iter()
+                .filter(|n| n.status == NodeStatus::Running)
+                .count();
+            let done_nodes = s
+                .nodes
+                .iter()
+                .filter(|n| n.status == NodeStatus::Done)
+                .count();
+            let info_p = Paragraph::new(vec![
+                Line::from(vec![
+                    Span::styled(" workers: ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        format!("{}", s.active_workers.max(active_nodes)),
+                        Style::default().fg(Color::Cyan),
+                    ),
+                    Span::styled("  spans: ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        format!("{}/{} done", done_nodes, s.nodes.len()),
+                        Style::default().fg(Color::Green),
+                    ),
+                    Span::styled("  fail: ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        format!("{}", s.failed_cnt + s.aur_failed),
+                        Style::default().fg(if s.failed_cnt + s.aur_failed > 0 {
+                            Color::Red
+                        } else {
+                            Color::DarkGray
+                        }),
+                    ),
+                ]),
+                Line::from(Span::styled(
+                    " throughput sparkline activates during network fetch",
+                    Style::default().fg(Color::DarkGray),
+                )),
+            ])
+            .block(left_m_block);
+            f.render_widget(info_p, m_split[0]);
+        }
+
+        // Right health panel: top mirror(s) + process RSS + system load + AUR counters
+        let mut health_lines: Vec<Line> = Vec::new();
+        if let Some(m) = s.top_mirrors.first() {
+            let cd = if m.cooldown { " [cooldown]" } else { "" };
+            health_lines.push(Line::from(vec![
+                Span::styled(" mirror: ", Style::default().fg(Color::DarkGray)),
+                Span::styled(trunc_chars(&m.host, 24), Style::default().fg(Color::White)),
+                Span::styled(
+                    format!(
+                        " {:.1} MiB/s ({}ok/{}f){}",
+                        m.ewma_mbs, m.downloads, m.failures, cd
+                    ),
+                    Style::default().fg(if m.failures > 0 {
+                        Color::Yellow
+                    } else {
+                        Color::Green
+                    }),
+                ),
+            ]));
+        } else if s.aur_outdated > 0 {
+            health_lines.push(Line::from(vec![
+                Span::styled(" AUR: ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    format!(
+                        "built {} · cached {} · fail {} · layer {}/{}",
+                        s.aur_built,
+                        s.aur_cached,
+                        s.aur_failed,
+                        s.aur_layer_cur,
+                        s.aur_layer_total.max(1)
+                    ),
+                    Style::default().fg(Color::Magenta),
+                ),
+            ]));
+        } else {
+            health_lines.push(Line::from(Span::styled(
+                " mirrors: awaiting fetch telemetry",
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        health_lines.push(Line::from(vec![
+            Span::styled(" proc: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                format!("RSS {:.1} MiB", s.rss_kib as f64 / 1024.0),
+                Style::default().fg(Color::Cyan),
+            ),
+            Span::styled("  load: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                format!("{:.2} / {}c", s.load_1m, s.cpu_cores),
+                Style::default().fg(Color::White),
+            ),
+            Span::styled("  workers: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                format!("{}", s.active_workers),
+                Style::default().fg(Color::Green),
+            ),
+        ]));
+
+        let right_m_block = Block::default()
+            .title(Span::styled(
+                " SYSTEM & MIRROR HEALTH ",
+                Style::default()
+                    .fg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(Color::DarkGray));
+        f.render_widget(
+            Paragraph::new(health_lines).block(right_m_block),
+            m_split[1],
+        );
+    }
+
+    // 3. Main Split Panes: Left = Active NOM Tree (48%), Right = Live Waterfall Gantt (52%)
     let split = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
-        .split(vertical[1]);
+        .split(main_area);
 
     let vis = s.visible_indices();
     let mut left_lines: Vec<Line> = Vec::new();
@@ -626,11 +981,11 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
 
     let left_inner_w = split[0].width.saturating_sub(2) as usize;
     let right_inner_w = split[1].width.saturating_sub(2) as usize;
+    let inner_h = split[0].height.saturating_sub(2) as usize;
     let tag_col = 8usize.min(right_inner_w / 4);
     let dur_col = 8usize;
     let bar_w = right_inner_w.saturating_sub(tag_col + dur_col + 4).max(6);
 
-    // Subtle time scale ruler at top of right waterfall pane
     let mid_lbl = fmt_dur_ms(total_span_ms / 2);
     let end_lbl = fmt_dur_ms(total_span_ms);
     let ruler_pad1 = (bar_w / 2).saturating_sub(2);
@@ -639,7 +994,7 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
         .max(1);
     left_lines.push(Line::from(Span::styled(
         format!(
-            " Phase Tree ({})",
+            " Phase & AUR Tree ({})",
             if s.show_done {
                 "all"
             } else {
@@ -662,9 +1017,13 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
         ),
     ]));
 
+    let mut selected_line_idx = 0usize;
     for (pos, &idx) in vis.iter().enumerate() {
         let n = &s.nodes[idx];
         let is_sel = pos == s.selected;
+        if is_sel {
+            selected_line_idx = left_lines.len();
+        }
         let (glyph, gcol, _) = status_glyph(n.status, s.tick);
         let branch = if pos + 1 == vis.len() {
             "└─"
@@ -699,7 +1058,6 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
             Span::styled(format!(" {:>6} ", dur_str), row_bg.fg(Color::DarkGray)),
         ]));
 
-        // Right waterfall bar aligned on the exact same line index as left pane!
         let (start_col, span_cols) = match n.start_ms {
             None => (0, 0),
             Some(st_ms) if n.status != NodeStatus::Queued => {
@@ -730,7 +1088,6 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
             Span::styled(format!(" {:>7}", dur_str), row_bg.fg(Color::DarkGray)),
         ]));
 
-        // Synchronized sub-detail row on both panes so rows stay 1:1 aligned!
         if !n.detail.is_empty()
             && (is_sel
                 || n.status == NodeStatus::Running
@@ -758,6 +1115,13 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
         }
     }
 
+    // Synchronized scroll offset so selected row stays in view and left/right stay 1:1 aligned
+    let scroll_y: u16 = if inner_h > 0 && selected_line_idx + 2 >= inner_h {
+        (selected_line_idx + 2 - inner_h) as u16
+    } else {
+        0
+    };
+
     let left_block = Block::default()
         .title(Span::styled(
             " ACTIVE NOM TREE ",
@@ -779,11 +1143,21 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::DarkGray));
 
-    f.render_widget(Paragraph::new(left_lines).block(left_block), split[0]);
-    f.render_widget(Paragraph::new(right_lines).block(right_block), split[1]);
+    f.render_widget(
+        Paragraph::new(left_lines)
+            .scroll((scroll_y, 0))
+            .block(left_block),
+        split[0],
+    );
+    f.render_widget(
+        Paragraph::new(right_lines)
+            .scroll((scroll_y, 0))
+            .block(right_block),
+        split[1],
+    );
 
-    // 3. Optional Bottom Log Peek Drawer
-    let footer_area: Rect = if show_log_pane {
+    // 4. Optional Bottom Log Peek Drawer
+    if let Some(la) = log_area {
         let sel_node = vis.get(s.selected).and_then(|&i| s.nodes.get(i));
         let (title, log_lines) = match sel_node {
             Some(n) => {
@@ -821,13 +1195,10 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(Color::DarkGray)),
         );
-        f.render_widget(log_widget, vertical[2]);
-        vertical[3]
-    } else {
-        vertical[2]
-    };
+        f.render_widget(log_widget, la);
+    }
 
-    // 4. Footer Keybinding Strip
+    // 5. Footer Keybinding Strip
     let footer = Paragraph::new(Line::from(vec![
         Span::styled(
             " [j/k ↑↓]",
@@ -844,12 +1215,19 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
         ),
         Span::styled(" peek log  ", Style::default().fg(Color::DarkGray)),
         Span::styled(
+            "[m]",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" telemetry  ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
             "[Tab]",
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(" toggle whisper  ", Style::default().fg(Color::DarkGray)),
+        Span::styled(" whisper  ", Style::default().fg(Color::DarkGray)),
         Span::styled(
             "[q/Ctrl-C]",
             Style::default()
@@ -861,7 +1239,7 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
     f.render_widget(footer, footer_area);
 }
 
-/// Compact permanent waterfall receipt printed into normal scrollback when TUI exits.
+/// Compact permanent Waterfall + Observability receipt printed into normal scrollback on TUI exit.
 pub fn render_receipt(s: &UiState, cols: usize) -> String {
     if s.nodes.is_empty() {
         return String::new();
@@ -871,16 +1249,33 @@ pub fn render_receipt(s: &UiState, cols: usize) -> String {
     let bar_w = w.saturating_sub(42).max(16);
     let dim = "\x1b[38;5;244m";
     let bold = "\x1b[1m";
+    let cyan = "\x1b[38;5;75m";
+    let yellow = "\x1b[38;5;221m";
     let reset = "\x1b[0m";
 
     let mut out = String::new();
     out.push_str(&format!(
-        "\n{bold}pacbolt update waterfall{reset} {dim}(total {}){reset}\n",
+        "\n{bold}{} waterfall{reset} {dim}(total {}){reset}\n",
+        s.title,
         fmt_dur_ms(total_ms)
     ));
+
+    let mut top_node: Option<(&TaskNode, u64)> = None;
+    let mut slowest_aur_src: Option<(&TaskNode, u64)> = None;
+
     for n in &s.nodes {
         if n.status == NodeStatus::Queued {
             continue;
+        }
+        let dur_ms = n.elapsed_ms(total_ms);
+        if top_node.map(|(_, d)| dur_ms > d).unwrap_or(true) {
+            top_node = Some((n, dur_ms));
+        }
+        if n.id.starts_with("aur-pkg:")
+            && !n.label.contains("-bin")
+            && slowest_aur_src.map(|(_, d)| dur_ms > d).unwrap_or(true)
+        {
+            slowest_aur_src = Some((n, dur_ms));
         }
         let (glyph, _, gcol) = status_glyph(n.status, 0);
         let st_ms = n.start_ms.unwrap_or(total_ms);
@@ -898,10 +1293,66 @@ pub fn render_receipt(s: &UiState, cols: usize) -> String {
         );
         let trail = " ".repeat(bar_w.saturating_sub(sc + sp));
         let lbl = pad_right(&format!("{} {}", n.tag, n.label), 28);
-        let dur = format!("{:>7}", fmt_dur_ms(n.elapsed_ms(total_ms)));
+        let dur = format!("{:>7}", fmt_dur_ms(dur_ms));
         out.push_str(&format!(
             "  {gcol}{glyph}{reset} {lbl} {dim}│{reset}{bar}{trail}{dim}│{reset} {dur}\n"
         ));
+    }
+
+    // Actionable observability summary line (helps both user and developers)
+    let mut parts: Vec<String> = Vec::new();
+    if let Some((bn, d)) = top_node {
+        let share = ((d as f64 / total_ms as f64) * 100.0).min(100.0);
+        parts.push(format!(
+            "bottleneck {} {} ({:.0}%)",
+            bn.tag, bn.label, share
+        ));
+    }
+    if s.peak_speed_mbs > 0.0 {
+        let cache_pct = if s.done_pkgs > 0 {
+            (s.cached_pkgs as f64 / s.done_pkgs as f64) * 100.0
+        } else {
+            0.0
+        };
+        parts.push(format!(
+            "peak {:.1} MiB/s · cache {:.0}% · failovers {}",
+            s.peak_speed_mbs, cache_pct, s.mirror_failovers
+        ));
+    }
+    if s.aur_outdated > 0 {
+        parts.push(format!(
+            "AUR {} built/{} cached/{} fail",
+            s.aur_built, s.aur_cached, s.aur_failed
+        ));
+    }
+    if s.peak_rss_kib > 0 {
+        parts.push(format!(
+            "peak RSS {:.1} MiB",
+            s.peak_rss_kib as f64 / 1024.0
+        ));
+    }
+    if !parts.is_empty() {
+        out.push_str(&format!(
+            "  {cyan}obs{reset} {dim}│{reset} {}\n",
+            parts.join(" · ")
+        ));
+    }
+    if s.mirror_failovers >= 2 {
+        out.push_str(&format!(
+            "  {yellow}tip{reset} {dim}│{reset} {} mirror failovers observed — run `sudo pacbolt mirrors --apply` to refresh slow/flaky mirrors\n",
+            s.mirror_failovers
+        ));
+    } else if let Some((slow_aur, d)) = slowest_aur_src {
+        if d >= 25_000 {
+            out.push_str(&format!(
+                "  {yellow}tip{reset} {dim}│{reset} {} spent {} building from source — check `pacbolt aur --bin-alts` for prebuilt -bin faster updates\n",
+                slow_aur.label,
+                fmt_dur_ms(d)
+            ));
+        }
+    }
+    if !s.ledger_note.is_empty() {
+        out.push_str(&format!("  {dim}{}{reset}\n", s.ledger_note));
     }
     out
 }
@@ -912,14 +1363,30 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     #[test]
-    fn ratatui_split_pane_renders_clean_aligned_cells() {
-        let mut s = UiState::new();
+    fn ratatui_split_pane_with_telemetry_and_aur_renders_clean_aligned_cells() {
+        let mut s = UiState::new("pacbolt update");
         s.total_pkgs = 18;
         s.done_pkgs = 14;
+        s.cached_pkgs = 4;
         s.bytes_done = 100 * 1024 * 1024;
         s.bytes_total = 140 * 1024 * 1024;
         s.speed_mbs = 19.4;
+        s.peak_speed_mbs = 24.8;
+        s.speed_history = vec![40, 120, 180, 248, 194];
+        s.mirror_failovers = 2;
+        s.active_workers = 6;
+        s.top_mirrors = vec![LiveMirror {
+            host: "geo.mirror.pkgbuild.com".to_string(),
+            downloads: 10,
+            failures: 0,
+            ewma_mbs: 21.3,
+            cooldown: false,
+        }];
         s.aur_outdated = 2;
+        s.aur_built = 1;
+        s.aur_layer_cur = 1;
+        s.aur_layer_total = 2;
+        s.ledger_note = "metrics saved -> pacbolt metrics".to_string();
         s.nodes.push(TaskNode {
             id: "sync".to_string(),
             tag: "[sync]".to_string(),
@@ -932,19 +1399,20 @@ mod tests {
             logs: vec!["synced core, extra".to_string()],
         });
         s.nodes.push(TaskNode {
-            id: "fetch".to_string(),
-            tag: "[fetch]".to_string(),
-            label: "multi-mirror ×12".to_string(),
-            detail: "14/18 pkgs · 19.4 MiB/s".to_string(),
+            id: "aur-pkg:paru-bin".to_string(),
+            tag: "[L1:aur]".to_string(),
+            label: "paru-bin 2.0→2.1".to_string(),
+            detail: "build() · compiling...".to_string(),
             status: NodeStatus::Running,
-            accent: Accent::Green,
+            accent: Accent::Magenta,
             start_ms: Some(1200),
             end_ms: None,
-            logs: vec!["mirror-A 5.46 MiB/s".to_string()],
+            logs: vec!["==> Starting build()...".to_string()],
         });
         s.show_logs = true;
+        s.selected = 1;
 
-        let backend = TestBackend::new(110, 26);
+        let backend = TestBackend::new(112, 30);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|f| draw_ui(f, &s)).unwrap();
         let buf = terminal.backend().buffer();
@@ -956,21 +1424,25 @@ mod tests {
             text.push('\n');
         }
         assert!(text.contains("pacbolt update"));
+        assert!(text.contains("TELEMETRY"));
+        assert!(text.contains("SYSTEM & MIRROR HEALTH"));
         assert!(text.contains("ACTIVE NOM TREE"));
         assert!(text.contains("LIVE WATERFALL"));
         assert!(text.contains("LOG PEEK"));
-        assert!(text.contains("isolated DB"));
-        assert!(text.contains("multi-mirror"));
+        assert!(text.contains("paru-bin"));
 
-        // Verify every single row has exact rounded border alignment at x=0 and x=width-1
+        // Exact rounded corner alignment on header and telemetry blocks
         assert_eq!(buf[(0, 0)].symbol(), "╭");
-        assert_eq!(buf[(109, 0)].symbol(), "╮");
+        assert_eq!(buf[(111, 0)].symbol(), "╮");
         assert_eq!(buf[(0, 2)].symbol(), "╰");
-        assert_eq!(buf[(109, 2)].symbol(), "╯");
+        assert_eq!(buf[(111, 2)].symbol(), "╯");
+        assert_eq!(buf[(0, 3)].symbol(), "╭");
+        assert_eq!(buf[(111, 3)].symbol(), "╮");
 
-        let receipt = render_receipt(&s, 90);
+        let receipt = render_receipt(&s, 96);
         assert!(receipt.contains("pacbolt update waterfall"));
-        assert!(receipt.contains("[sync]"));
-        assert!(receipt.contains("[fetch]"));
+        assert!(receipt.contains("paru-bin"));
+        assert!(receipt.contains("obs"));
+        assert!(receipt.contains("tip"));
     }
 }

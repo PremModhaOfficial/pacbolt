@@ -1,15 +1,17 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use flate2::read::MultiGzDecoder;
 use serde::Deserialize;
 
+use crate::metrics::AurPkgMetric;
 use crate::net::{read_limited, status_line, status_u16, HttpClient, RequestOptions};
+use crate::tui::{Accent, NodeStatus, UpdateUi};
 use crate::util::{
     clean_path, euid, exit_status_message, go_query_escape, join_paths, num_cpus, path_base,
     path_dir, user_cache_dir, Cancel,
@@ -128,7 +130,7 @@ pub struct SyncResult {
     pub errors: HashMap<String, String>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct BuildOptions {
     pub cache_dir: String,
     pub pkg_dest: String,
@@ -141,14 +143,19 @@ pub struct BuildOptions {
     pub prechecked_outdated: Vec<OutdatedPkg>,
     pub has_prechecked: bool,
     pub pre_synced: Option<SyncResult>,
+    pub ui: Option<Arc<UpdateUi>>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct BuildResult {
+    pub foreign_count: usize,
     pub outdated: Vec<OutdatedPkg>,
     pub built_pkgs: Vec<String>,
     pub failed: Vec<BuildFailure>,
     pub cloned_repos: usize,
+    pub cached_count: usize,
+    pub layers_count: usize,
+    pub pkg_metrics: Vec<AurPkgMetric>,
     pub elapsed_ns: i64,
 }
 
@@ -1037,9 +1044,65 @@ pub fn default_cache_dirs() -> Result<(String, String), String> {
     ))
 }
 
+fn emit_ui(ui: Option<&Arc<UpdateUi>>, node_id: &str, msg: &str) {
+    if let Some(u) = ui {
+        u.info(node_id, msg);
+    } else {
+        println!("{}", msg);
+    }
+}
+
+fn aur_node_id(base: &str) -> String {
+    format!("aur-pkg:{}", base)
+}
+
+fn aur_pkg_kind(p: &OutdatedPkg) -> &'static str {
+    if p.is_bin {
+        "bin"
+    } else if p.is_vcs {
+        "vcs"
+    } else {
+        "src"
+    }
+}
+
+pub fn parse_makepkg_phase(line: &str) -> Option<&'static str> {
+    let trimmed = line.trim();
+    let body = trimmed.strip_prefix("==>").map(|s| s.trim())?;
+    if body.starts_with("Retrieving sources") {
+        Some("retrieving sources")
+    } else if body.starts_with("Validating source") {
+        Some("validating checksums")
+    } else if body.starts_with("Extracting sources") {
+        Some("extracting sources")
+    } else if body.starts_with("Starting prepare()") {
+        Some("prepare()")
+    } else if body.starts_with("Starting pkgver()") {
+        Some("pkgver()")
+    } else if body.starts_with("Starting build()") {
+        Some("build()")
+    } else if body.starts_with("Starting check()") {
+        Some("check()")
+    } else if body.starts_with("Entering fakeroot") {
+        Some("fakeroot")
+    } else if body.starts_with("Starting package") {
+        Some("package()")
+    } else if body.starts_with("Tidying install") {
+        Some("tidying install")
+    } else if body.starts_with("Creating package") {
+        Some("creating .pkg.tar")
+    } else if body.starts_with("Finished making:") {
+        Some("finished making")
+    } else {
+        None
+    }
+}
+
 pub fn run(cancel: &Cancel, opts: BuildOptions) -> Result<BuildResult, String> {
     let start = Instant::now();
     let mut res = BuildResult::default();
+    let ui = opts.ui.clone();
+    let ui_ref = ui.as_ref();
 
     if euid() == 0 && !opts.dry_run {
         return Err("do not run AUR builds as root; makepkg refuses root (pacbolt calls sudo only for pacman)".to_string());
@@ -1061,40 +1124,103 @@ pub fn run(cancel: &Cancel, opts: BuildOptions) -> Result<BuildResult, String> {
     let outdated: Vec<OutdatedPkg> = if opts.has_prechecked {
         opts.prechecked_outdated.clone()
     } else {
-        let foreign = list_foreign(cancel).map_err(|e| format!("list foreign packages: {}", e))?;
+        if let Some(u) = ui_ref {
+            u.add_node(
+                "aur-check",
+                "[aur:rpc]",
+                "AUR RPC v5 + clone",
+                Accent::Amber,
+                NodeStatus::Running,
+            );
+            u.start_node("aur-check", "scanning foreign packages...");
+        }
+        let foreign = match list_foreign(cancel) {
+            Ok(f) => f,
+            Err(e) => {
+                if let Some(u) = ui_ref {
+                    u.push_log("aur-check", &e);
+                    u.finish_node("aur-check", NodeStatus::Failed, &e);
+                }
+                return Err(format!("list foreign packages: {}", e));
+            }
+        };
+        res.foreign_count = foreign.len();
         if foreign.is_empty() {
-            println!("==> [AUR] No foreign packages installed.");
+            if let Some(u) = ui_ref {
+                u.finish_node("aur-check", NodeStatus::Done, "0 foreign pkgs");
+            }
+            emit_ui(
+                ui_ref,
+                "aur-check",
+                "==> [AUR] No foreign packages installed.",
+            );
             res.elapsed_ns = start.elapsed().as_nanos() as i64;
             return Ok(res);
         }
-        println!(
-            "==> [AUR] Checking {} foreign packages via batched RPC v5...",
-            foreign.len()
+        emit_ui(
+            ui_ref,
+            "aur-check",
+            &format!(
+                "==> [AUR] Checking {} foreign packages via batched RPC v5...",
+                foreign.len()
+            ),
         );
-        let (outdated, _info) = check_outdated(cancel, &foreign, &opts.rpc_url)
-            .map_err(|e| format!("check AUR updates: {}", e))?;
+        if let Some(u) = ui_ref {
+            u.update_detail(
+                "aur-check",
+                &format!("RPC v5 batch check ({} foreign)...", foreign.len()),
+            );
+        }
+        let (outdated, _info) = match check_outdated(cancel, &foreign, &opts.rpc_url) {
+            Ok(v) => v,
+            Err(e) => {
+                if let Some(u) = ui_ref {
+                    u.push_log("aur-check", &e);
+                    u.finish_node("aur-check", NodeStatus::Failed, &e);
+                }
+                return Err(format!("check AUR updates: {}", e));
+            }
+        };
+        if let Some(u) = ui_ref {
+            u.set_aur_outdated(outdated.len());
+            if outdated.is_empty() {
+                u.finish_node(
+                    "aur-check",
+                    NodeStatus::Done,
+                    &format!("{} foreign · all up to date", foreign.len()),
+                );
+            }
+        }
         outdated
     };
     res.outdated = outdated.clone();
 
     if outdated.is_empty() {
-        println!("==> [AUR] All AUR packages are up to date.");
+        emit_ui(
+            ui_ref,
+            "aur-check",
+            "==> [AUR] All AUR packages are up to date.",
+        );
         res.elapsed_ns = start.elapsed().as_nanos() as i64;
         return Ok(res);
     }
 
-    println!("==> [AUR] {} outdated package(s):", outdated.len());
+    emit_ui(
+        ui_ref,
+        "aur-check",
+        &format!("==> [AUR] {} outdated package(s):", outdated.len()),
+    );
     for p in &outdated {
-        let tag = if p.is_bin {
-            "bin"
-        } else if p.is_vcs {
-            "vcs"
-        } else {
-            "src"
-        };
-        println!(
-            "    {:<28} {:<18} -> {:<18} [{}]",
-            p.name, p.installed_version, p.aur_version, tag
+        emit_ui(
+            ui_ref,
+            "aur-check",
+            &format!(
+                "    {:<28} {:<18} -> {:<18} [{}]",
+                p.name,
+                p.installed_version,
+                p.aur_version,
+                aur_pkg_kind(p)
+            ),
         );
     }
 
@@ -1106,36 +1232,145 @@ pub fn run(cancel: &Cancel, opts: BuildOptions) -> Result<BuildResult, String> {
     let synced = if let Some(ref pre) = opts.pre_synced {
         pre.clone()
     } else {
-        println!(
-            "==> [AUR] Syncing PKGBUILDs concurrently (shallow clones -> {})...",
-            opts.cache_dir
+        if let Some(u) = ui_ref {
+            u.update_detail(
+                "aur-check",
+                &format!("cloning {} PKGBUILD repo(s)...", outdated.len()),
+            );
+        }
+        emit_ui(
+            ui_ref,
+            "aur-check",
+            &format!(
+                "==> [AUR] Syncing PKGBUILDs concurrently (shallow clones -> {})...",
+                opts.cache_dir
+            ),
         );
-        sync_repos(
+        let sr = sync_repos(
             cancel,
             &outdated,
             &opts.cache_dir,
             &opts.git_base_url,
             opts.concurrency.max(6),
-        )
+        );
+        if let Some(u) = ui_ref {
+            u.finish_node(
+                "aur-check",
+                if sr.errors.is_empty() {
+                    NodeStatus::Done
+                } else {
+                    NodeStatus::Warn
+                },
+                &format!("{} cloned · {} err", sr.paths.len(), sr.errors.len()),
+            );
+        }
+        sr
     };
     res.cloned_repos = synced.paths.len();
     let mut err_keys: Vec<&String> = synced.errors.keys().collect();
     err_keys.sort();
     for base in err_keys {
+        let err_s = synced.errors[base].clone();
+        if let Some(u) = ui_ref {
+            let nid = aur_node_id(base);
+            u.add_node(&nid, "[aur]", base, Accent::Red, NodeStatus::Failed);
+            u.push_log(&nid, &err_s);
+            u.finish_node(&nid, NodeStatus::Failed, &err_s);
+        }
         res.failed.push(BuildFailure {
             name: base.clone(),
-            err: synced.errors[base].clone(),
+            err: err_s,
         });
+    }
+
+    let layers = group_by_layers(&outdated);
+    res.layers_count = layers.len();
+
+    // Register every AUR package base in the NOM tree + Live Waterfall Gantt up front!
+    if let Some(u) = ui_ref {
+        u.set_aur_outdated(outdated.len());
+        u.set_aur_progress(0, layers.len(), 0, 0, res.failed.len(), 0);
+        let mut reg_bases: HashSet<String> = HashSet::new();
+        for (li, layer) in layers.iter().enumerate() {
+            for p in layer {
+                if !synced.paths.contains_key(&p.package_base) {
+                    continue;
+                }
+                if !reg_bases.insert(p.package_base.clone()) {
+                    continue;
+                }
+                let nid = aur_node_id(&p.package_base);
+                let tag = format!("[L{}:aur]", li + 1);
+                let lbl = format!("{} [{}]", p.package_base, aur_pkg_kind(p));
+                u.add_node(&nid, &tag, &lbl, Accent::Amber, NodeStatus::Queued);
+                let q_det = if li > 0 {
+                    format!(
+                        "{} → {} (waits for L{})",
+                        p.installed_version, p.aur_version, li
+                    )
+                } else {
+                    format!("{} → {}", p.installed_version, p.aur_version)
+                };
+                u.update_detail(&nid, &q_det);
+            }
+        }
     }
 
     let approved_bases: HashSet<String> = if opts.no_confirm_aur {
         synced.paths.keys().cloned().collect()
     } else {
-        review_pkgbuilds(cancel, &outdated, &synced)?
+        if let Some(u) = ui_ref {
+            u.suspend(&format!(
+                "[AUR] Reviewing PKGBUILD diffs for {} package(s)...",
+                synced.paths.len()
+            ));
+        }
+        let rev = review_pkgbuilds(cancel, &outdated, &synced);
+        if let Some(u) = ui_ref {
+            u.resume();
+        }
+        rev?
     };
 
+    // Mark any user-declined AUR packages cleanly in TUI & metrics
+    {
+        let mut seen_skip: HashSet<String> = HashSet::new();
+        for (li, layer) in layers.iter().enumerate() {
+            for p in layer {
+                if synced.paths.contains_key(&p.package_base)
+                    && !approved_bases.contains(&p.package_base)
+                    && seen_skip.insert(p.package_base.clone())
+                {
+                    if let Some(u) = ui_ref {
+                        u.finish_node(
+                            &aur_node_id(&p.package_base),
+                            NodeStatus::Warn,
+                            "skipped in review",
+                        );
+                    }
+                    res.pkg_metrics.push(AurPkgMetric {
+                        name: p.name.clone(),
+                        package_base: p.package_base.clone(),
+                        old_version: p.installed_version.clone(),
+                        new_version: p.aur_version.clone(),
+                        layer: li + 1,
+                        kind: aur_pkg_kind(p).to_string(),
+                        status: "skipped".to_string(),
+                        duration_ms: 0,
+                        pkg_files: 0,
+                        error: "skipped in review".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
     if approved_bases.is_empty() {
-        println!("==> [AUR] No packages approved for build.");
+        emit_ui(
+            ui_ref,
+            "aur-check",
+            "==> [AUR] No packages approved for build.",
+        );
         res.elapsed_ns = start.elapsed().as_nanos() as i64;
         return Ok(res);
     }
@@ -1153,19 +1388,38 @@ pub fn run(cancel: &Cancel, opts: BuildOptions) -> Result<BuildResult, String> {
             .insert(p.name.clone());
     }
 
-    let layers = group_by_layers(&outdated);
     let mut built_bases: HashSet<String> = HashSet::new();
     let mut failed_pkgs: HashSet<String> = HashSet::new();
+    let mut built_total = 0usize;
+    let mut cached_total = 0usize;
+    let mut failed_total = res.failed.len();
 
     for (li, layer) in layers.iter().enumerate() {
         let mut to_build: Vec<OutdatedPkg> = Vec::new();
         for p in layer {
             if has_failed_dep(p, &failed_pkgs) {
+                let err_s = "skipped due to failed AUR dependency".to_string();
+                if let Some(u) = ui_ref {
+                    u.finish_node(&aur_node_id(&p.package_base), NodeStatus::Failed, &err_s);
+                }
+                res.pkg_metrics.push(AurPkgMetric {
+                    name: p.name.clone(),
+                    package_base: p.package_base.clone(),
+                    old_version: p.installed_version.clone(),
+                    new_version: p.aur_version.clone(),
+                    layer: li + 1,
+                    kind: aur_pkg_kind(p).to_string(),
+                    status: "failed".to_string(),
+                    duration_ms: 0,
+                    pkg_files: 0,
+                    error: err_s.clone(),
+                });
                 res.failed.push(BuildFailure {
                     name: p.name.clone(),
-                    err: "skipped due to failed AUR dependency".to_string(),
+                    err: err_s,
                 });
                 failed_pkgs.insert(p.name.clone());
+                failed_total += 1;
                 continue;
             }
             let base = p.package_base.clone();
@@ -1182,11 +1436,28 @@ pub fn run(cancel: &Cancel, opts: BuildOptions) -> Result<BuildResult, String> {
             continue;
         }
 
+        if let Some(u) = ui_ref {
+            u.set_aur_progress(
+                li + 1,
+                layers.len(),
+                built_total,
+                cached_total,
+                failed_total,
+                0,
+            );
+        }
+
         if !opts.no_install {
-            if let Err(dep_err) = install_missing_repo_deps(cancel, &to_build, &outdated) {
-                println!(
-                    "==> [AUR] Warning: batched repo dep install failed ({}); falling back to per-package syncdeps",
-                    dep_err
+            if let Err(dep_err) =
+                install_missing_repo_deps(cancel, &to_build, &outdated, li + 1, ui_ref)
+            {
+                emit_ui(
+                    ui_ref,
+                    "aur-check",
+                    &format!(
+                        "==> [AUR] Warning: batched repo dep install failed ({}); falling back to per-package syncdeps",
+                        dep_err
+                    ),
                 );
             }
         }
@@ -1199,12 +1470,16 @@ pub fn run(cancel: &Cancel, opts: BuildOptions) -> Result<BuildResult, String> {
             build_workers = 1;
         }
         let build_workers = build_workers as usize;
-        println!(
-            "==> [AUR] Layer {}/{}: prefetching sources & building {} package base(s) (workers={})...",
-            li + 1,
-            layers.len(),
-            to_build.len(),
-            build_workers
+        emit_ui(
+            ui_ref,
+            "aur-check",
+            &format!(
+                "==> [AUR] Layer {}/{}: prefetching sources & building {} package base(s) (workers={})...",
+                li + 1,
+                layers.len(),
+                to_build.len(),
+                build_workers
+            ),
         );
 
         prefetch_sources(
@@ -1213,13 +1488,14 @@ pub fn run(cancel: &Cancel, opts: BuildOptions) -> Result<BuildResult, String> {
             &synced.paths,
             &opts.pkg_dest,
             opts.concurrency.max(4) as usize,
+            ui_ref,
         );
 
         let _ = Command::new("sudo").arg("-k").status();
 
         let cpus = num_cpus() as i64;
         let per_worker_jobs = (cpus / build_workers as i64).max(1);
-        let (layer_files, layer_fails) = build_layer_parallel(
+        let layer_out = build_layer_parallel(
             cancel,
             &to_build,
             &synced.paths,
@@ -1227,21 +1503,66 @@ pub fn run(cancel: &Cancel, opts: BuildOptions) -> Result<BuildResult, String> {
             &opts.pkg_dest,
             build_workers,
             per_worker_jobs,
+            li + 1,
+            layers.len(),
+            built_total,
+            cached_total,
+            failed_total,
+            ui_ref,
         );
-        for bf in layer_fails {
-            println!("    [FAIL] {}: {}", bf.name, bf.err);
+        built_total += layer_out.built_count;
+        cached_total += layer_out.cached_count;
+        failed_total += layer_out.fails.len();
+        res.cached_count += layer_out.cached_count;
+        res.pkg_metrics.extend(layer_out.metrics);
+        for bf in layer_out.fails {
+            emit_ui(
+                ui_ref,
+                &aur_node_id(&bf.name),
+                &format!("    [FAIL] {}: {}", bf.name, bf.err),
+            );
             failed_pkgs.insert(bf.name.clone());
             res.failed.push(bf);
         }
+        let layer_files = layer_out.files;
         res.built_pkgs.extend(layer_files.clone());
 
+        if let Some(u) = ui_ref {
+            u.set_aur_progress(
+                li + 1,
+                layers.len(),
+                built_total,
+                cached_total,
+                failed_total,
+                0,
+            );
+        }
+
         if !layer_files.is_empty() && !opts.no_install {
-            println!(
-                "==> [AUR] Installing {} built package(s) from layer {} in a single pacman -U transaction...",
+            let inst_id = format!("aur-install-L{}", li + 1);
+            let banner = format!(
+                "[AUR] Installing {} built package(s) from layer {} via pacman -U...",
                 layer_files.len(),
                 li + 1
             );
-            let status = Command::new("sudo")
+            if let Some(u) = ui_ref {
+                u.add_node(
+                    &inst_id,
+                    "[aur:U]",
+                    &format!("pacman -U L{} ({} pkg)", li + 1, layer_files.len()),
+                    Accent::Orange,
+                    NodeStatus::Running,
+                );
+                u.start_node(&inst_id, "sudo pacman -U --needed");
+                u.suspend(&banner);
+            } else {
+                println!(
+                    "==> [AUR] Installing {} built package(s) from layer {} in a single pacman -U transaction...",
+                    layer_files.len(),
+                    li + 1
+                );
+            }
+            let status_res = Command::new("sudo")
                 .arg("pacman")
                 .arg("-U")
                 .arg("--needed")
@@ -1250,23 +1571,46 @@ pub fn run(cancel: &Cancel, opts: BuildOptions) -> Result<BuildResult, String> {
                 .stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit())
-                .status()
-                .map_err(|e| format!("batched pacman -U failed: {}", e))?;
+                .status();
+            if let Some(u) = ui_ref {
+                u.resume();
+            }
+            let status = status_res.map_err(|e| {
+                let err_s = format!("batched pacman -U failed: {}", e);
+                if let Some(u) = ui_ref {
+                    u.push_log(&inst_id, &err_s);
+                    u.finish_node(&inst_id, NodeStatus::Failed, &err_s);
+                }
+                err_s
+            })?;
             if !status.success() {
-                return Err(format!(
-                    "batched pacman -U failed: {}",
-                    exit_status_message(status)
-                ));
+                let err_s = format!("batched pacman -U failed: {}", exit_status_message(status));
+                if let Some(u) = ui_ref {
+                    u.push_log(&inst_id, &err_s);
+                    u.finish_node(&inst_id, NodeStatus::Failed, &err_s);
+                }
+                return Err(err_s);
+            }
+            if let Some(u) = ui_ref {
+                u.finish_node(
+                    &inst_id,
+                    NodeStatus::Done,
+                    &format!("{} pkg(s) installed", layer_files.len()),
+                );
             }
         }
     }
 
     res.built_pkgs = unique_strings(&res.built_pkgs);
     if !res.built_pkgs.is_empty() && opts.no_install {
-        println!(
-            "==> [AUR] Built {} package(s) ready in {} (--no-install)",
-            res.built_pkgs.len(),
-            opts.pkg_dest
+        emit_ui(
+            ui_ref,
+            "aur-check",
+            &format!(
+                "==> [AUR] Built {} package(s) ready in {} (--no-install)",
+                res.built_pkgs.len(),
+                opts.pkg_dest
+            ),
         );
     }
     res.elapsed_ns = start.elapsed().as_nanos() as i64;
@@ -1402,6 +1746,8 @@ fn install_missing_repo_deps(
     cancel: &Cancel,
     layer: &[OutdatedPkg],
     all_aur: &[OutdatedPkg],
+    layer_num: usize,
+    ui: Option<&Arc<UpdateUi>>,
 ) -> Result<(), String> {
     let aur_set: HashSet<String> = all_aur.iter().map(|p| p.name.clone()).collect();
     let mut dep_specs: Vec<String> = Vec::new();
@@ -1446,12 +1792,30 @@ fn install_missing_repo_deps(
     if missing.is_empty() {
         return Ok(());
     }
-    println!(
-        "==> [AUR] Installing {} missing official-repo dependency(ies): {}",
+    let dep_id = format!("aur-deps-L{}", layer_num);
+    let banner = format!(
+        "[AUR] Installing {} missing official-repo dependency(ies): {}",
         missing.len(),
         missing.join(" ")
     );
-    let status = Command::new("sudo")
+    if let Some(u) = ui {
+        u.add_node(
+            &dep_id,
+            "[aur:dep]",
+            &format!("repo deps L{} ({})", layer_num, missing.len()),
+            Accent::Cyan,
+            NodeStatus::Running,
+        );
+        u.start_node(&dep_id, &missing.join(", "));
+        u.suspend(&banner);
+    } else {
+        println!(
+            "==> [AUR] Installing {} missing official-repo dependency(ies): {}",
+            missing.len(),
+            missing.join(" ")
+        );
+    }
+    let status_res = Command::new("sudo")
         .arg("pacman")
         .arg("-S")
         .arg("--asdeps")
@@ -1461,13 +1825,32 @@ fn install_missing_repo_deps(
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
-        .status()
-        .map_err(|e| e.to_string())?;
+        .status();
+    if let Some(u) = ui {
+        u.resume();
+    }
+    let status = status_res.map_err(|e| {
+        if let Some(u) = ui {
+            u.finish_node(&dep_id, NodeStatus::Failed, &e.to_string());
+        }
+        e.to_string()
+    })?;
     let _ = cancel;
     if status.success() {
+        if let Some(u) = ui {
+            u.finish_node(
+                &dep_id,
+                NodeStatus::Done,
+                &format!("{} dep(s) installed", missing.len()),
+            );
+        }
         Ok(())
     } else {
-        Err(exit_status_message(status))
+        let msg = exit_status_message(status);
+        if let Some(u) = ui {
+            u.finish_node(&dep_id, NodeStatus::Warn, &msg);
+        }
+        Err(msg)
     }
 }
 
@@ -1594,6 +1977,7 @@ fn prefetch_sources(
     repo_paths: &HashMap<String, String>,
     pkg_dest: &str,
     concurrency: usize,
+    ui: Option<&Arc<UpdateUi>>,
 ) {
     if pkgs.is_empty() {
         return;
@@ -1601,6 +1985,7 @@ fn prefetch_sources(
     let concurrency = if concurrency == 0 { 4 } else { concurrency };
     let workers = concurrency.min(pkgs.len());
     let next = AtomicUsize::new(0);
+    let is_tui = ui.map(|u| u.is_interactive()).unwrap_or(false);
     std::thread::scope(|scope| {
         for _ in 0..workers {
             let next = &next;
@@ -1617,20 +2002,45 @@ fn prefetch_sources(
                     Some(d) if !d.is_empty() => d,
                     _ => continue,
                 };
-                let _ = Command::new("makepkg")
-                    .args(["--verifysource", "--nodeps", "--noconfirm"])
+                let nid = aur_node_id(&p.package_base);
+                if let Some(u) = ui {
+                    u.set_node_accent(&nid, Accent::Amber);
+                    u.start_node(&nid, "verifysource · fetching & verifying sources...");
+                }
+                let mut cmd = Command::new("makepkg");
+                cmd.args(["--verifysource", "--nodeps", "--noconfirm"])
                     .current_dir(dir)
                     .env("PKGDEST", pkg_dest)
                     .env("PKGEXT", ".pkg.tar")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+                    .stdin(Stdio::null());
+                if is_tui {
+                    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+                    if let Ok(out) = cmd.output() {
+                        if let Some(u) = ui {
+                            let combined = combined_output(&out);
+                            if !combined.trim().is_empty() {
+                                u.push_log(&nid, &combined);
+                            }
+                            u.update_detail(&nid, "verifysource ok · queued for build");
+                        }
+                    }
+                } else {
+                    let _ = cmd.stdout(Stdio::null()).stderr(Stdio::null()).status();
+                }
             });
         }
     });
 }
 
+struct LayerBuildOutput {
+    files: Vec<String>,
+    fails: Vec<BuildFailure>,
+    metrics: Vec<AurPkgMetric>,
+    built_count: usize,
+    cached_count: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_layer_parallel(
     cancel: &Cancel,
     to_build: &[OutdatedPkg],
@@ -1639,13 +2049,30 @@ fn build_layer_parallel(
     pkg_dest: &str,
     workers: usize,
     per_worker_jobs: i64,
-) -> (Vec<String>, Vec<BuildFailure>) {
+    layer_num: usize,
+    total_layers: usize,
+    prior_built: usize,
+    prior_cached: usize,
+    prior_failed: usize,
+    ui: Option<&Arc<UpdateUi>>,
+) -> LayerBuildOutput {
     let next = AtomicUsize::new(0);
-    let state: Mutex<(Vec<String>, Vec<BuildFailure>)> = Mutex::new((Vec::new(), Vec::new()));
+    let active_workers = AtomicUsize::new(0);
+    let built_cnt = AtomicUsize::new(0);
+    let cached_cnt = AtomicUsize::new(0);
+    let failed_cnt = AtomicUsize::new(0);
+    let state: Mutex<(Vec<String>, Vec<BuildFailure>, Vec<AurPkgMetric>)> =
+        Mutex::new((Vec::new(), Vec::new(), Vec::new()));
     let print_lock: Mutex<()> = Mutex::new(());
+    let is_tui = ui.map(|u| u.is_interactive()).unwrap_or(false);
+
     std::thread::scope(|scope| {
         for _ in 0..workers {
             let next = &next;
+            let active_workers = &active_workers;
+            let built_cnt = &built_cnt;
+            let cached_cnt = &cached_cnt;
+            let failed_cnt = &failed_cnt;
             let state = &state;
             let print_lock = &print_lock;
             scope.spawn(move || loop {
@@ -1662,24 +2089,103 @@ fn build_layer_parallel(
                     .get(&p.package_base)
                     .cloned()
                     .unwrap_or_default();
+                let nid = aur_node_id(&p.package_base);
+                let act = active_workers.fetch_add(1, Ordering::SeqCst) + 1;
+                if let Some(u) = ui {
+                    u.set_node_accent(&nid, Accent::Magenta);
+                    u.start_node(&nid, &format!("build · makepkg -j{}...", per_worker_jobs));
+                    u.set_aur_progress(
+                        layer_num,
+                        total_layers,
+                        prior_built + built_cnt.load(Ordering::SeqCst),
+                        prior_cached + cached_cnt.load(Ordering::SeqCst),
+                        prior_failed + failed_cnt.load(Ordering::SeqCst),
+                        act,
+                    );
+                }
+                let pkg_start = Instant::now();
                 let result = build_one(
                     dir.as_str(),
                     pkg_dest,
                     &wanted,
                     p.is_vcs,
                     per_worker_jobs,
-                    workers == 1,
+                    workers == 1 && !is_tui,
+                    ui.map(|u| (u, nid.as_str())),
                 );
+                let dur_ms = pkg_start.elapsed().as_millis() as u64;
+                let act_after = active_workers
+                    .fetch_sub(1, Ordering::SeqCst)
+                    .saturating_sub(1);
                 match result {
-                    Ok(files) => {
-                        let _g = print_lock.lock().unwrap();
-                        println!("    [OK]   {} ({} pkg file(s))", p.name, files.len());
-                        drop(_g);
+                    Ok((files, from_cache)) => {
+                        if from_cache {
+                            cached_cnt.fetch_add(1, Ordering::SeqCst);
+                        } else {
+                            built_cnt.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let detail = if from_cache {
+                            format!("cached in PKGDEST ({} pkg)", files.len())
+                        } else {
+                            format!("built {} pkg file(s)", files.len())
+                        };
+                        if let Some(u) = ui {
+                            u.finish_node(&nid, NodeStatus::Done, &detail);
+                            u.set_aur_progress(
+                                layer_num,
+                                total_layers,
+                                prior_built + built_cnt.load(Ordering::SeqCst),
+                                prior_cached + cached_cnt.load(Ordering::SeqCst),
+                                prior_failed + failed_cnt.load(Ordering::SeqCst),
+                                act_after,
+                            );
+                        }
+                        if !is_tui {
+                            let _g = print_lock.lock().unwrap();
+                            println!("    [OK]   {} ({} pkg file(s))", p.name, files.len());
+                        }
                         let mut st = state.lock().unwrap();
+                        st.2.push(AurPkgMetric {
+                            name: p.name.clone(),
+                            package_base: p.package_base.clone(),
+                            old_version: p.installed_version.clone(),
+                            new_version: p.aur_version.clone(),
+                            layer: layer_num,
+                            kind: aur_pkg_kind(p).to_string(),
+                            status: if from_cache { "cached" } else { "built" }.to_string(),
+                            duration_ms: dur_ms,
+                            pkg_files: files.len(),
+                            error: String::new(),
+                        });
                         st.0.extend(files);
                     }
                     Err(e) => {
+                        failed_cnt.fetch_add(1, Ordering::SeqCst);
+                        if let Some(u) = ui {
+                            u.push_log(&nid, &e);
+                            u.finish_node(&nid, NodeStatus::Failed, &e);
+                            u.set_aur_progress(
+                                layer_num,
+                                total_layers,
+                                prior_built + built_cnt.load(Ordering::SeqCst),
+                                prior_cached + cached_cnt.load(Ordering::SeqCst),
+                                prior_failed + failed_cnt.load(Ordering::SeqCst),
+                                act_after,
+                            );
+                        }
                         let mut st = state.lock().unwrap();
+                        st.2.push(AurPkgMetric {
+                            name: p.name.clone(),
+                            package_base: p.package_base.clone(),
+                            old_version: p.installed_version.clone(),
+                            new_version: p.aur_version.clone(),
+                            layer: layer_num,
+                            kind: aur_pkg_kind(p).to_string(),
+                            status: "failed".to_string(),
+                            duration_ms: dur_ms,
+                            pkg_files: 0,
+                            error: e.clone(),
+                        });
                         st.1.push(BuildFailure {
                             name: p.name.clone(),
                             err: e,
@@ -1689,8 +2195,14 @@ fn build_layer_parallel(
             });
         }
     });
-    let (files, fails) = state.into_inner().unwrap();
-    (unique_strings(&files), fails)
+    let (files, fails, metrics) = state.into_inner().unwrap();
+    LayerBuildOutput {
+        files: unique_strings(&files),
+        fails,
+        metrics,
+        built_count: built_cnt.into_inner(),
+        cached_count: cached_cnt.into_inner(),
+    }
 }
 
 fn build_one(
@@ -1699,15 +2211,16 @@ fn build_one(
     wanted: &HashSet<String>,
     is_vcs: bool,
     make_jobs: i64,
-    stream_output: bool,
-) -> Result<Vec<String>, String> {
+    stream_to_tty: bool,
+    tui_hook: Option<(&Arc<UpdateUi>, &str)>,
+) -> Result<(Vec<String>, bool), String> {
     let clean_dest = clean_path(pkg_dest);
     let makeflags = format!("-j{}", make_jobs);
 
     if !is_vcs && has_matching_built_candidates(&clean_dest, wanted) {
         if let Ok(existing) = list_built_matching_packages(dir, &clean_dest, wanted, &makeflags) {
             if existing.len() >= wanted.len() && !existing.is_empty() {
-                return Ok(existing);
+                return Ok((existing, true));
             }
         }
     }
@@ -1719,34 +2232,107 @@ fn build_one(
         .env("PKGDEST", &clean_dest)
         .env("PKGEXT", ".pkg.tar")
         .env("MAKEFLAGS", &makeflags);
-    if stream_output {
-        cmd.stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
-    } else {
+
+    let live_tui = tui_hook.map(|(u, _)| u.is_interactive()).unwrap_or(false);
+    let (status, output_buf) = if live_tui {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-    }
-    let output = cmd.output().map_err(|e| e.to_string())?;
-    let mut output_buf: Vec<u8> = Vec::new();
-    if !stream_output {
-        output_buf.extend_from_slice(&output.stdout);
-        output_buf.extend_from_slice(&output.stderr);
-    }
-    if !output.status.success() && output.status.code() != Some(13) {
+        let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let tail_buf: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let (u_arc, nid_str) = tui_hook.unwrap();
+        let u1 = u_arc.clone();
+        let nid1 = nid_str.to_string();
+        let tb1 = tail_buf.clone();
+        let h_out = std::thread::spawn(move || {
+            if let Some(s) = stdout {
+                let mut reader = BufReader::new(s);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    let trimmed = line.trim_end();
+                    if !trimmed.is_empty() {
+                        u1.push_log(&nid1, trimmed);
+                        if let Some(phase) = parse_makepkg_phase(trimmed) {
+                            u1.update_detail(&nid1, phase);
+                        }
+                        let mut g = tb1.lock().unwrap();
+                        if g.len() >= 40 {
+                            g.remove(0);
+                        }
+                        g.push(trimmed.to_string());
+                    }
+                    line.clear();
+                }
+            }
+        });
+        let u2 = u_arc.clone();
+        let nid2 = nid_str.to_string();
+        let tb2 = tail_buf.clone();
+        let h_err = std::thread::spawn(move || {
+            if let Some(s) = stderr {
+                let mut reader = BufReader::new(s);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    let trimmed = line.trim_end();
+                    if !trimmed.is_empty() {
+                        u2.push_log(&nid2, trimmed);
+                        if let Some(phase) = parse_makepkg_phase(trimmed) {
+                            u2.update_detail(&nid2, phase);
+                        }
+                        let mut g = tb2.lock().unwrap();
+                        if g.len() >= 40 {
+                            g.remove(0);
+                        }
+                        g.push(trimmed.to_string());
+                    }
+                    line.clear();
+                }
+            }
+        });
+        let status = child.wait().map_err(|e| e.to_string())?;
+        let _ = h_out.join();
+        let _ = h_err.join();
+        let joined = tail_buf.lock().unwrap().join("\n").into_bytes();
+        (status, joined)
+    } else {
+        if stream_to_tty {
+            cmd.stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit());
+        } else {
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+        }
+        let output = cmd.output().map_err(|e| e.to_string())?;
+        let mut buf: Vec<u8> = Vec::new();
+        if !stream_to_tty {
+            buf.extend_from_slice(&output.stdout);
+            buf.extend_from_slice(&output.stderr);
+        }
+        (output.status, buf)
+    };
+
+    if !status.success() && status.code() != Some(13) {
         let mut tail = String::from_utf8_lossy(&output_buf).trim().to_string();
         if tail.len() > 400 {
-            tail = tail[tail.len() - 400..].to_string();
+            let mut cut = tail.len() - 400;
+            while !tail.is_char_boundary(cut) {
+                cut += 1;
+            }
+            tail = tail[cut..].to_string();
         }
-        let status_msg = exit_status_message(output.status);
+        let status_msg = exit_status_message(status);
         if !tail.is_empty() {
             return Err(format!("{}: {}", status_msg, tail));
         }
         return Err(status_msg);
     }
 
-    let files = if output.status.success() {
+    let from_cache = status.code() == Some(13);
+    let files = if status.success() {
         let scanned = scan_new_built_packages(&clean_dest, wanted, &before);
         if scanned.is_empty() || (!wanted.is_empty() && scanned.len() < wanted.len()) {
             let listed = list_built_matching_packages(dir, &clean_dest, wanted, &makeflags)?;
@@ -1765,7 +2351,7 @@ fn build_one(
             clean_dest
         ));
     }
-    Ok(files)
+    Ok((files, from_cache))
 }
 
 fn list_built_matching_packages(
@@ -2753,5 +3339,46 @@ mod tests {
         std::os::unix::fs::symlink(&newp, dest.join("foo-4.0-1-x86_64.pkg.tar")).unwrap();
         let scanned = scan_new_built_packages(dest_s, &wanted, &before);
         assert_eq!(scanned, vec![new_path]);
+    }
+
+    #[test]
+    fn makepkg_phase_parsing() {
+        assert_eq!(
+            parse_makepkg_phase("==> Retrieving sources..."),
+            Some("retrieving sources")
+        );
+        assert_eq!(
+            parse_makepkg_phase("==> Validating source files with sha256sums..."),
+            Some("validating checksums")
+        );
+        assert_eq!(
+            parse_makepkg_phase("==> Extracting sources..."),
+            Some("extracting sources")
+        );
+        assert_eq!(
+            parse_makepkg_phase("==> Starting prepare()..."),
+            Some("prepare()")
+        );
+        assert_eq!(
+            parse_makepkg_phase("==> Starting build()..."),
+            Some("build()")
+        );
+        assert_eq!(
+            parse_makepkg_phase("==> Entering fakeroot environment..."),
+            Some("fakeroot")
+        );
+        assert_eq!(
+            parse_makepkg_phase("==> Starting package_aur-split()..."),
+            Some("package()")
+        );
+        assert_eq!(
+            parse_makepkg_phase("==> Creating package \"foo\"..."),
+            Some("creating .pkg.tar")
+        );
+        assert_eq!(
+            parse_makepkg_phase("==> Finished making: foo 1.0-1"),
+            Some("finished making")
+        );
+        assert_eq!(parse_makepkg_phase("  -> Downloading foo.tar.gz..."), None);
     }
 }
