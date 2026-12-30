@@ -159,10 +159,21 @@ func parsePacmanFile(path string, cfg *PacmanConfig, repoIndex map[string]int, i
 				}
 			case "Include":
 				if hasVal && val != "" {
-					matches, _ := filepath.Glob(val)
-					sort.Strings(matches)
-					for _, m := range matches {
-						_ = parsePacmanFile(m, cfg, repoIndex, "options", seenFiles)
+					matches, gErr := filepath.Glob(val)
+					if gErr != nil {
+						return gErr
+					}
+					if len(matches) == 0 && !strings.ContainsAny(val, "*?[") {
+						if err := parsePacmanFile(val, cfg, repoIndex, "options", seenFiles); err != nil {
+							return err
+						}
+					} else {
+						sort.Strings(matches)
+						for _, m := range matches {
+							if err := parsePacmanFile(m, cfg, repoIndex, "options", seenFiles); err != nil {
+								return err
+							}
+						}
 					}
 				}
 			}
@@ -230,7 +241,9 @@ func ParseMakepkgConf(path string) (MakepkgConfig, error) {
 		}
 		sort.Strings(confs)
 		for _, p := range confs {
-			_ = parseMakepkgFile(p, &cfg)
+			if err := parseMakepkgFile(p, &cfg); err != nil {
+				return cfg, err
+			}
 		}
 	}
 	return cfg, nil
@@ -380,7 +393,7 @@ func ParseReflectorConf(path string) (ReflectorConfig, error) {
 			if hasInline {
 				return inlineVal
 			}
-			if i+1 < len(cfg.Args) {
+			if i+1 < len(cfg.Args) && !strings.HasPrefix(cfg.Args[i+1], "-") {
 				i++
 				return cfg.Args[i]
 			}

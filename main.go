@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/signal"
 	"runtime"
@@ -20,7 +21,7 @@ import (
 	"pacbolt/internal/update"
 )
 
-const version = "0.3.0"
+const version = "0.4.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -29,6 +30,11 @@ func main() {
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// Restore default signal termination immediately on first signal so a second Ctrl-C exits promptly.
+	go func() {
+		<-ctx.Done()
+		stop()
+	}()
 	defer stop()
 
 	var err error
@@ -84,19 +90,22 @@ func cmdDiagnose(ctx context.Context) error {
 }
 
 func cmdMirrors(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("mirrors", flag.ContinueOnError)
-	countries := fs.String("country", "", "Comma-separated country codes/names (e.g. IN,SG,JP)")
-	protocol := fs.String("protocol", "https", "Protocol filter: https, http, or any")
-	maxAge := fs.Float64("max-age", 12, "Max mirror sync age in hours")
-	maxCand := fs.Int("candidates", 120, "Max geographically diverse candidates for Stage-1 TTFB screen")
-	concurrency := fs.Int("j", 30, "Stage-1 TTFB probe concurrency (Stage-2 throughput uses 3 workers to avoid contention)")
-	timeoutSec := fs.Int("timeout", 4, "Per-mirror probe timeout in seconds")
-	top := fs.Int("top", 15, "Number of fastest mirrors to keep")
-	currentOnly := fs.Bool("current-only", false, "Benchmark only mirrors currently in /etc/pacman.d/mirrorlist")
-	output := fs.String("output", "", "Write generated mirrorlist to this path")
-	apply := fs.Bool("apply", false, "Atomically write to /etc/pacman.d/mirrorlist with backup")
-	if err := fs.Parse(args); err != nil {
+	fsFlag := flag.NewFlagSet("mirrors", flag.ContinueOnError)
+	countries := fsFlag.String("country", "", "Comma-separated country codes/names (e.g. IN,SG,JP)")
+	protocol := fsFlag.String("protocol", "https", "Protocol filter: https, http, or any")
+	maxAge := fsFlag.Float64("max-age", 12, "Max mirror sync age in hours")
+	maxCand := fsFlag.Int("candidates", 120, "Max geographically diverse candidates for Stage-1 TTFB screen")
+	concurrency := fsFlag.Int("j", 30, "Stage-1 TTFB probe concurrency (Stage-2 throughput uses 3 workers to avoid contention)")
+	timeoutSec := fsFlag.Int("timeout", 4, "Per-mirror probe timeout in seconds")
+	top := fsFlag.Int("top", 15, "Number of fastest mirrors to keep (must be >= 1)")
+	currentOnly := fsFlag.Bool("current-only", false, "Benchmark only mirrors currently in /etc/pacman.d/mirrorlist")
+	output := fsFlag.String("output", "", "Write generated mirrorlist to this path")
+	apply := fsFlag.Bool("apply", false, "Atomically write to /etc/pacman.d/mirrorlist with backup")
+	if err := fsFlag.Parse(args); err != nil {
 		return err
+	}
+	if *top < 1 {
+		return fmt.Errorf("--top must be >= 1 (got %d)", *top)
 	}
 
 	opts := mirrors.DefaultOptions()
@@ -136,6 +145,9 @@ func cmdMirrors(ctx context.Context, args []string) error {
 		fmt.Printf("\r    Throughput tested %d/%d finalists...", done, total)
 	})
 	fmt.Println()
+	if ctx.Err() != nil {
+		return fmt.Errorf("mirror benchmark cancelled; mirrorlist not modified: %w", ctx.Err())
+	}
 
 	fmt.Println("\nRank  Speed       TTFB     CC   URL")
 	fmt.Println("----  ----------  -------  ---  ------------------------------------------------")
@@ -175,7 +187,7 @@ func cmdMirrors(ctx context.Context, args []string) error {
 	if target != "" {
 		backup, err := mirrors.WriteMirrorlistAtomically(target, rendered, *apply)
 		if err != nil {
-			if os.IsPermission(err) {
+			if errors.Is(err, fs.ErrPermission) {
 				return fmt.Errorf("%w (re-run with: sudo pacbolt mirrors --apply)", err)
 			}
 			return err
@@ -189,22 +201,26 @@ func cmdMirrors(ctx context.Context, args []string) error {
 }
 
 func cmdUpdate(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("update", flag.ContinueOnError)
-	noSync := fs.Bool("no-sync", false, "Skip isolated DB sync before planning")
-	dryRun := fs.Bool("dry-run", false, "Show pacman + AUR upgrade plan without downloading or installing")
-	noInstall := fs.Bool("no-install", false, "Prefetch/build packages only; never mutate live sync DB or install")
-	pacmanOnly := fs.Bool("pacman-only", false, "Update official pacman repos only (skip AUR)")
-	aurOnly := fs.Bool("aur-only", false, "Update AUR packages only (skip pacman repos)")
-	aurHelper := fs.Bool("aur-helper", false, "Delegate AUR updates to paru/yay instead of pacbolt's native builder")
-	noConfirmAUR := fs.Bool("noconfirm-aur", false, "Skip interactive PKGBUILD/diff review before building AUR packages")
-	sig := fs.Bool("sig", true, "Prefetch .sig signature files alongside pacman packages")
-	concurrency := fs.Int("j", 12, "Parallel pacman package downloads")
-	aurJobs := fs.Int("aur-jobs", 4, "Parallel AUR clone/build concurrency")
-	maxMirrors := fs.Int("mirrors", 10, "Top N mirrors from mirrorlist to rotate across")
-	cacheDir := fs.String("cache", "", "Override pacman package cache/staging directory")
-	stallSec := fs.Int("stall-timeout", 8, "Per-read/connect stall timeout in seconds before failing over")
-	if err := fs.Parse(args); err != nil {
+	fsFlag := flag.NewFlagSet("update", flag.ContinueOnError)
+	noSync := fsFlag.Bool("no-sync", false, "Skip isolated DB sync before planning (live installs still run atomic -Syu)")
+	dryRun := fsFlag.Bool("dry-run", false, "Show pacman + AUR upgrade plan without downloading or installing")
+	noInstall := fsFlag.Bool("no-install", false, "Prefetch/build packages only; never mutate live sync DB or install")
+	pacmanOnly := fsFlag.Bool("pacman-only", false, "Update official pacman repos only (skip AUR)")
+	aurOnly := fsFlag.Bool("aur-only", false, "Update AUR packages only (skip pacman repos)")
+	aurHelper := fsFlag.Bool("aur-helper", false, "Delegate AUR updates to paru/yay instead of pacbolt's native builder")
+	noConfirmAUR := fsFlag.Bool("noconfirm-aur", false, "Skip interactive PKGBUILD/diff review before building AUR packages")
+	devel := fsFlag.Bool("devel", false, "Also rebuild VCS (-git/-svn/etc.) AUR packages even if RPC version didn't bump")
+	sig := fsFlag.Bool("sig", true, "Prefetch .sig signature files alongside pacman packages")
+	concurrency := fsFlag.Int("j", 12, "Parallel pacman package downloads")
+	aurJobs := fsFlag.Int("aur-jobs", 4, "Parallel AUR clone/build concurrency")
+	maxMirrors := fsFlag.Int("mirrors", 10, "Top N mirrors from mirrorlist to rotate across")
+	cacheDir := fsFlag.String("cache", "", "Override pacman package cache/staging directory")
+	stallSec := fsFlag.Int("stall-timeout", 8, "Per-read/connect stall timeout in seconds before failing over")
+	if err := fsFlag.Parse(args); err != nil {
 		return err
+	}
+	if *pacmanOnly && *aurOnly {
+		return errors.New("--pacman-only and --aur-only cannot be used together")
 	}
 
 	return update.Run(ctx, update.Options{
@@ -215,6 +231,7 @@ func cmdUpdate(ctx context.Context, args []string) error {
 		AUROnly:      *aurOnly,
 		AURHelper:    *aurHelper,
 		NoConfirmAUR: *noConfirmAUR,
+		CheckVCS:     *devel,
 		DownloadSig:  *sig,
 		Concurrency:  *concurrency,
 		AURJobs:      *aurJobs,
@@ -225,13 +242,14 @@ func cmdUpdate(ctx context.Context, args []string) error {
 }
 
 func cmdAUR(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("aur", flag.ContinueOnError)
-	dryRun := fs.Bool("dry-run", false, "Check outdated AUR packages without cloning or building")
-	noInstall := fs.Bool("no-install", false, "Build packages into cache without installing")
-	noConfirmAUR := fs.Bool("noconfirm-aur", false, "Skip interactive PKGBUILD/diff review before building")
-	binAlts := fs.Bool("bin-alts", false, "List source-built foreign packages that have prebuilt -bin AUR replacements")
-	jobs := fs.Int("j", 4, "Parallel PKGBUILD clone, source prefetch, and build concurrency")
-	if err := fs.Parse(args); err != nil {
+	fsFlag := flag.NewFlagSet("aur", flag.ContinueOnError)
+	dryRun := fsFlag.Bool("dry-run", false, "Check outdated AUR packages without cloning or building")
+	noInstall := fsFlag.Bool("no-install", false, "Build packages into cache without installing")
+	noConfirmAUR := fsFlag.Bool("noconfirm-aur", false, "Skip interactive PKGBUILD/diff review before building")
+	devel := fsFlag.Bool("devel", false, "Also rebuild VCS (-git/-svn/etc.) AUR packages")
+	binAlts := fsFlag.Bool("bin-alts", false, "List source-built foreign packages that have prebuilt -bin AUR replacements")
+	jobs := fsFlag.Int("j", 4, "Parallel PKGBUILD clone, source prefetch, and build concurrency")
+	if err := fsFlag.Parse(args); err != nil {
 		return err
 	}
 
@@ -241,7 +259,7 @@ func cmdAUR(ctx context.Context, args []string) error {
 			return err
 		}
 		fmt.Printf("==> Scanning %d foreign packages for prebuilt -bin alternatives...\n", len(foreign))
-		alts, err := aur.FindBinAlternatives(ctx, foreign, aur.RPCURL)
+		alts, err := aur.FindBinAlternatives(ctx, foreign, "")
 		if err != nil {
 			return err
 		}
@@ -262,7 +280,7 @@ func cmdAUR(ctx context.Context, args []string) error {
 		DryRun:       *dryRun,
 		NoInstall:    *noInstall,
 		NoConfirmAUR: *noConfirmAUR,
-		CheckVCS:     true,
+		CheckVCS:     *devel,
 	})
 	if err != nil {
 		return err
@@ -278,14 +296,14 @@ func cmdAUR(ctx context.Context, args []string) error {
 }
 
 func cmdTune(args []string) error {
-	fs := flag.NewFlagSet("tune", flag.ContinueOnError)
-	parallel := fs.Int("parallel", 10, "ParallelDownloads value for /etc/pacman.conf (1-32)")
-	countries := fs.String("countries", "", "Countries for /etc/xdg/reflector/reflector.conf (e.g. India,Singapore,Japan)")
-	withTmpfs := fs.Bool("with-tmpfs", false, "Also set per-user RAM tmpfs BUILDDIR in makepkg drop-in")
-	keepDebug := fs.Bool("keep-debug", false, "Keep OPTIONS=(debug) instead of disabling -debug package generation")
-	disableLTO := fs.Bool("disable-lto", false, "Also add OPTIONS+=(!lto) for faster AUR linking")
-	apply := fs.Bool("apply", false, "Validate, back up, and apply changes (requires root for /etc)")
-	if err := fs.Parse(args); err != nil {
+	fsFlag := flag.NewFlagSet("tune", flag.ContinueOnError)
+	parallel := fsFlag.Int("parallel", 10, "ParallelDownloads value for /etc/pacman.conf (1-32)")
+	countries := fsFlag.String("countries", "", "Countries for /etc/xdg/reflector/reflector.conf (e.g. India,Singapore,Japan)")
+	withTmpfs := fsFlag.Bool("with-tmpfs", false, "Also set per-user RAM tmpfs BUILDDIR in makepkg drop-in")
+	keepDebug := fsFlag.Bool("keep-debug", false, "Keep OPTIONS=(debug) instead of disabling -debug package generation")
+	disableLTO := fsFlag.Bool("disable-lto", false, "Also add OPTIONS+=(!lto) for faster AUR linking")
+	apply := fsFlag.Bool("apply", false, "Validate, back up, and apply changes (requires root for /etc)")
+	if err := fsFlag.Parse(args); err != nil {
 		return err
 	}
 
@@ -327,7 +345,13 @@ func cmdTune(args []string) error {
 
 	backups, err := tune.Apply(changes)
 	if err != nil {
-		if os.IsPermission(err) {
+		if len(backups) > 0 {
+			fmt.Fprintln(os.Stderr, "Backups created before error:")
+			for _, b := range backups {
+				fmt.Fprintf(os.Stderr, "  %s\n", b)
+			}
+		}
+		if errors.Is(err, fs.ErrPermission) {
 			return fmt.Errorf("%w (re-run with: sudo pacbolt tune --apply)", err)
 		}
 		return err

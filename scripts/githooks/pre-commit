@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Always catch conflict markers and whitespace errors on staged changes.
+git diff --cached --check
+
+STAGED="$(git diff --cached --name-only --diff-filter=ACMR)"
+[ -z "$STAGED" ] && exit 0
+
+SH_FILES="$(printf '%s\n' "$STAGED" | grep -E '\.sh$' || true)"
+if [ -n "$SH_FILES" ]; then
+    while IFS= read -r f; do
+        [ -f "$f" ] || continue
+        bash -n "$f"
+        if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck "$f"
+        fi
+    done <<< "$SH_FILES"
+fi
+
+GO_FILES="$(printf '%s\n' "$STAGED" | grep -E '\.go$' || true)"
+if [ -n "$GO_FILES" ]; then
+    UNFMT=""
+    while IFS= read -r f; do
+        [ -f "$f" ] || continue
+        out="$(gofmt -l "$f")"
+        [ -n "$out" ] && UNFMT="${UNFMT}${out}"$'\n'
+    done <<< "$GO_FILES"
+    if [ -n "$UNFMT" ]; then
+        echo "Unformatted Go files (run gofmt -w):" >&2
+        printf '%s' "$UNFMT" >&2
+        exit 1
+    fi
+    GOMAXPROCS=4 go vet ./...
+fi
+
+RS_FILES="$(printf '%s\n' "$STAGED" | grep -E '^rust/.*\.rs$' || true)"
+if [ -n "$RS_FILES" ] && [ -f rust/Cargo.toml ]; then
+    cargo fmt --manifest-path rust/Cargo.toml -- --check
+fi
+
+BLOOD_FILES="$(printf '%s\n' "$STAGED" | grep -E '^blood/.*\.blood$' || true)"
+if [ -n "$BLOOD_FILES" ] && [ -d blood ] && command -v blood >/dev/null 2>&1; then
+    (cd blood && BLOOD_JOBS=4 blood check)
+fi

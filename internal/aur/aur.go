@@ -15,17 +15,41 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
 const (
-	RPCURL      = "https://aur.archlinux.org/rpc/v5/info"
-	GitBaseURL  = "https://aur.archlinux.org"
-	maxRPCBytes = 16 << 20
+	RPCURL            = "https://aur.archlinux.org/rpc/v5/info"
+	GitBaseURL        = "https://aur.archlinux.org"
+	maxRPCBytes       = 16 << 20
+	tailBufBytes      = 64 << 10
+	perRepoGitTimeout = 60 * time.Second
 )
+
+// ResolveRPCURL returns override, PACBOLT_AUR_RPC_URL env var, or default RPCURL.
+func ResolveRPCURL(override string) string {
+	if s := strings.TrimSpace(override); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(os.Getenv("PACBOLT_AUR_RPC_URL")); s != "" {
+		return s
+	}
+	return RPCURL
+}
+
+// ResolveGitBaseURL returns override, PACBOLT_AUR_GIT_BASE env var, or default GitBaseURL.
+func ResolveGitBaseURL(override string) string {
+	if s := strings.TrimSpace(override); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(os.Getenv("PACBOLT_AUR_GIT_BASE")); s != "" {
+		return s
+	}
+	return GitBaseURL
+}
 
 // RPCResponse matches AUR RPC v5 /info JSON output.
 type RPCResponse struct {
@@ -48,6 +72,7 @@ type Package struct {
 	Depends     []string `json:"Depends"`
 	MakeDepends []string `json:"MakeDepends"`
 	CheckDeps   []string `json:"CheckDepends"`
+	Provides    []string `json:"Provides"`
 }
 
 // ForeignPkg represents a locally installed foreign package from `pacman -Qm`.
@@ -65,6 +90,7 @@ type OutdatedPkg struct {
 	Depends          []string
 	MakeDepends      []string
 	CheckDeps        []string
+	Provides         []string
 	IsVCS            bool
 	IsBin            bool
 }
@@ -92,7 +118,7 @@ type BuildOptions struct {
 	DryRun             bool
 	NoInstall          bool
 	NoConfirmAUR       bool // explicit opt-in to skip interactive PKGBUILD/diff review
-	CheckVCS           bool
+	CheckVCS           bool // when true, include -git/-vcs packages even if AUR RPC version didn't bump
 	RPCURL             string
 	GitBaseURL         string
 	PrecheckedOutdated []OutdatedPkg
@@ -161,70 +187,117 @@ func ParseForeignList(output string) []ForeignPkg {
 	return out
 }
 
-// FetchInfo queries AUR RPC v5 in batches for the given package names.
+// FetchInfo queries AUR RPC v5 in concurrent batches (up to 3 in flight) for the given package names.
 func FetchInfo(ctx context.Context, rpcURL string, names []string) (map[string]Package, error) {
-	if rpcURL == "" {
-		rpcURL = RPCURL
-	}
+	rpcURL = ResolveRPCURL(rpcURL)
 	res := make(map[string]Package, len(names))
 	if len(names) == 0 {
 		return res, nil
+	}
+
+	const batchSize = 150
+	var batches [][]string
+	for i := 0; i < len(names); i += batchSize {
+		end := i + batchSize
+		if end > len(names) {
+			end = len(names)
+		}
+		batches = append(batches, names[i:end])
 	}
 
 	client := &http.Client{
 		Timeout:       12 * time.Second,
 		CheckRedirect: noHTTPSDowngradeRedirect,
 	}
-	const batchSize = 150
-	for i := 0; i < len(names); i += batchSize {
-		end := i + batchSize
-		if end > len(names) {
-			end = len(names)
-		}
-		q := url.Values{}
-		for _, n := range names[i:end] {
-			q.Add("arg[]", n)
-		}
-		sep := "?"
-		if strings.Contains(rpcURL, "?") {
-			sep = "&"
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rpcURL+sep+q.Encode(), nil)
-		if err != nil {
-			return res, err
-		}
-		req.Header.Set("User-Agent", "pacbolt/0.3")
-		resp, err := client.Do(req)
-		if err != nil {
-			return res, err
-		}
-		var parsed RPCResponse
-		decErr := json.NewDecoder(io.LimitReader(resp.Body, maxRPCBytes)).Decode(&parsed)
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			return res, fmt.Errorf("AUR RPC returned HTTP %s", resp.Status)
-		}
-		if decErr != nil {
-			return res, fmt.Errorf("decode AUR RPC response: %w", decErr)
-		}
-		if parsed.Type == "error" && parsed.Error != "" {
-			return res, fmt.Errorf("AUR RPC error: %s", parsed.Error)
-		}
-		for _, p := range parsed.Results {
-			if ValidatePkgName(p.Name) != nil {
-				continue
+
+	sem := make(chan struct{}, 3)
+	var (
+		mu       sync.Mutex
+		firstErr error
+		wg       sync.WaitGroup
+	)
+	for _, batch := range batches {
+		b := batch
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if ctx.Err() != nil {
+				return
 			}
-			if p.PackageBase != "" && ValidatePkgName(p.PackageBase) != nil {
-				continue
+			pkgs, err := fetchBatch(ctx, client, rpcURL, b)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				return
 			}
-			res[p.Name] = p
-		}
+			for _, p := range pkgs {
+				if ValidatePkgName(p.Name) != nil {
+					continue
+				}
+				if p.PackageBase != "" && ValidatePkgName(p.PackageBase) != nil {
+					continue
+				}
+				res[p.Name] = p
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return res, firstErr
+	}
+	if ctx.Err() != nil {
+		return res, ctx.Err()
 	}
 	return res, nil
 }
 
+func fetchBatch(ctx context.Context, client *http.Client, rpcURL string, names []string) ([]Package, error) {
+	q := url.Values{}
+	for _, n := range names {
+		q.Add("arg[]", n)
+	}
+	sep := "?"
+	if strings.Contains(rpcURL, "?") {
+		sep = "&"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rpcURL+sep+q.Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "pacbolt/0.4")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	var parsed RPCResponse
+	decErr := json.NewDecoder(io.LimitReader(resp.Body, maxRPCBytes)).Decode(&parsed)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("AUR RPC returned HTTP %s", resp.Status)
+	}
+	if decErr != nil {
+		return nil, fmt.Errorf("decode AUR RPC response: %w", decErr)
+	}
+	if parsed.Type == "error" && parsed.Error != "" {
+		return nil, fmt.Errorf("AUR RPC error: %s", parsed.Error)
+	}
+	return parsed.Results, nil
+}
+
 // CheckOutdated compares local foreign packages against AUR RPC metadata using pure-Go ALPM vercmp.
+// Use CheckOutdatedWithVCS when you also want VCS (-git/-vcs) packages flagged for rebuild.
 func CheckOutdated(ctx context.Context, foreign []ForeignPkg, rpcURL string) ([]OutdatedPkg, map[string]Package, error) {
+	return CheckOutdatedWithVCS(ctx, foreign, rpcURL, false)
+}
+
+// CheckOutdatedWithVCS compares local foreign packages against AUR RPC metadata, optionally
+// including VCS (-git/-svn/etc.) packages even when RPC version <= installed version.
+func CheckOutdatedWithVCS(ctx context.Context, foreign []ForeignPkg, rpcURL string, includeVCS bool) ([]OutdatedPkg, map[string]Package, error) {
 	names := make([]string, 0, len(foreign))
 	for _, f := range foreign {
 		if strings.HasSuffix(f.Name, "-debug") {
@@ -249,14 +322,15 @@ func CheckOutdated(ctx context.Context, foreign []ForeignPkg, rpcURL string) ([]
 		if strings.TrimSpace(pkg.Version) == "" || strings.HasPrefix(pkg.Version, "-") {
 			continue
 		}
-		if CompareVersions(pkg.Version, f.Version) > 0 {
-			base := pkg.PackageBase
-			if base == "" {
-				base = f.Name
-			}
-			if ValidatePkgName(base) != nil {
-				continue
-			}
+		base := pkg.PackageBase
+		if base == "" {
+			base = f.Name
+		}
+		if ValidatePkgName(base) != nil {
+			continue
+		}
+		isVCS := IsVCSPackage(f.Name) || IsVCSPackage(base)
+		if CompareVersions(pkg.Version, f.Version) > 0 || (includeVCS && isVCS) {
 			outdated = append(outdated, OutdatedPkg{
 				Name:             f.Name,
 				InstalledVersion: f.Version,
@@ -265,7 +339,8 @@ func CheckOutdated(ctx context.Context, foreign []ForeignPkg, rpcURL string) ([]
 				Depends:          pkg.Depends,
 				MakeDepends:      pkg.MakeDepends,
 				CheckDeps:        pkg.CheckDeps,
-				IsVCS:            IsVCSPackage(f.Name),
+				Provides:         pkg.Provides,
+				IsVCS:            isVCS,
 				IsBin:            IsBinPackage(f.Name),
 			})
 		}
@@ -278,13 +353,11 @@ func CheckOutdated(ctx context.Context, foreign []ForeignPkg, rpcURL string) ([]
 
 // FindBinAlternatives checks if any source-built foreign packages have a -bin equivalent in AUR.
 func FindBinAlternatives(ctx context.Context, foreign []ForeignPkg, rpcURL string) ([]BinAlternative, error) {
-	// Pass 1: build complete installed set first (pacman -Qm is alphabetical so "foo" precedes "foo-bin").
 	installed := make(map[string]bool, len(foreign))
 	for _, f := range foreign {
 		installed[f.Name] = true
 	}
 
-	// Pass 2: collect unique -bin candidates.
 	var candidates []string
 	mapping := map[string]string{}
 	for _, f := range foreign {
@@ -337,20 +410,31 @@ func FindBinAlternatives(ctx context.Context, foreign []ForeignPkg, rpcURL strin
 }
 
 // GroupByLayers performs a topological layering of AUR packages based on inter-AUR dependencies
-// (Depends, MakeDepends, and CheckDeps) so independent packages can build in parallel.
+// (Depends, MakeDepends, CheckDeps, and virtual Provides) so independent packages build in parallel.
 func GroupByLayers(pkgs []OutdatedPkg) [][]OutdatedPkg {
 	byName := make(map[string]OutdatedPkg, len(pkgs))
 	remaining := make(map[string]bool, len(pkgs))
+	// Map virtual provides -> list of package names providing it.
+	providers := map[string][]string{}
 	for _, p := range pkgs {
 		byName[p.Name] = p
 		remaining[p.Name] = true
+		providers[p.Name] = append(providers[p.Name], p.Name)
+		for _, prov := range p.Provides {
+			pn := stripVersionConstraint(prov)
+			if pn != "" {
+				providers[pn] = append(providers[pn], p.Name)
+			}
+		}
 	}
 
 	hasRemainingDep := func(name string, deps []string) bool {
 		for _, dep := range deps {
 			depName := stripVersionConstraint(dep)
-			if depName != name && remaining[depName] {
-				return true
+			for _, provOwner := range providers[depName] {
+				if provOwner != name && remaining[provOwner] {
+					return true
+				}
 			}
 		}
 		return false
@@ -379,6 +463,39 @@ func GroupByLayers(pkgs []OutdatedPkg) [][]OutdatedPkg {
 	return layers
 }
 
+func hardenedGitArgs(gitBaseURL string, extra ...string) []string {
+	args := []string{
+		"-c", "protocol.allow=never",
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "http.lowSpeedLimit=1024",
+		"-c", "http.lowSpeedTime=30",
+	}
+	switch {
+	case strings.HasPrefix(gitBaseURL, "https://"):
+		args = append(args, "-c", "protocol.https.allow=always")
+	case strings.HasPrefix(gitBaseURL, "http://"):
+		args = append(args, "-c", "protocol.http.allow=always")
+	case filepath.IsAbs(gitBaseURL) || strings.HasPrefix(gitBaseURL, "file://"):
+		args = append(args, "-c", "protocol.file.allow=always")
+	}
+	return append(args, extra...)
+}
+
+func runHardenedGit(ctx context.Context, gitBaseURL string, args ...string) ([]byte, error) {
+	tctx, cancel := context.WithTimeout(ctx, perRepoGitTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(tctx, "git", hardenedGitArgs(gitBaseURL, args...)...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 3 * time.Second
+	return cmd.CombinedOutput()
+}
+
 // SyncRepos concurrently shallow-clones or fetch+resets AUR PKGBUILD repositories safely.
 func SyncRepos(ctx context.Context, pkgs []OutdatedPkg, cacheDir, gitBaseURL string, concurrency int) SyncResult {
 	res := SyncResult{
@@ -386,9 +503,7 @@ func SyncRepos(ctx context.Context, pkgs []OutdatedPkg, cacheDir, gitBaseURL str
 		PrevCommits: map[string]string{},
 		Errors:      map[string]error{},
 	}
-	if gitBaseURL == "" {
-		gitBaseURL = GitBaseURL
-	}
+	gitBaseURL = ResolveGitBaseURL(gitBaseURL)
 	if concurrency <= 0 {
 		concurrency = 8
 	}
@@ -409,17 +524,6 @@ func SyncRepos(ctx context.Context, pkgs []OutdatedPkg, cacheDir, gitBaseURL str
 			bases[base] = true
 			baseList = append(baseList, base)
 		}
-	}
-
-	gitProtoFlags := []string{"-c", "protocol.allow=never", "-c", "core.hooksPath=/dev/null"}
-	switch {
-	case strings.HasPrefix(gitBaseURL, "https://"):
-		gitProtoFlags = append(gitProtoFlags, "-c", "protocol.https.allow=always")
-	case strings.HasPrefix(gitBaseURL, "http://"):
-		gitProtoFlags = append(gitProtoFlags, "-c", "protocol.http.allow=always")
-	default:
-		// Local bare repos in tests.
-		gitProtoFlags = append(gitProtoFlags, "-c", "protocol.file.allow=always")
 	}
 
 	var mu sync.Mutex
@@ -458,7 +562,7 @@ func SyncRepos(ctx context.Context, pkgs []OutdatedPkg, cacheDir, gitBaseURL str
 				}
 				repoURL := strings.TrimRight(gitBaseURL, "/") + "/" + base + ".git"
 
-				prevCommit, err := syncOneRepo(ctx, gitProtoFlags, repoURL, dir)
+				prevCommit, err := syncOneRepo(ctx, gitBaseURL, repoURL, dir)
 				mu.Lock()
 				if err != nil {
 					res.Errors[base] = err
@@ -476,33 +580,25 @@ func SyncRepos(ctx context.Context, pkgs []OutdatedPkg, cacheDir, gitBaseURL str
 	return res
 }
 
-func syncOneRepo(ctx context.Context, protoFlags []string, repoURL, dir string) (prevCommit string, err error) {
+func syncOneRepo(ctx context.Context, gitBaseURL, repoURL, dir string) (prevCommit string, err error) {
 	if _, statErr := os.Stat(filepath.Join(dir, ".git")); statErr == nil {
-		if out, hErr := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "HEAD").Output(); hErr == nil {
+		if out, hErr := runHardenedGit(ctx, gitBaseURL, "-C", dir, "rev-parse", "HEAD"); hErr == nil {
 			prevCommit = strings.TrimSpace(string(out))
 		}
-		// Fetch explicitly from repoURL (never trusting local .git/config origin) and hard-reset
-		// so dirty PKGBUILDs, detached HEADs, or maintainer force-pushes never fail.
-		fetchArgs := append(append([]string{}, protoFlags...), "-C", dir, "fetch", "--depth=1", "--quiet", "--", repoURL, "HEAD")
-		if out, fErr := exec.CommandContext(ctx, "git", fetchArgs...).CombinedOutput(); fErr == nil {
-			resetArgs := append(append([]string{}, protoFlags...), "-C", dir, "reset", "--hard", "--quiet", "FETCH_HEAD")
-			if rOut, rErr := exec.CommandContext(ctx, "git", resetArgs...).CombinedOutput(); rErr == nil {
+		if _, fErr := runHardenedGit(ctx, gitBaseURL, "-C", dir, "fetch", "--depth=1", "--quiet", "--", repoURL, "HEAD"); fErr == nil {
+			if _, rErr := runHardenedGit(ctx, gitBaseURL, "-C", dir, "reset", "--hard", "--quiet", "FETCH_HEAD"); rErr == nil {
+				// Clean untracked artifacts left over from previous builds that could collide.
+				_, _ = runHardenedGit(ctx, gitBaseURL, "-C", dir, "clean", "-fdq")
 				return prevCommit, nil
-			} else {
-				_ = rOut
 			}
-		} else {
-			_ = out
 		}
-		// Fall back to a clean re-clone if the cached repo is damaged.
 		_ = os.RemoveAll(dir)
 		prevCommit = ""
 	} else {
 		_ = os.RemoveAll(dir)
 	}
 
-	cloneArgs := append(append([]string{}, protoFlags...), "clone", "--depth=1", "--quiet", "--", repoURL, dir)
-	if out, cErr := exec.CommandContext(ctx, "git", cloneArgs...).CombinedOutput(); cErr != nil {
+	if out, cErr := runHardenedGit(ctx, gitBaseURL, "clone", "--depth=1", "--quiet", "--", repoURL, dir); cErr != nil {
 		return "", fmt.Errorf("git clone %s: %w (%s)", repoURL, cErr, strings.TrimSpace(string(out)))
 	}
 	return prevCommit, nil
@@ -511,15 +607,19 @@ func syncOneRepo(ctx context.Context, protoFlags []string, repoURL, dir string) 
 // DefaultCacheDirs returns safe user-scoped cache and package output directories.
 func DefaultCacheDirs() (aurDir, pkgDest string, err error) {
 	base, err := os.UserCacheDir()
-	if err != nil || strings.TrimSpace(base) == "" {
+	if err != nil {
 		return "", "", fmt.Errorf("resolve user cache dir: %w", err)
+	}
+	if strings.TrimSpace(base) == "" {
+		return "", "", errors.New("resolved empty user cache dir")
 	}
 	return filepath.Join(base, "pacbolt", "aur"), filepath.Join(base, "pacbolt", "aur-pkgs"), nil
 }
 
-// Run checks outdated AUR packages, fetches PKGBUILDs concurrently, requires PKGBUILD review
-// (unless NoConfirmAUR), prefetches sources in parallel, batches official repo dependencies,
-// builds independent packages concurrently per topological layer, and installs each layer atomically.
+// Run checks outdated AUR packages, fetches PKGBUILDs concurrently, requires full review of
+// PKGBUILD + *.install + tracked files (unless NoConfirmAUR), installs official-repo deps once,
+// drops sudo tickets before every untrusted makepkg call, prefetches sources concurrently,
+// builds independent packages concurrently into private per-run PKGDESTs, and installs each layer.
 func Run(ctx context.Context, opts BuildOptions) (BuildResult, error) {
 	start := time.Now()
 	var res BuildResult
@@ -543,6 +643,8 @@ func Run(ctx context.Context, opts BuildOptions) (BuildResult, error) {
 	if opts.Concurrency <= 0 {
 		opts.Concurrency = 4
 	}
+	rpcURL := ResolveRPCURL(opts.RPCURL)
+	gitBase := ResolveGitBaseURL(opts.GitBaseURL)
 
 	var outdated []OutdatedPkg
 	if opts.HasPrechecked {
@@ -559,7 +661,7 @@ func Run(ctx context.Context, opts BuildOptions) (BuildResult, error) {
 		}
 		fmt.Printf("==> [AUR] Checking %d foreign packages via batched RPC v5...\n", len(foreign))
 		var cErr error
-		outdated, _, cErr = CheckOutdated(ctx, foreign, opts.RPCURL)
+		outdated, _, cErr = CheckOutdatedWithVCS(ctx, foreign, rpcURL, opts.CheckVCS)
 		if cErr != nil {
 			return res, fmt.Errorf("check AUR updates: %w", cErr)
 		}
@@ -593,22 +695,38 @@ func Run(ctx context.Context, opts BuildOptions) (BuildResult, error) {
 		synced = *opts.PreSynced
 	} else {
 		fmt.Printf("==> [AUR] Syncing PKGBUILDs concurrently (shallow clones -> %s)...\n", opts.CacheDir)
-		synced = SyncRepos(ctx, outdated, opts.CacheDir, opts.GitBaseURL, max(opts.Concurrency, 6))
+		syncCtx, cancelSync := context.WithTimeout(ctx, 3*time.Minute)
+		synced = SyncRepos(syncCtx, outdated, opts.CacheDir, gitBase, max(opts.Concurrency, 6))
+		cancelSync()
 	}
 	res.ClonedRepos = len(synced.Paths)
-	for base, e := range synced.Errors {
-		res.Failed = append(res.Failed, BuildFailure{Name: base, Err: e})
+
+	// Map each PackageBase to all wanted installed pkgnames from it.
+	wantedByBase := map[string]map[string]bool{}
+	for _, p := range outdated {
+		if wantedByBase[p.PackageBase] == nil {
+			wantedByBase[p.PackageBase] = map[string]bool{}
+		}
+		wantedByBase[p.PackageBase][p.Name] = true
 	}
 
-	// Security gate: review PKGBUILDs/diffs BEFORE running any makepkg command
-	// (because even `makepkg --verifysource` and `--packagelist` execute bash in PKGBUILD).
+	// Track failed package names (including all sibling split names of sync-failed bases!).
+	failedPkgs := map[string]bool{}
+	for base, e := range synced.Errors {
+		res.Failed = append(res.Failed, BuildFailure{Name: base, Err: e})
+		for pkgName := range wantedByBase[base] {
+			failedPkgs[pkgName] = true
+		}
+	}
+
+	// Security gate: display FULL PKGBUILD + *.install + tracked files/diffs BEFORE any makepkg runs.
 	approvedBases := map[string]bool{}
 	if opts.NoConfirmAUR {
 		for base := range synced.Paths {
 			approvedBases[base] = true
 		}
 	} else {
-		approved, err := reviewPKGBUILDs(ctx, outdated, synced)
+		approved, err := reviewPKGBUILDs(ctx, gitBase, outdated, synced)
 		if err != nil {
 			return res, err
 		}
@@ -624,29 +742,52 @@ func Run(ctx context.Context, opts BuildOptions) (BuildResult, error) {
 	if err := os.MkdirAll(opts.PkgDest, 0o700); err != nil {
 		return res, fmt.Errorf("create PKGDEST %s: %w", opts.PkgDest, err)
 	}
-
-	// Invalidate any hot sudo ticket from an earlier `pacman -Syu` before running untrusted PKGBUILDs.
-	_ = exec.CommandContext(ctx, "sudo", "-k").Run()
-
-	// Map each PackageBase to the exact set of installed pkgnames we want from it (split-package safety!).
-	wantedByBase := map[string]map[string]bool{}
-	for _, p := range outdated {
-		if wantedByBase[p.PackageBase] == nil {
-			wantedByBase[p.PackageBase] = map[string]bool{}
-		}
-		wantedByBase[p.PackageBase][p.Name] = true
+	srcDestRoot := filepath.Join(opts.CacheDir, "srcdest")
+	if err := os.MkdirAll(srcDestRoot, 0o700); err != nil {
+		return res, fmt.Errorf("create SRCDEST root %s: %w", srcDestRoot, err)
 	}
+
+	// Install ALL missing official-repo dependencies ONCE across all approved packages
+	// (avoids per-layer pacman -T / sudo password prompts and includes split-package deps!).
+	if !opts.NoInstall {
+		var approvedPkgs []OutdatedPkg
+		for _, p := range outdated {
+			if approvedBases[p.PackageBase] && !failedPkgs[p.Name] {
+				approvedPkgs = append(approvedPkgs, p)
+			}
+		}
+		if depErr := installMissingRepoDeps(ctx, approvedPkgs, outdated); depErr != nil {
+			return res, fmt.Errorf("install official-repo dependencies for AUR: %w", depErr)
+		}
+	}
+
+	// Drop any warm sudo timestamp IMMEDIATELY before running untrusted makepkg (--verifysource / build)!
+	if err := dropSudoTicket(ctx); err != nil {
+		return res, err
+	}
+
+	// Start concurrent source prefetch across ALL approved bases immediately so network
+	// fetches for layer N+1 overlap with compilation of layer N!
+	approvedBaseList := make([]string, 0, len(approvedBases))
+	for b := range approvedBases {
+		if _, ok := synced.Paths[b]; ok {
+			approvedBaseList = append(approvedBaseList, b)
+		}
+	}
+	sort.Strings(approvedBaseList)
+	prefetchDone := startBackgroundPrefetch(ctx, approvedBaseList, synced.Paths, srcDestRoot, opts.PkgDest, max(opts.Concurrency, 4))
 
 	layers := GroupByLayers(outdated)
 	builtBases := map[string]bool{}
-	failedPkgs := map[string]bool{}
 
 	for li, layer := range layers {
 		var toBuild []OutdatedPkg
 		for _, p := range layer {
 			if hasFailedDep(p, failedPkgs) {
 				res.Failed = append(res.Failed, BuildFailure{Name: p.Name, Err: errors.New("skipped due to failed AUR dependency")})
-				failedPkgs[p.Name] = true
+				for sib := range wantedByBase[p.PackageBase] {
+					failedPkgs[sib] = true
+				}
 				continue
 			}
 			base := p.PackageBase
@@ -663,11 +804,10 @@ func Run(ctx context.Context, opts BuildOptions) (BuildResult, error) {
 			continue
 		}
 
-		// Batch-install missing official-repo dependencies for the entire layer in ONE pacman -S call
-		// so makepkg workers can build concurrently without pacman db.lck races!
-		if !opts.NoInstall {
-			if depErr := installMissingRepoDeps(ctx, toBuild, outdated); depErr != nil {
-				fmt.Printf("==> [AUR] Warning: batched repo dep install failed (%v); falling back to per-package syncdeps\n", depErr)
+		// Ensure sudo ticket is cold before every layer's untrusted makepkg builds (crucial after layer N's `sudo pacman -U`!).
+		if li > 0 {
+			if err := dropSudoTicket(ctx); err != nil {
+				return res, err
 			}
 		}
 
@@ -675,40 +815,34 @@ func Run(ctx context.Context, opts BuildOptions) (BuildResult, error) {
 		if buildWorkers > len(toBuild) {
 			buildWorkers = len(toBuild)
 		}
+		if cpus := runtime.NumCPU(); buildWorkers > cpus {
+			buildWorkers = cpus
+		}
 		if buildWorkers < 1 {
 			buildWorkers = 1
 		}
-		fmt.Printf("==> [AUR] Layer %d/%d: prefetching sources & building %d package base(s) (workers=%d)...\n",
+		fmt.Printf("==> [AUR] Layer %d/%d: building %d package base(s) (workers=%d)...\n",
 			li+1, len(layers), len(toBuild), buildWorkers)
 
-		prefetchSources(ctx, toBuild, synced.Paths, opts.PkgDest, max(opts.Concurrency, 4))
-
-		// Re-drop sudo timestamp right after batched dep install and before parallel makepkg builds.
-		_ = exec.CommandContext(ctx, "sudo", "-k").Run()
-
-		// Scale MAKEFLAGS per worker so parallel builds don't oversubscribe CPU/RAM.
-		perWorkerJobs := runtime.NumCPU() / buildWorkers
-		if perWorkerJobs < 1 {
-			perWorkerJobs = 1
-		}
-
-		layerFiles, layerFails := buildLayerParallel(ctx, toBuild, synced.Paths, wantedByBase, opts.PkgDest, buildWorkers, perWorkerJobs)
+		layerFiles, layerFails := buildLayerParallel(ctx, toBuild, synced.Paths, wantedByBase, prefetchDone, srcDestRoot, opts.PkgDest, buildWorkers)
 		for _, bf := range layerFails {
 			res.Failed = append(res.Failed, bf)
 			failedPkgs[bf.Name] = true
+			for _, p := range toBuild {
+				if p.Name == bf.Name || p.PackageBase == bf.Name {
+					for sib := range wantedByBase[p.PackageBase] {
+						failedPkgs[sib] = true
+					}
+				}
+			}
 			fmt.Printf("    [FAIL] %s: %v\n", bf.Name, bf.Err)
 		}
 		res.BuiltPkgs = append(res.BuiltPkgs, layerFiles...)
 
-		// Install this layer immediately so dependent layers compile/link against the new versions!
 		if len(layerFiles) > 0 && !opts.NoInstall {
 			fmt.Printf("==> [AUR] Installing %d built package(s) from layer %d in a single pacman -U transaction...\n", len(layerFiles), li+1)
 			args := append([]string{"-U", "--needed", "--"}, layerFiles...)
-			cmd := exec.CommandContext(ctx, "sudo", append([]string{"pacman"}, args...)...)
-			cmd.Stdin = os.Stdin
-			cmd.Stdout = os.Stdout
-			cmd.Stderr = os.Stderr
-			if err := cmd.Run(); err != nil {
+			if err := runInteractiveSudoPacman(ctx, args); err != nil {
 				return res, fmt.Errorf("batched pacman -U failed: %w", err)
 			}
 		}
@@ -722,7 +856,33 @@ func Run(ctx context.Context, opts BuildOptions) (BuildResult, error) {
 	return res, nil
 }
 
-func reviewPKGBUILDs(ctx context.Context, outdated []OutdatedPkg, synced SyncResult) (map[string]bool, error) {
+func dropSudoTicket(ctx context.Context) error {
+	if _, err := exec.LookPath("sudo"); err != nil {
+		return nil
+	}
+	if err := exec.CommandContext(ctx, "sudo", "-k").Run(); err != nil {
+		return fmt.Errorf("failed to invalidate sudo timestamp before untrusted AUR build: %w", err)
+	}
+	return nil
+}
+
+func runInteractiveSudoPacman(ctx context.Context, pacmanArgs []string) error {
+	cmd := exec.CommandContext(ctx, "sudo", append([]string{"pacman"}, pacmanArgs...)...)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	// Forward SIGINT cleanly so pacman releases db.lck gracefully rather than SIGKILLing sudo.
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return cmd.Process.Signal(os.Interrupt)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 10 * time.Second
+	return cmd.Run()
+}
+
+func reviewPKGBUILDs(ctx context.Context, gitBase string, outdated []OutdatedPkg, synced SyncResult) (map[string]bool, error) {
 	approved := map[string]bool{}
 	seen := map[string]bool{}
 	reader := bufio.NewReader(os.Stdin)
@@ -737,22 +897,25 @@ func reviewPKGBUILDs(ctx context.Context, outdated []OutdatedPkg, synced SyncRes
 		if !ok {
 			continue
 		}
-		fmt.Printf("\n--- PKGBUILD review: %s (%s -> %s) ---\n", base, p.InstalledVersion, p.AURVersion)
+
+		fmt.Printf("\n================ PKGBUILD Review: %s (%s -> %s) ================\n", base, p.InstalledVersion, p.AURVersion)
+		shownFull := false
 		if prev := synced.PrevCommits[base]; prev != "" {
-			diffCmd := exec.CommandContext(ctx, "git", "-C", dir, "diff", prev+"..HEAD", "--stat", "--", "PKGBUILD", "*.install")
-			if out, err := diffCmd.Output(); err == nil && len(bytes.TrimSpace(out)) > 0 {
-				fmt.Print(string(out))
-			}
-			fullDiff := exec.CommandContext(ctx, "git", "-C", dir, "diff", prev+"..HEAD", "--", "PKGBUILD")
-			if out, err := fullDiff.Output(); err == nil {
-				printTruncated(string(out), 80)
-			}
-		} else {
-			if body, err := os.ReadFile(filepath.Join(dir, "PKGBUILD")); err == nil {
-				printTruncated(string(body), 80)
+			out, err := runHardenedGit(ctx, gitBase, "-C", dir, "diff", "--no-ext-diff", prev+"..HEAD", "--", ".")
+			if err == nil && len(bytes.TrimSpace(out)) > 0 {
+				fmt.Println(sanitizeTerminalOutput(string(out)))
+				shownFull = true
+			} else {
+				fmt.Println("(Showing full repository files: no diff or commit history rewritten)")
 			}
 		}
-		fmt.Printf("Approve building %s? [y/N/a(ll)/q(uit)]: ", base)
+		if !shownFull {
+			if err := displayRepoFiles(ctx, gitBase, dir); err != nil {
+				return approved, fmt.Errorf("failed to display files for review of %s: %w", base, err)
+			}
+		}
+
+		fmt.Printf("Approve building %s? [y/N/q(uit)]: ", base)
 		line, err := reader.ReadString('\n')
 		if err != nil && len(line) == 0 {
 			return approved, errors.New("aborted PKGBUILD review (non-interactive stdin; pass --noconfirm-aur to opt out of review)")
@@ -761,11 +924,6 @@ func reviewPKGBUILDs(ctx context.Context, outdated []OutdatedPkg, synced SyncRes
 		switch ans {
 		case "y", "yes":
 			approved[base] = true
-		case "a", "all":
-			for b := range synced.Paths {
-				approved[b] = true
-			}
-			return approved, nil
 		case "q", "quit":
 			return approved, errors.New("cancelled by user during PKGBUILD review")
 		default:
@@ -775,24 +933,81 @@ func reviewPKGBUILDs(ctx context.Context, outdated []OutdatedPkg, synced SyncRes
 	return approved, nil
 }
 
-func printTruncated(s string, maxLines int) {
-	lines := strings.Split(s, "\n")
-	if len(lines) <= maxLines {
-		fmt.Println(s)
-		return
+func displayRepoFiles(ctx context.Context, gitBase, dir string) error {
+	out, err := runHardenedGit(ctx, gitBase, "-C", dir, "ls-files")
+	if err != nil {
+		return err
 	}
-	fmt.Println(strings.Join(lines[:maxLines], "\n"))
-	fmt.Printf("... (%d more lines omitted)\n", len(lines)-maxLines)
+	files := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if len(files) == 0 {
+		return errors.New("repository contains no tracked files")
+	}
+	for _, rel := range files {
+		rel = strings.TrimSpace(rel)
+		if rel == "" || rel == ".SRCINFO" || rel == ".gitignore" {
+			continue
+		}
+		p := filepath.Join(dir, rel)
+		info, sErr := os.Lstat(p)
+		if sErr != nil {
+			return sErr
+		}
+		fmt.Printf("\n--- %s ---\n", rel)
+		if info.Mode()&os.ModeSymlink != 0 {
+			target, _ := os.Readlink(p)
+			fmt.Printf("[symlink -> %s]\n", sanitizeTerminalOutput(target))
+			continue
+		}
+		body, rErr := os.ReadFile(p)
+		if rErr != nil {
+			return rErr
+		}
+		fmt.Println(sanitizeTerminalOutput(string(body)))
+	}
+	return nil
 }
 
-func installMissingRepoDeps(ctx context.Context, layer []OutdatedPkg, allAUR []OutdatedPkg) error {
+// sanitizeTerminalOutput strips ANSI/control escapes (except \n and \t) so malicious PKGBUILDs
+// cannot spoof or hide lines during review.
+func sanitizeTerminalOutput(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == 0x1b {
+			// Skip ANSI CSI sequence if present.
+			if i+1 < len(s) && s[i+1] == '[' {
+				i += 2
+				for i < len(s) && !(s[i] >= '@' && s[i] <= '~') {
+					i++
+				}
+			}
+			continue
+		}
+		if c < 0x20 && c != '\n' && c != '\t' {
+			continue
+		}
+		if c == 0x7f {
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func installMissingRepoDeps(ctx context.Context, approved []OutdatedPkg, allAUR []OutdatedPkg) error {
 	aurSet := map[string]bool{}
 	for _, p := range allAUR {
 		aurSet[p.Name] = true
+		for _, prov := range p.Provides {
+			if pn := stripVersionConstraint(prov); pn != "" {
+				aurSet[pn] = true
+			}
+		}
 	}
 	var depSpecs []string
 	seen := map[string]bool{}
-	for _, p := range layer {
+	for _, p := range approved {
 		for _, list := range [][]string{p.Depends, p.MakeDepends, p.CheckDeps} {
 			for _, d := range list {
 				d = strings.TrimSpace(d)
@@ -811,7 +1026,6 @@ func installMissingRepoDeps(ctx context.Context, layer []OutdatedPkg, allAUR []O
 	if len(depSpecs) == 0 {
 		return nil
 	}
-	// `pacman -T` outputs unsatisfied dependencies (exits 127 when any are missing).
 	out, _ := exec.CommandContext(ctx, "pacman", append([]string{"-T", "--"}, depSpecs...)...).Output()
 	var missing []string
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
@@ -825,52 +1039,64 @@ func installMissingRepoDeps(ctx context.Context, layer []OutdatedPkg, allAUR []O
 		return nil
 	}
 	fmt.Printf("==> [AUR] Installing %d missing official-repo dependency(ies): %s\n", len(missing), strings.Join(missing, " "))
-	args := append([]string{"pacman", "-S", "--asdeps", "--needed", "--"}, missing...)
-	cmd := exec.CommandContext(ctx, "sudo", args...)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	return runInteractiveSudoPacman(ctx, append([]string{"-S", "--asdeps", "--needed", "--"}, missing...))
 }
 
-func prefetchSources(ctx context.Context, pkgs []OutdatedPkg, repoPaths map[string]string, pkgDest string, concurrency int) {
-	if len(pkgs) == 0 {
-		return
+func startBackgroundPrefetch(ctx context.Context, bases []string, repoPaths map[string]string, srcDestRoot, pkgDest string, concurrency int) map[string]<-chan struct{} {
+	doneMap := make(map[string]chan struct{}, len(bases))
+	roMap := make(map[string]<-chan struct{}, len(bases))
+	for _, b := range bases {
+		ch := make(chan struct{})
+		doneMap[b] = ch
+		roMap[b] = ch
+	}
+	if len(bases) == 0 {
+		return roMap
 	}
 	if concurrency <= 0 {
 		concurrency = 4
 	}
-	jobs := make(chan OutdatedPkg, len(pkgs))
-	for _, p := range pkgs {
-		jobs <- p
+	jobs := make(chan string, len(bases))
+	for _, b := range bases {
+		jobs <- b
 	}
 	close(jobs)
 
 	workers := concurrency
-	if workers > len(pkgs) {
-		workers = len(pkgs)
+	if workers > len(bases) {
+		workers = len(bases)
 	}
-	var wg sync.WaitGroup
 	for i := 0; i < workers; i++ {
-		wg.Add(1)
 		go func() {
-			defer wg.Done()
-			for p := range jobs {
-				if ctx.Err() != nil {
-					return
-				}
-				dir := repoPaths[p.PackageBase]
-				if dir == "" {
-					continue
-				}
-				cmd := exec.CommandContext(ctx, "makepkg", "--verifysource", "--nodeps", "--noconfirm")
-				cmd.Dir = dir
-				cmd.Env = append(os.Environ(), "PKGDEST="+pkgDest, "PKGEXT=.pkg.tar")
-				_ = cmd.Run()
+			for base := range jobs {
+				func() {
+					defer close(doneMap[base])
+					if ctx.Err() != nil {
+						return
+					}
+					dir := repoPaths[base]
+					if dir == "" {
+						return
+					}
+					perBaseSrc := filepath.Join(srcDestRoot, base)
+					_ = os.MkdirAll(perBaseSrc, 0o700)
+					cmd := exec.CommandContext(ctx, "makepkg", "--verifysource", "--nodeps", "--noconfirm")
+					cmd.Dir = dir
+					cmd.Env = append(os.Environ(), "SRCDEST="+perBaseSrc, "PKGDEST="+pkgDest, "PKGEXT=.pkg.tar")
+					cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+					cmd.Cancel = func() error {
+						if cmd.Process != nil {
+							return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+						}
+						return nil
+					}
+					cmd.WaitDelay = 5 * time.Second
+					_ = cmd.Run()
+				}()
 			}
 		}()
 	}
-	wg.Wait()
+	return roMap
 }
 
 func buildLayerParallel(
@@ -878,9 +1104,10 @@ func buildLayerParallel(
 	toBuild []OutdatedPkg,
 	repoPaths map[string]string,
 	wantedByBase map[string]map[string]bool,
-	pkgDest string,
+	prefetchDone map[string]<-chan struct{},
+	srcDestRoot string,
+	pkgDestRoot string,
 	workers int,
-	perWorkerJobs int,
 ) ([]string, []BuildFailure) {
 	var (
 		mu       sync.Mutex
@@ -893,18 +1120,38 @@ func buildLayerParallel(
 	}
 	close(jobs)
 
+	// Distribute CPU cores evenly across workers without leaving remainder cores idle.
+	cpus := runtime.NumCPU()
+	baseJobs := cpus / workers
+	if baseJobs < 1 {
+		baseJobs = 1
+	}
+	remJobs := cpus % workers
+
 	var wg sync.WaitGroup
 	for i := 0; i < workers; i++ {
+		workerMakeJobs := baseJobs
+		if i < remJobs {
+			workerMakeJobs++
+		}
 		wg.Add(1)
-		go func() {
+		go func(makeJobs int) {
 			defer wg.Done()
 			for p := range jobs {
 				if ctx.Err() != nil {
 					return
 				}
+				if ch, ok := prefetchDone[p.PackageBase]; ok {
+					select {
+					case <-ch:
+					case <-ctx.Done():
+						return
+					}
+				}
 				dir := repoPaths[p.PackageBase]
 				wanted := wantedByBase[p.PackageBase]
-				files, err := buildOne(ctx, dir, pkgDest, wanted, p.IsVCS, perWorkerJobs, workers == 1)
+				perBaseSrc := filepath.Join(srcDestRoot, p.PackageBase)
+				files, err := buildOne(ctx, dir, perBaseSrc, pkgDestRoot, p.PackageBase, wanted, makeJobs, workers == 1)
 				mu.Lock()
 				if err != nil {
 					fails = append(fails, BuildFailure{Name: p.Name, Err: err})
@@ -914,48 +1161,103 @@ func buildLayerParallel(
 				}
 				mu.Unlock()
 			}
-		}()
+		}(workerMakeJobs)
 	}
 	wg.Wait()
 	return uniqueStrings(allFiles), fails
 }
 
-func buildOne(ctx context.Context, dir, pkgDest string, wanted map[string]bool, isVCS bool, makeJobs int, streamOutput bool) ([]string, error) {
-	cleanDest := filepath.Clean(pkgDest)
+// tailBuffer is a bounded, concurrency-safe ring buffer that retains only the last `limit` bytes
+// of verbose makepkg output so parallel builds cannot exhaust RAM.
+type tailBuffer struct {
+	mu    sync.Mutex
+	buf   []byte
+	limit int
+}
+
+func newTailBuffer(limit int) *tailBuffer {
+	return &tailBuffer{limit: limit}
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(p) >= t.limit {
+		t.buf = append(t.buf[:0], p[len(p)-t.limit:]...)
+		return len(p), nil
+	}
+	if len(t.buf)+len(p) > t.limit {
+		drop := len(t.buf) + len(p) - t.limit
+		copy(t.buf, t.buf[drop:])
+		t.buf = t.buf[:len(t.buf)-drop]
+	}
+	t.buf = append(t.buf, p...)
+	return len(p), nil
+}
+
+func (t *tailBuffer) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return string(t.buf)
+}
+
+func buildOne(ctx context.Context, dir, perBaseSrc, pkgDestRoot, pkgBase string, wanted map[string]bool, makeJobs int, streamOutput bool) ([]string, error) {
+	_ = os.MkdirAll(perBaseSrc, 0o700)
+	// Build into a fresh private per-run directory so earlier untrusted builds or stale
+	// same-version files in a shared PKGDEST can NEVER poison or symlink-hijack outputs!
+	runDest, err := os.MkdirTemp(pkgDestRoot, "run-"+pkgBase+"-*")
+	if err != nil {
+		return nil, fmt.Errorf("create private PKGDEST: %w", err)
+	}
+	if err := os.Chmod(runDest, 0o700); err != nil {
+		_ = os.RemoveAll(runDest)
+		return nil, err
+	}
+
+	cleanDest := filepath.Clean(runDest)
 	env := append(os.Environ(),
+		"SRCDEST="+perBaseSrc,
 		"PKGDEST="+cleanDest,
 		"PKGEXT=.pkg.tar",
 		fmt.Sprintf("MAKEFLAGS=-j%d", makeJobs),
 	)
 
-	// Reuse already-built package files in PKGDEST for non-VCS packages instead of rebuilding!
-	if !isVCS {
-		if existing, err := listBuiltMatchingPackages(ctx, dir, cleanDest, wanted, env); err == nil && len(existing) >= len(wanted) && len(existing) > 0 {
-			return existing, nil
-		}
-	}
-
 	cmd := exec.CommandContext(ctx, "makepkg", "--noconfirm")
 	cmd.Dir = dir
 	cmd.Env = env
-	var outputBuf bytes.Buffer
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 5 * time.Second
+
+	var tail *tailBuffer
 	if streamOutput {
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 	} else {
-		cmd.Stdout = &outputBuf
-		cmd.Stderr = &outputBuf
+		tail = newTailBuffer(tailBufBytes)
+		cmd.Stdout = tail
+		cmd.Stderr = tail
 	}
+
 	if err := cmd.Run(); err != nil {
-		// Exit code 13 = makepkg E_ALREADY_BUILT (packages already built in PKGDEST).
 		var exitErr *exec.ExitError
 		if !(errors.As(err, &exitErr) && exitErr.ExitCode() == 13) {
-			tail := strings.TrimSpace(outputBuf.String())
-			if len(tail) > 400 {
-				tail = tail[len(tail)-400:]
+			msg := ""
+			if tail != nil {
+				s := strings.TrimSpace(tail.String())
+				if len(s) > 600 {
+					s = s[len(s)-600:]
+				}
+				msg = s
 			}
-			if tail != "" {
-				return nil, fmt.Errorf("%w: %s", err, tail)
+			_ = os.RemoveAll(runDest)
+			if msg != "" {
+				return nil, fmt.Errorf("%w: %s", err, msg)
 			}
 			return nil, err
 		}
@@ -963,9 +1265,11 @@ func buildOne(ctx context.Context, dir, pkgDest string, wanted map[string]bool, 
 
 	files, err := listBuiltMatchingPackages(ctx, dir, cleanDest, wanted, env)
 	if err != nil {
+		_ = os.RemoveAll(runDest)
 		return nil, err
 	}
 	if len(files) == 0 {
+		_ = os.RemoveAll(runDest)
 		return nil, fmt.Errorf("makepkg succeeded but produced 0 matching packages in %s", cleanDest)
 	}
 	return files, nil
@@ -983,9 +1287,14 @@ func listBuiltMatchingPackages(ctx context.Context, dir, cleanDest string, wante
 }
 
 // FilterBuiltPackageFiles validates paths returned by `makepkg --packagelist`:
-// keeps only regular files directly inside cleanDest whose parsed pkgname is in wanted
-// (avoiding split-package bloat and avoiding false-positive "-debug-" substring drops).
+// uses Lstat (rejects symlinks), verifies UID ownership and containment inside cleanDest,
+// rejects empty wanted sets, and filters by exact parsed pkgname (avoiding split-pkg bloat
+// and avoiding false-positive "-debug-" drops).
 func FilterBuiltPackageFiles(packagelistOutput, cleanDest string, wanted map[string]bool) []string {
+	if len(wanted) == 0 {
+		return nil
+	}
+	euid := os.Geteuid()
 	var files []string
 	for _, line := range strings.Split(strings.TrimSpace(packagelistOutput), "\n") {
 		p := filepath.Clean(strings.TrimSpace(line))
@@ -1000,24 +1309,28 @@ func FilterBuiltPackageFiles(packagelistOutput, cleanDest string, wanted map[str
 		if pkgName == "" || strings.HasSuffix(pkgName, "-debug") {
 			continue
 		}
-		if len(wanted) > 0 && !wanted[pkgName] {
+		if !wanted[pkgName] {
 			continue
 		}
-		if info, statErr := os.Stat(p); statErr == nil && info.Mode().IsRegular() {
-			files = append(files, p)
+		info, statErr := os.Lstat(p)
+		if statErr != nil || !info.Mode().IsRegular() {
+			continue
 		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Uid) != euid {
+			continue
+		}
+		files = append(files, p)
 	}
 	return files
 }
 
 // ParsePkgNameFromFilename extracts <pkgname> from "<pkgname>-<pkgver>-<pkgrel>-<arch>.pkg.tar*".
 func ParsePkgNameFromFilename(filename string) string {
-	idx := strings.Index(filename, ".pkg.tar")
+	idx := strings.LastIndex(filename, ".pkg.tar")
 	if idx <= 0 {
 		return ""
 	}
 	stem := filename[:idx]
-	// Strip last 3 '-' separated fields: -<pkgver>-<pkgrel>-<arch>.
 	for i := 0; i < 3; i++ {
 		last := strings.LastIndexByte(stem, '-')
 		if last <= 0 {
@@ -1040,7 +1353,7 @@ func hasFailedDep(p OutdatedPkg, failed map[string]bool) bool {
 }
 
 // CompareVersions implements libalpm's exact `alpm_pkg_vercmp` algorithm in pure Go
-// (zero subprocess forks, handles epochs, pkgrel, and alternating alpha/numeric segments).
+// (zero subprocess forks, handles epochs, pkgrel, separator-run lengths, and alternating alpha/numeric segments).
 func CompareVersions(a, b string) int {
 	if a == b {
 		return 0
@@ -1077,7 +1390,7 @@ func splitEVR(evr string) (epoch, ver, rel string) {
 	return epoch, ver, rel
 }
 
-// rpmvercmp follows libalpm's rpmvercmp segment comparison rules.
+// rpmvercmp matches libalpm's exact rpmvercmp rules including separator-run length comparison.
 func rpmvercmp(a, b string) int {
 	if a == b {
 		return 0
@@ -1086,22 +1399,27 @@ func rpmvercmp(a, b string) int {
 	na, nb := len(a), len(b)
 
 	for ia < na && ib < nb {
-		// Skip non-alphanumeric separators.
+		sepStartA, sepStartB := ia, ib
 		for ia < na && !isAlnum(a[ia]) {
 			ia++
 		}
 		for ib < nb && !isAlnum(b[ib]) {
 			ib++
 		}
+		// Match libalpm: if separator runs differ in length before next segment, longer run wins.
+		if (ia - sepStartA) != (ib - sepStartB) {
+			if (ia - sepStartA) < (ib - sepStartB) {
+				return -1
+			}
+			return 1
+		}
 		if ia >= na || ib >= nb {
 			break
 		}
 
-		// Compare separator count difference if both started after separators.
 		isNumA := isDigit(a[ia])
 		isNumB := isDigit(b[ib])
 		if isNumA != isNumB {
-			// Numeric segments are always newer than alpha segments in libalpm.
 			if isNumA {
 				return 1
 			}
@@ -1150,7 +1468,6 @@ func rpmvercmp(a, b string) int {
 	if ia == na && ib == nb {
 		return 0
 	}
-	// Remaining alpha segment is older than nothing (e.g. 1.0a < 1.0); numeric/separator is newer (1.0.1 > 1.0).
 	if ia < na {
 		if isAlpha(a[ia]) {
 			return -1
@@ -1216,11 +1533,8 @@ func noHTTPSDowngradeRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= 5 {
 		return errors.New("stopped after 5 redirects")
 	}
-	if len(via) > 0 && strings.EqualFold(via[0].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+	if len(via) > 0 && strings.EqualFold(via[len(via)-1].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
 		return fmt.Errorf("refused HTTPS->%s redirect to %s", req.URL.Scheme, req.URL.Host)
 	}
 	return nil
 }
-
-// ParseIntSign helper kept for potential external callers.
-var _ = strconv.Atoi

@@ -296,6 +296,9 @@ func ParsePacmanLog(r io.Reader) (LogSummary, error) {
 				// Next pacman command started while no transaction ever began -> no-op `-Syu`!
 				finalizeUpgrade(ts, false)
 			}
+			// Clear syncStart on every new pacman invocation so an earlier `pacman -Sy`
+			// is never misattributed to a later `pacman -Su`.
+			syncStart = time.Time{}
 		}
 		if lastEventTS.IsZero() || !ts.Before(lastEventTS) {
 			lastEventTS = ts
@@ -417,9 +420,9 @@ func Run(ctx context.Context) (Report, error) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		rpcCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
-		defer cancel()
-		foreign, fErr := aur.ListForeign(rpcCtx)
+		listCtx, listCancel := context.WithTimeout(ctx, 2*time.Second)
+		foreign, fErr := aur.ListForeign(listCtx)
+		listCancel()
 		if fErr != nil {
 			addErr(fmt.Sprintf("pacman -Qm: %v", fErr))
 			return
@@ -434,7 +437,12 @@ func Run(ctx context.Context) (Report, error) {
 				vcsCnt++
 			}
 		}
-		alts, _ := aur.FindBinAlternatives(rpcCtx, foreign, aur.RPCURL)
+		rpcCtx, rpcCancel := context.WithTimeout(ctx, 6*time.Second)
+		alts, altErr := aur.FindBinAlternatives(rpcCtx, foreign, "")
+		rpcCancel()
+		if altErr != nil {
+			addErr(fmt.Sprintf("AUR -bin check: %v", altErr))
+		}
 		mu.Lock()
 		rep.ForeignCount = len(foreign)
 		rep.AURBinCount = binCnt
@@ -584,6 +592,14 @@ func analyze(rep Report) []Finding {
 				Detail:   "Custom single-server repos can stall `pacman -Sy` if slow or unreachable.",
 				Fix:      "Check response time if DB sync hangs",
 			})
+		} else if len(repo.Includes) > 0 {
+			out = append(out, Finding{
+				Severity: SeverityInfo,
+				Area:     "Repos",
+				Title:    fmt.Sprintf("Custom repo [%s] configured (via %s)", repo.Name, repo.Includes[0]),
+				Detail:   "Custom repos can stall `pacman -Sy` if slow or unreachable.",
+				Fix:      "Check response time if DB sync hangs",
+			})
 		}
 	}
 
@@ -687,6 +703,23 @@ func analyze(rep Report) []Finding {
 			Detail:   "Custom hooks run synchronously on matching package transactions.",
 		})
 	}
+
+	// Stably sort findings by severity: CRITICAL > WARN > INFO > OK.
+	sevRank := func(s Severity) int {
+		switch s {
+		case SeverityCritical:
+			return 0
+		case SeverityWarn:
+			return 1
+		case SeverityInfo:
+			return 2
+		default:
+			return 3
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return sevRank(out[i].Severity) < sevRank(out[j].Severity)
+	})
 
 	return out
 }

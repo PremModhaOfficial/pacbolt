@@ -1,7 +1,7 @@
 # pacbolt Design & Architecture Specification (Elephant Spec)
 
-Version: `0.3.0`  
-Status: Living specification for cold Goldfish review and implementation verification.
+Version: `0.4.0`
+Status: Post-Goldfish hardened specification (all 3 DeepSeek Goldfish audits applied).
 
 ---
 
@@ -45,15 +45,16 @@ Arch Linux updates are slow for four compounding reasons across **both** officia
 
 ### Invariant 1 — No Arch Linux Partial Upgrades
 - `pacbolt update` MUST NEVER mutate `/var/lib/pacman/sync/*.db` before the final atomic upgrade.
-- Planning & prefetching (`--dry-run`, `--no-install`, or pre-install download) create a `0700` temp DB (`pacbolt-db-*`), symlink `/var/lib/pacman/local`, copy `/var/lib/pacman/sync/*.db`, and run `fakeroot -- pacman -Sy --dbpath <tmpdb> --logfile /dev/null`.
-- Installation always runs `sudo pacman -Syu --needed` (with all configured `CacheDir`s plus the staging cache) so live DB sync and upgrade happen atomically inside `pacman`.
-- If `pacman -Sup` returns `file://` URLs (all packages already cached), `update.Run` still executes `pacman -Syu --needed` rather than falsely claiming the system is up to date.
+- Planning & prefetching (`--dry-run`, `--no-install`, or pre-install download) create a `0700` temp DB (`pacbolt-db-*`), symlink `/var/lib/pacman/local`, copy `/var/lib/pacman/sync/*.db` **and** `*.db.sig` **preserving exact source mtimes (`os.Chtimes`)** so HTTP `If-Modified-Since` works accurately, run `fakeroot -- pacman -Sy --dbpath <tmpdb> --logfile /dev/null`, and fail closed if stderr reports `error:`.
+- Installation always runs atomic `sudo pacman -Syu --needed` (with all configured `CacheDir`s plus the staging cache); if isolated sync fails during an install run, `update.Run` falls straight through to atomic `sudo pacman -Syu` rather than planning against a stale DB.
+- If `pacman -Sup` returns `file://` URLs (all packages already cached), `update.Run` still executes `pacman -Syu --needed`; any malformed/unsafe line (`plan.Dropped > 0`) fails closed instead of reducing the plan to empty.
 
 ### Invariant 2 — No Silent Arbitrary Code Execution from AUR
 - Because `makepkg` sources `PKGBUILD` as bash even during `--verifysource` and `--packagelist`, **no `makepkg` subprocess may execute on an unreviewed `PKGBUILD`**.
-- `aur.Run` displays `git diff <prev>..HEAD` (for updated repos) or `PKGBUILD` (for fresh clones) and requires interactive confirmation unless `--noconfirm-aur` is explicitly supplied.
-- Before running untrusted builds, `pacbolt` runs `sudo -k` to invalidate any cached `sudo` credential left warm by `pacman -Syu`.
-- `pacbolt aur` and unified `pacbolt update` refuse to run when `EUID == 0` (except `--dry-run` or `--pacman-only`).
+- `aur.Run` displays the **full, non-truncated** ANSI-sanitized `git diff --no-ext-diff <prev>..HEAD -- .` (or all tracked files including `PKGBUILD` and `*.install` on fresh clones/missing diffs) and requires per-base interactive confirmation unless `--noconfirm-aur` is explicitly supplied.
+- Official-repo dependencies are installed **once** across all approved packages before builds; `pacbolt` then runs `sudo -k` (failing closed on error) **immediately before** `startBackgroundPrefetch` (`makepkg --verifysource`) and before every subsequent layer's untrusted builds.
+- Each package base builds into a fresh private `0700` per-run `PKGDEST` with per-base `SRCDEST` (preventing cross-build symlink hijacking and `SRCDEST` `.part` races), using a bounded 64 KiB tail ring buffer and `Setpgid` process-group termination.
+- `pacbolt aur` (except `--dry-run` / read-only `--bin-alts`) and unified `pacbolt update` refuse to run when `EUID == 0` (except `--dry-run` or `--pacman-only`). `--aur-helper` rejects `--dry-run`/`--no-install` and drops `sudo` tickets first.
 
 ### Invariant 3 — Strict Input, Path, URL, and Command Confinement
 - AUR `Name` and `PackageBase` must satisfy `ValidatePkgName`: `^[a-z0-9@._+-]+$`, length `1..128`, no leading `.` or `-`, no `..`.
@@ -101,12 +102,12 @@ Arch Linux updates are slow for four compounding reasons across **both** officia
 ### Layer 2: Disposable Arch Linux Container E2E Tests (Kiri / Docker)
 You do **not** need a second physical machine to end-to-end test a real Arch updater safely. Using **`kiri`** (`docker --context kiri`) or Docker with an `archlinux:base-devel` container gives a **real Arch Linux userspace** (`pacman`, `libalpm`, `fakeroot`, `makepkg`, `bash`, `pacman-conf`, `sudo`, `git`, `gpg`, `repo-add`) in milliseconds with zero risk to the host OS:
 1. Build a local mock Arch repo (`repo-add`) with real signed `.pkg.tar.zst` + `.sig` packages served over two local mock HTTP mirrors (one fast, one 503/slow) inside the container.
-2. Serve a local mock AUR RPC v5 HTTP server + local bare git PKGBUILD repos (including a split package and a 2-layer AUR dependency `libdemo` → `appdemo`).
-3. Run the real compiled `pacbolt` binary as a non-root container user with passwordless `sudo`:
-   - `pacbolt tune --apply` → verify `/etc/pacman.conf` passes `pacman-conf`, `/etc/makepkg.conf.d/99-pacbolt.conf` passes `bash -n`, backups exist.
+2. Serve a local mock AUR RPC v5 HTTP server + local bare git PKGBUILD repos (including a split package and a 2-layer AUR dependency `libdemo` → `appdemo`), pointing the compiled binary via `PACBOLT_AUR_RPC_URL` and `PACBOLT_AUR_GIT_BASE`.
+3. Run the real compiled `pacbolt` binary as a non-root container user with `NOPASSWD` `sudo` (and PTY/`yes` piping for interactive `pacman` prompts):
+   - `sudo pacbolt tune --apply` → verify `/etc/pacman.conf` passes `pacman-conf`, `/etc/makepkg.conf.d/99-pacbolt.conf` passes `bash -n`, backups exist, symlinks rejected transactionally.
    - `pacbolt update --no-install` → verify `/var/lib/pacman/sync` mtime/hash is **unchanged** (Invariant 1) while staging cache has all packages + `.sig`.
-   - `pacbolt update --noconfirm-aur` → verify real `pacman -Syu` installs official packages with GPG verification and real `makepkg` + `pacman -U` builds & installs both AUR layers in order.
-   - `pacbolt diagnose` → verify parsed timings & zero false warnings after tuning.
+   - `pacbolt update --noconfirm-aur` → verify real `pacman -Syu` installs official packages with GPG verification (and rejects tampered `.sig`), and real `makepkg` + `pacman -U` builds & installs both AUR layers in order while `sudo -n true` inside a test `PKGBUILD` fails (Invariant 2).
+   - `pacbolt diagnose` → verify severity-ranked findings & zero false warnings after tuning.
 
 ### Layer 3: What Containers Cannot Cover (Real Machine / VM / ARM64)
 - **Kernel/boot hooks**: Real `mkinitcpio`, `dkms`, `sbctl`, and `snap-pac` snapper hooks require a real Arch host or VM (QEMU/KVM).

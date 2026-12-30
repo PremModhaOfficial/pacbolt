@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -46,8 +47,8 @@ type Progress struct {
 	TotalPackages int
 	SkippedCached int
 	Failed        int
-	BytesDone     int64   // total progress bytes (cached + downloaded)
-	NetBytesDone  int64   // actual bytes transferred over network
+	BytesDone     int64 // total progress bytes (cached + downloaded)
+	NetBytesDone  int64 // actual bytes transferred over network
 	BytesTotal    int64
 	SpeedMBs      float64 // network transfer speed only
 	Elapsed       time.Duration
@@ -138,7 +139,7 @@ func (p *mirrorPool) ensure(candidates []candidatePair) {
 }
 
 // pick selects the best mirror considering live EWMA speed, in-flight load balancing, and cooldown state.
-// Caller MUST pair every successful pick with recordSuccess or recordFailure to release inflight.
+// Caller MUST pair every successful pick with recordSuccess, releaseOnly, or recordFailure.
 func (p *mirrorPool) pick(candidates []candidatePair, tried map[string]bool) (candidatePair, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -172,14 +173,11 @@ func (p *mirrorPool) pick(candidates []candidatePair, tried map[string]bool) (ca
 		if e.ewmaBytesSec > 0 {
 			baseScore = e.ewmaBytesSec
 		} else {
-			// Optimistic untried score with gentle mirrorlist-order tiebreaker.
 			baseScore = 10_000_000 - float64(idx)*150_000
 			if baseScore < 1_000_000 {
 				baseScore = 1_000_000
 			}
 		}
-		// Divide by (1 + inflight) to spread initial wave across top mirrors and proportionally
-		// allocate more concurrent streams to faster mirrors without hammering one host.
 		effectiveScore := baseScore / float64(1+e.inflight)
 		if !hasBest || effectiveScore > bestScore {
 			bestScore = effectiveScore
@@ -201,7 +199,15 @@ func (p *mirrorPool) pick(candidates []candidatePair, tried map[string]bool) (ca
 	return candidatePair{}, false
 }
 
-func (p *mirrorPool) recordSuccess(mirrorKey string, bytes int64, dur time.Duration) {
+func (p *mirrorPool) releaseOnly(mirrorKey string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e := p.entries[mirrorKey]; e != nil && e.inflight > 0 {
+		e.inflight--
+	}
+}
+
+func (p *mirrorPool) recordSuccess(mirrorKey string, bytes int64, xferDur time.Duration) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e := p.entries[mirrorKey]
@@ -211,12 +217,16 @@ func (p *mirrorPool) recordSuccess(mirrorKey string, bytes int64, dur time.Durat
 	if e.inflight > 0 {
 		e.inflight--
 	}
+	if bytes <= 0 {
+		// No network bytes were transferred (e.g. already-complete partial); do not alter EWMA/cooldown.
+		return
+	}
 	e.downloads++
 	e.totalBytes += bytes
 	e.consecFails = 0
 	e.cooldownAt = time.Time{}
-	if dur > 0 && bytes > 0 {
-		sample := float64(bytes) / dur.Seconds()
+	if xferDur > 0 {
+		sample := float64(bytes) / xferDur.Seconds()
 		if e.ewmaBytesSec == 0 {
 			e.ewmaBytesSec = sample
 		} else {
@@ -285,13 +295,22 @@ type sigJob struct {
 	candidates []candidatePair
 }
 
-// ValidateFileName ensures a package filename cannot traverse outside CacheDir.
+// ValidateFileName ensures a package filename cannot traverse outside CacheDir,
+// inject flags, or embed control characters.
 func ValidateFileName(name string) error {
 	if name == "" || name == "." || name == ".." {
 		return fmt.Errorf("invalid package filename %q", name)
 	}
+	if name[0] == '-' {
+		return fmt.Errorf("package filename %q cannot start with '-'", name)
+	}
 	if strings.ContainsAny(name, "/\\\x00") {
 		return fmt.Errorf("package filename %q contains path separator", name)
+	}
+	for i := 0; i < len(name); i++ {
+		if name[i] < 0x20 || name[i] == 0x7f {
+			return fmt.Errorf("package filename %q contains control character", name)
+		}
 	}
 	return nil
 }
@@ -310,11 +329,19 @@ func Run(ctx context.Context, tasks []Task, opts Options) (BatchResult, error) {
 	if err := os.MkdirAll(opts.CacheDir, cacheMode); err != nil {
 		return res, fmt.Errorf("create cache dir %s: %w", opts.CacheDir, err)
 	}
+	if err := verifyCacheDirSafety(opts.CacheDir, os.Geteuid() == 0); err != nil {
+		return res, err
+	}
 	if os.Geteuid() == 0 {
-		if err := verifyRootCacheDirSafety(opts.CacheDir); err != nil {
-			return res, err
+		for _, extra := range opts.ExtraCacheDirs {
+			if extra != "" {
+				if err := verifyCacheDirSafety(extra, true); err != nil && !os.IsNotExist(err) {
+					return res, err
+				}
+			}
 		}
 	}
+
 	if opts.Concurrency <= 0 {
 		opts.Concurrency = 12
 	}
@@ -322,10 +349,9 @@ func Run(ctx context.Context, tasks []Task, opts Options) (BatchResult, error) {
 		opts.StallTimeout = 8 * time.Second
 	}
 	if opts.UserAgent == "" {
-		opts.UserAgent = "pacbolt/0.3"
+		opts.UserAgent = "pacbolt/0.4"
 	}
 
-	// Largest packages first keeps tail latency low.
 	ordered := make([]preparedTask, len(tasks))
 	for i, t := range tasks {
 		ordered[i] = preparedTask{
@@ -344,25 +370,34 @@ func Run(ctx context.Context, tasks []Task, opts Options) (BatchResult, error) {
 		pool.ensure(pt.candidates)
 	}
 
-	maxPerHost := opts.Concurrency / 2
-	if maxPerHost < 4 {
-		maxPerHost = 4
+	sigWorkers := opts.Concurrency / 2
+	if sigWorkers < 4 {
+		sigWorkers = 4
 	}
+	if sigWorkers > 8 {
+		sigWorkers = 8
+	}
+	if len(ordered) < sigWorkers {
+		sigWorkers = len(ordered)
+	}
+
+	// Ensure MaxConnsPerHost never queues active workers behind a smaller slot cap,
+	// which would otherwise trip the stall watchdog on a healthy fast mirror.
+	maxConns := opts.Concurrency + sigWorkers + 2
 	transport := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
 		DialContext: (&net.Dialer{
 			Timeout:   opts.StallTimeout,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
-		MaxIdleConns:          opts.Concurrency * 4,
-		MaxIdleConnsPerHost:   maxPerHost,
-		MaxConnsPerHost:       maxPerHost,
+		MaxIdleConns:          maxConns * 4,
+		MaxIdleConnsPerHost:   opts.Concurrency,
+		MaxConnsPerHost:       maxConns,
 		IdleConnTimeout:       30 * time.Second,
 		TLSHandshakeTimeout:   opts.StallTimeout,
 		ResponseHeaderTimeout: opts.StallTimeout,
 		DisableCompression:    true,
-		// Use HTTP/1.1 multi-TCP for bulk binary package transfers to avoid HTTP/2 single-flow HoL caps.
-		TLSNextProto: make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
+		TLSNextProto:          make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
 	}
 	client := &http.Client{
 		Transport:     transport,
@@ -418,13 +453,12 @@ func Run(ctx context.Context, tasks []Task, opts Options) (BatchResult, error) {
 		close(progressDone)
 	}
 
-	// Dedicated small worker pool for pipelined .sig downloads so main package workers don't stall on RTT.
+	sigTimeout := opts.StallTimeout
+	if sigTimeout > 3*time.Second {
+		sigTimeout = 3 * time.Second
+	}
 	sigJobs := make(chan sigJob, len(ordered)+4)
 	var sigWG sync.WaitGroup
-	sigWorkers := 4
-	if len(ordered) < sigWorkers {
-		sigWorkers = len(ordered)
-	}
 	for i := 0; i < sigWorkers; i++ {
 		sigWG.Add(1)
 		go func() {
@@ -433,7 +467,7 @@ func Run(ctx context.Context, tasks []Task, opts Options) (BatchResult, error) {
 				if ctx.Err() != nil {
 					return
 				}
-				_ = downloadOptionalSigWithFailover(ctx, client, sj.candidates, sj.dst, opts.StallTimeout, opts.UserAgent)
+				_ = downloadOptionalSigWithFailover(ctx, client, sj.candidates, sj.dst, sigTimeout, opts.UserAgent)
 			}
 		}()
 	}
@@ -471,7 +505,6 @@ func Run(ctx context.Context, tasks []Task, opts Options) (BatchResult, error) {
 				if cachedPath, sz, ok := findCachedFile(opts.CacheDir, opts.ExtraCacheDirs, t.FileName, t.ExpectedSize); ok {
 					skipped.Add(1)
 					progressBytes.Add(sz)
-					// If package is cached in our writable CacheDir and missing .sig, queue .sig prefetch.
 					if t.DownloadSig && filepath.Dir(cachedPath) == filepath.Clean(opts.CacheDir) {
 						if !fileExistsNonEmpty(cachedPath + ".sig") {
 							sigJobs <- sigJob{dst: cachedPath + ".sig", candidates: pt.candidates}
@@ -498,7 +531,6 @@ func Run(ctx context.Context, tasks []Task, opts Options) (BatchResult, error) {
 				} else {
 					downloaded.Add(1)
 					if t.DownloadSig {
-						// Re-order candidates so the mirror that succeeded on the package is tried first.
 						orderedCands := prioritizeCandidate(pt.candidates, chosenPair)
 						sigJobs <- sigJob{dst: dst + ".sig", candidates: orderedCands}
 					}
@@ -512,7 +544,7 @@ func Run(ctx context.Context, tasks []Task, opts Options) (BatchResult, error) {
 	sigWG.Wait()
 
 	close(stopProgress)
-	<-progressDone // synchronize before final OnProgress callback (eliminates data race!)
+	<-progressDone
 
 	res.Downloaded = int(downloaded.Load())
 	res.Skipped = int(skipped.Load())
@@ -570,23 +602,34 @@ func findCachedFile(primaryDir string, extraDirs []string, fileName string, expe
 	dirs := make([]string, 0, 1+len(extraDirs))
 	dirs = append(dirs, primaryDir)
 	dirs = append(dirs, extraDirs...)
+	euid := os.Geteuid()
 	for _, dir := range dirs {
 		if dir == "" {
 			continue
 		}
 		p := filepath.Join(dir, fileName)
-		if info, err := os.Stat(p); err == nil && !info.IsDir() {
-			if expectedSize <= 0 || info.Size() == expectedSize {
-				return p, info.Size(), true
+		// Use Lstat to reject symlinks and non-regular files.
+		info, err := os.Lstat(p)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
+			uid := int(st.Uid)
+			// Accept files owned by root (system pacman cache) or current user.
+			if uid != 0 && uid != euid {
+				continue
 			}
+		}
+		if expectedSize <= 0 || info.Size() == expectedSize {
+			return p, info.Size(), true
 		}
 	}
 	return "", 0, false
 }
 
 func fileExistsNonEmpty(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && !info.IsDir() && info.Size() > 0
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode().IsRegular() && info.Size() > 0
 }
 
 func prioritizeCandidate(cands []candidatePair, first candidatePair) []candidatePair {
@@ -610,9 +653,14 @@ func fetchTask(ctx context.Context, client *http.Client, pool *mirrorPool, pt pr
 	}
 
 	partPath := dst + ".pacbolt.part"
-	// Account any valid pre-existing partial bytes once into progressBytes (not netBytes).
 	var trackedProgBytes int64
-	if info, err := os.Lstat(partPath); err == nil && info.Mode().IsRegular() {
+	if info, err := os.Lstat(partPath); err == nil {
+		if !info.Mode().IsRegular() {
+			return candidatePair{}, fmt.Errorf("refusing non-regular partial file %s", partPath)
+		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Geteuid() {
+			return candidatePair{}, fmt.Errorf("refusing partial file %s not owned by current user", partPath)
+		}
 		sz := info.Size()
 		if t.ExpectedSize > 0 && sz > t.ExpectedSize {
 			_ = os.Remove(partPath)
@@ -622,8 +670,17 @@ func fetchTask(ctx context.Context, client *http.Client, pool *mirrorPool, pt pr
 				onBytes(0, sz)
 			}
 		}
-	} else if err == nil && !info.Mode().IsRegular() {
-		return candidatePair{}, fmt.Errorf("refusing non-regular partial file %s", partPath)
+	}
+
+	resetTracked := func() {
+		_ = os.Remove(partPath)
+		if trackedProgBytes > 0 {
+			prev := trackedProgBytes
+			trackedProgBytes = 0
+			if onBytes != nil {
+				onBytes(0, -prev)
+			}
+		}
 	}
 
 	maxAttempts := opts.MaxRetries
@@ -638,20 +695,20 @@ func fetchTask(ctx context.Context, client *http.Client, pool *mirrorPool, pt pr
 	}
 
 	tried := map[string]bool{}
+	lastMirrorKey := ""
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if ctx.Err() != nil {
-			_ = os.Remove(partPath)
+			resetTracked()
 			return candidatePair{}, ctx.Err()
 		}
 		cp, ok := pool.pick(candidates, tried)
 		if !ok {
-			// Single-mirror or exhausted pool with retries remaining: reset tried and back off briefly.
 			tried = map[string]bool{}
 			select {
 			case <-time.After(400 * time.Millisecond):
 			case <-ctx.Done():
-				_ = os.Remove(partPath)
+				resetTracked()
 				return candidatePair{}, ctx.Err()
 			}
 			cp, ok = pool.pick(candidates, tried)
@@ -661,31 +718,39 @@ func fetchTask(ctx context.Context, client *http.Client, pool *mirrorPool, pt pr
 		}
 		tried[cp.fullURL] = true
 
-		attemptStart := time.Now()
-		delta, err := downloadFileWithResume(ctx, client, cp.fullURL, partPath, t.ExpectedSize, opts.StallTimeout, opts.UserAgent, buf, func(netDelta, progDelta int64) {
+		// Never splice bytes across different mirrors: if switching mirrors after a partial
+		// failure, discard the partial file so the new mirror fetches cleanly from byte 0.
+		if lastMirrorKey != "" && lastMirrorKey != cp.mirrorKey {
+			resetTracked()
+		}
+		lastMirrorKey = cp.mirrorKey
+
+		delta, xferDur, err := downloadFileWithResume(ctx, client, cp.fullURL, partPath, t.ExpectedSize, opts.StallTimeout, opts.UserAgent, buf, func(netDelta, progDelta int64) {
 			trackedProgBytes += progDelta
 			if onBytes != nil {
 				onBytes(netDelta, progDelta)
 			}
-		}, &trackedProgBytes)
+		}, resetTracked)
 		if err == nil {
-			// Remove any stale .sig before moving the freshly fetched package into place.
 			if t.DownloadSig {
 				_ = os.Remove(dst + ".sig")
 			}
 			if renameErr := os.Rename(partPath, dst); renameErr != nil {
 				pool.recordFailure(cp.mirrorKey)
-				_ = os.Remove(partPath)
+				resetTracked()
 				return candidatePair{}, fmt.Errorf("rename %s: %w", t.FileName, renameErr)
 			}
-			pool.recordSuccess(cp.mirrorKey, delta, time.Since(attemptStart))
+			if delta > 0 {
+				pool.recordSuccess(cp.mirrorKey, delta, xferDur)
+			} else {
+				pool.releaseOnly(cp.mirrorKey)
+			}
 			return cp, nil
 		}
 		pool.recordFailure(cp.mirrorKey)
 		lastErr = fmt.Errorf("%s: %w", cp.fullURL, err)
 	}
-	// Clean up partial file on terminal failure so stale garbage is never left behind.
-	_ = os.Remove(partPath)
+	resetTracked()
 	return candidatePair{}, lastErr
 }
 
@@ -698,22 +763,25 @@ func downloadFileWithResume(
 	userAgent string,
 	buf []byte,
 	onBytes func(netDelta, progDelta int64),
-	trackedProg *int64,
-) (deltaWritten int64, err error) {
+	resetPartial func(),
+) (deltaWritten int64, xferDur time.Duration, err error) {
 	var existing int64
 	if info, statErr := os.Lstat(partPath); statErr == nil {
 		if !info.Mode().IsRegular() {
-			return 0, fmt.Errorf("refusing non-regular file %s", partPath)
+			return 0, 0, fmt.Errorf("refusing non-regular file %s", partPath)
 		}
 		existing = info.Size()
 		if expectedSize > 0 && existing == expectedSize {
-			return 0, nil
+			// Enforce O_NOFOLLOW + regular file + UID check even on complete partial shortcut.
+			f, oErr := openSafePartFile(partPath, os.O_RDONLY)
+			if oErr != nil {
+				return 0, 0, oErr
+			}
+			_ = f.Close()
+			return 0, 0, nil
 		}
 		if expectedSize > 0 && existing > expectedSize {
-			_ = os.Remove(partPath)
-			if *trackedProg > 0 && onBytes != nil {
-				onBytes(0, -*trackedProg)
-			}
+			resetPartial()
 			existing = 0
 		}
 	}
@@ -721,7 +789,6 @@ func downloadFileWithResume(
 	reqCtx, cancel := context.WithCancel(parent)
 	defer cancel()
 
-	// Start stall watchdog BEFORE client.Do so connect/TLS/header hangs also obey stallTimeout.
 	var stalled atomic.Bool
 	timer := time.AfterFunc(stallTimeout, func() {
 		stalled.Store(true)
@@ -731,7 +798,7 @@ func downloadFileWithResume(
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	req.Header.Set("User-Agent", userAgent)
 	if existing > 0 {
@@ -741,29 +808,24 @@ func downloadFileWithResume(
 	resp, err := client.Do(req)
 	if err != nil {
 		if stalled.Load() {
-			return 0, fmt.Errorf("timeout waiting for headers (%s)", stallTimeout)
+			return 0, 0, fmt.Errorf("timeout waiting for headers (%s)", stallTimeout)
 		}
-		return 0, err
+		return 0, 0, err
 	}
 	defer resp.Body.Close()
 
-	resetPartial := func() {
-		_ = os.Remove(partPath)
-		if *trackedProg > 0 && onBytes != nil {
-			onBytes(0, -*trackedProg)
-		}
-		existing = 0
+	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/html") {
+		resetPartial()
+		return 0, 0, errors.New("unexpected text/html response (captive portal or error page)")
 	}
 
 	var f *os.File
 	switch resp.StatusCode {
 	case http.StatusPartialContent:
 		if existing > 0 {
-			cr := resp.Header.Get("Content-Range")
-			wantPrefix := fmt.Sprintf("bytes %d-", existing)
-			if !strings.HasPrefix(cr, wantPrefix) {
+			if err := validateContentRange(resp.Header.Get("Content-Range"), existing, expectedSize); err != nil {
 				resetPartial()
-				return 0, fmt.Errorf("invalid 206 Content-Range %q (expected %q)", cr, wantPrefix)
+				return 0, 0, err
 			}
 			f, err = openSafePartFile(partPath, os.O_WRONLY|os.O_APPEND)
 		} else {
@@ -772,19 +834,25 @@ func downloadFileWithResume(
 	case http.StatusOK:
 		if existing > 0 {
 			resetPartial()
+			existing = 0
 		}
 		f, err = openSafePartFile(partPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
 	case http.StatusRequestedRangeNotSatisfiable:
 		if expectedSize > 0 && existing == expectedSize {
-			return 0, nil
+			sf, oErr := openSafePartFile(partPath, os.O_RDONLY)
+			if oErr != nil {
+				return 0, 0, oErr
+			}
+			_ = sf.Close()
+			return 0, 0, nil
 		}
 		resetPartial()
-		return 0, fmt.Errorf("HTTP %d (reset partial)", resp.StatusCode)
+		return 0, 0, fmt.Errorf("HTTP %d (reset partial)", resp.StatusCode)
 	default:
-		return 0, fmt.Errorf("HTTP %d", resp.StatusCode)
+		return 0, 0, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	closed := false
 	defer func() {
@@ -793,20 +861,21 @@ func downloadFileWithResume(
 		}
 	}()
 
-	// Cap streamed bytes to prevent unbounded disk exhaustion.
 	readCap := int64(maxUnboundedPkgBytes)
 	if expectedSize > 0 {
 		readCap = (expectedSize - existing) + 1
 	}
 	body := io.LimitReader(resp.Body, readCap)
 
+	// Measure pure payload transfer duration after headers arrive (accurate EWMA!).
+	xferStart := time.Now()
 	timer.Reset(stallTimeout)
 	resetInterval := stallTimeout / 4
 	if resetInterval < 250*time.Millisecond {
 		resetInterval = 250 * time.Millisecond
 	}
-	lastReset := time.Now()
-	windowStart := lastReset
+	lastReset := xferStart
+	windowStart := xferStart
 	var windowBytes int64
 	var written int64
 
@@ -814,7 +883,7 @@ func downloadFileWithResume(
 		n, readErr := body.Read(buf)
 		if n > 0 {
 			if _, wErr := f.Write(buf[:n]); wErr != nil {
-				return written, wErr
+				return written, time.Since(xferStart), wErr
 			}
 			written += int64(n)
 			windowBytes += int64(n)
@@ -825,14 +894,13 @@ func downloadFileWithResume(
 			now := time.Now()
 			if now.Sub(lastReset) >= resetInterval {
 				if stalled.Load() || reqCtx.Err() != nil {
-					return written, fmt.Errorf("transfer stalled")
+					return written, time.Since(xferStart), fmt.Errorf("transfer stalled")
 				}
-				// Slow-drip check over a full stallTimeout window.
 				if wDur := now.Sub(windowStart); wDur >= stallTimeout {
 					rate := float64(windowBytes) / wDur.Seconds()
 					if rate < minDripBytesPerSec {
 						cancel()
-						return written, fmt.Errorf("slow mirror (%.1f KiB/s)", rate/1024)
+						return written, time.Since(xferStart), fmt.Errorf("slow mirror (%.1f KiB/s)", rate/1024)
 					}
 					windowStart = now
 					windowBytes = 0
@@ -846,25 +914,51 @@ func downloadFileWithResume(
 		}
 		if readErr != nil {
 			if stalled.Load() {
-				return written, fmt.Errorf("read stalled for %s", stallTimeout)
+				return written, time.Since(xferStart), fmt.Errorf("read stalled for %s", stallTimeout)
 			}
-			return written, readErr
+			return written, time.Since(xferStart), readErr
 		}
 	}
 
 	if err := f.Close(); err != nil {
-		return written, err
+		return written, time.Since(xferStart), err
 	}
 	closed = true
 
 	total := existing + written
 	if expectedSize > 0 && total != expectedSize {
-		// Clean EOF with wrong byte count indicates corrupt/truncated/HTML response;
-		// delete partial so the next mirror starts cleanly instead of appending onto garbage!
 		resetPartial()
-		return written, fmt.Errorf("size mismatch: got %d, expected %d", total, expectedSize)
+		return written, time.Since(xferStart), fmt.Errorf("size mismatch: got %d, expected %d", total, expectedSize)
 	}
-	return written, nil
+	return written, time.Since(xferStart), nil
+}
+
+// validateContentRange strictly parses `bytes <start>-<end>/<total>` for HTTP 206 resume.
+func validateContentRange(header string, wantStart, expectedSize int64) error {
+	rest, ok := strings.CutPrefix(strings.TrimSpace(header), "bytes ")
+	if !ok {
+		return fmt.Errorf("invalid 206 Content-Range %q", header)
+	}
+	rangePart, totalPart, ok := strings.Cut(rest, "/")
+	if !ok {
+		return fmt.Errorf("invalid 206 Content-Range %q", header)
+	}
+	startStr, endStr, ok := strings.Cut(rangePart, "-")
+	if !ok {
+		return fmt.Errorf("invalid 206 Content-Range %q", header)
+	}
+	start, err1 := strconv.ParseInt(startStr, 10, 64)
+	end, err2 := strconv.ParseInt(endStr, 10, 64)
+	if err1 != nil || err2 != nil || start != wantStart || end < start {
+		return fmt.Errorf("mismatched 206 Content-Range %q (expected start %d)", header, wantStart)
+	}
+	if totalPart != "*" {
+		total, err3 := strconv.ParseInt(totalPart, 10, 64)
+		if err3 != nil || (expectedSize > 0 && total != expectedSize) {
+			return fmt.Errorf("mismatched 206 Content-Range total %q (expected %d)", header, expectedSize)
+		}
+	}
+	return nil
 }
 
 func openSafePartFile(path string, flags int) (*os.File, error) {
@@ -888,7 +982,7 @@ func openSafePartFile(path string, flags int) (*os.File, error) {
 	return f, nil
 }
 
-func verifyRootCacheDirSafety(dir string) error {
+func verifyCacheDirSafety(dir string, asRoot bool) error {
 	info, err := os.Lstat(dir)
 	if err != nil {
 		return err
@@ -896,11 +990,15 @@ func verifyRootCacheDirSafety(dir string) error {
 	if !info.IsDir() {
 		return fmt.Errorf("cache dir %s is not a directory", dir)
 	}
-	if info.Mode().Perm()&0o002 != 0 {
-		return fmt.Errorf("refusing world-writable cache directory %s when running as root", dir)
-	}
-	if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Uid != 0 {
-		return fmt.Errorf("refusing non-root-owned cache directory %s when running as root", dir)
+	if asRoot {
+		if info.Mode().Perm()&0o022 != 0 {
+			return fmt.Errorf("refusing group/world-writable cache directory %s when running as root", dir)
+		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Uid != 0 {
+			return fmt.Errorf("refusing non-root-owned cache directory %s when running as root", dir)
+		}
+	} else if info.Mode().Perm()&0o002 != 0 {
+		return fmt.Errorf("refusing world-writable cache directory %s", dir)
 	}
 	return nil
 }
@@ -973,7 +1071,8 @@ func noHTTPSDowngradeRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= 5 {
 		return errors.New("stopped after 5 redirects")
 	}
-	if len(via) > 0 && strings.EqualFold(via[0].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+	// Check the immediately preceding hop so http -> https -> http downgrades are also blocked.
+	if len(via) > 0 && strings.EqualFold(via[len(via)-1].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
 		return fmt.Errorf("refused HTTPS->%s redirect to %s", req.URL.Scheme, req.URL.Host)
 	}
 	return nil

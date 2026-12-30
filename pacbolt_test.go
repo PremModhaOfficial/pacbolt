@@ -24,10 +24,13 @@ import (
 
 func TestParsePacmanLog(t *testing.T) {
 	sample := strings.Join([]string{
+		// Standalone -Sy 20 minutes earlier must NOT be attributed to a later -Su!
+		"[2026-12-22T09:50:00+0530] [PACMAN] Running 'pacman -Sy'",
+		"[2026-12-22T09:50:00+0530] [PACMAN] synchronizing package lists",
 		// No-op -Syu (should be skipped, not pollute stats)
-		"[2026-12-22T09:00:00+0530] [PACMAN] Running 'pacman -Syu'",
-		"[2026-12-22T09:00:00+0530] [PACMAN] synchronizing package lists",
-		"[2026-12-22T09:00:02+0530] [PACMAN] starting full system upgrade",
+		"[2026-12-22T09:55:00+0530] [PACMAN] Running 'pacman -Syu'",
+		"[2026-12-22T09:55:00+0530] [PACMAN] synchronizing package lists",
+		"[2026-12-22T09:55:02+0530] [PACMAN] starting full system upgrade",
 		// Real upgrade with pre-hook not named "pre", plus trailing post-hook with scriptlet timestamps
 		"[2026-12-22T10:08:43+0530] [PACMAN] Running 'pacman -Syu'",
 		"[2026-12-22T10:08:43+0530] [PACMAN] synchronizing package lists",
@@ -180,13 +183,18 @@ func TestTunePatchersSafetyAndUnifiedDiff(t *testing.T) {
 		t.Fatalf("expected error when [options] is missing")
 	}
 
-	// Reflector conf preserves comments and extra flags like --ipv4, quotes multi-word countries.
-	rfRaw := "# Custom header\n--ipv4\n--age 12\n--latest 5\n--sort age\n"
+	// Reflector conf preserves comments, inline comments, AND sibling flags on the same line,
+	// quotes multi-word countries, and produces no leading newline on empty input.
+	rfRaw := "# Custom header\n--sort age --ipv4 --exclude 'cn.*' # keep me\n--age 12\n--latest 5\n"
 	rfNext, _ := tune.PatchReflectorConf(rfRaw, "United States,Germany")
-	for _, want := range []string{"# Custom header", "--ipv4", "--age 12", "--sort rate", "--country 'United States,Germany'"} {
+	for _, want := range []string{"# Custom header", "--sort rate --ipv4 --exclude 'cn.*' # keep me", "--age 12", "--country 'United States,Germany'"} {
 		if !strings.Contains(rfNext, want) {
 			t.Errorf("missing %q in patched reflector.conf:\n%s", want, rfNext)
 		}
+	}
+	emptyRF, _ := tune.PatchReflectorConf("", "")
+	if strings.HasPrefix(emptyRF, "\n") {
+		t.Errorf("empty reflector.conf patch produced spurious leading newline: %q", emptyRF)
 	}
 
 	// Makepkg drop-in uses safe per-user BUILDDIR and bash-valid syntax.
@@ -228,8 +236,19 @@ func TestTunePatchersSafetyAndUnifiedDiff(t *testing.T) {
 	if err := os.Symlink(target, linkPath); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tune.Apply([]tune.Change{{Path: linkPath, OldBody: "a", NewBody: "b", Changed: true}}); err == nil {
+	// Transactional preflight: if change #2 fails symlink check, change #1 MUST NOT be modified!
+	firstFile := filepath.Join(dir, "first.conf")
+	if err := os.WriteFile(firstFile, []byte("original\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tune.Apply([]tune.Change{
+		{Path: firstFile, OldBody: "original\n", NewBody: "modified\n", Changed: true},
+		{Path: linkPath, OldBody: "a", NewBody: "b", Changed: true},
+	}); err == nil {
 		t.Fatalf("expected tune.Apply to refuse overwriting symlink")
+	}
+	if gotFirst, _ := os.ReadFile(firstFile); string(gotFirst) != "original\n" {
+		t.Fatalf("transactional preflight failed: first.conf was mutated to %q", string(gotFirst))
 	}
 }
 
@@ -381,8 +400,9 @@ func TestDownloaderMirrorPoolCircuitBreakerResumeAndRace(t *testing.T) {
 		Mirrors:  []string{goodMirror.URL + "/$repo/os/$arch"},
 	})
 
-	// Stateful OnProgress closure to catch any data race under `go test -race`!
-	var lastSeen time.Time
+	// Stateful OnProgress closure to catch any data race under `go test -race`
+	// AND verify final BytesDone is exact (trackedProgBytes zeroed properly on reset!).
+	var lastProgress downloader.Progress
 	res, err := downloader.Run(context.Background(), tasks, downloader.Options{
 		CacheDir:       cacheDir,
 		ExtraCacheDirs: []string{extraCache},
@@ -392,12 +412,21 @@ func TestDownloaderMirrorPoolCircuitBreakerResumeAndRace(t *testing.T) {
 			if p.BytesDone < 0 {
 				t.Errorf("BytesDone went negative: %d", p.BytesDone)
 			}
-			lastSeen = time.Now()
+			lastProgress = p
 		},
 	})
-	_ = lastSeen
 	if err != nil {
 		t.Fatalf("downloader.Run failed: %v", err)
+	}
+	wantProgressBytes := int64(7) * int64(len(pkgData))
+	if lastProgress.BytesDone != wantProgressBytes {
+		t.Errorf("final Progress.BytesDone = %d, want exact %d", lastProgress.BytesDone, wantProgressBytes)
+	}
+	if err := downloader.ValidateFileName("-flag.pkg.tar.zst"); err == nil {
+		t.Errorf("ValidateFileName should reject leading '-'")
+	}
+	if err := downloader.ValidateFileName("bad\nname.pkg.tar.zst"); err == nil {
+		t.Errorf("ValidateFileName should reject control characters")
 	}
 	if res.Downloaded != 6 || res.Skipped != 1 || len(res.Failed) != 1 {
 		t.Fatalf("unexpected batch result: downloaded=%d skipped=%d failed=%d", res.Downloaded, res.Skipped, len(res.Failed))
@@ -444,8 +473,30 @@ func TestParseUpgradePlanFileURLsAndSanitization(t *testing.T) {
 	if plan.CachedCount != 1 {
 		t.Fatalf("expected CachedCount=1 for file:// URL, got %d", plan.CachedCount)
 	}
+	if plan.Dropped != 1 {
+		t.Fatalf("expected Dropped=1 for traversal URL, got %d", plan.Dropped)
+	}
 	if len(plan.Tasks) != 1 || plan.Tasks[0].FileName != "wb-app-1.2.3-1-x86_64.pkg.tar.zst" {
 		t.Fatalf("unexpected tasks (query stripped, traversal dropped): %+v", plan.Tasks)
+	}
+
+	// Verify CopyFilePreserveMtime preserves source mtime (critical for isolated pacman -Sy If-Modified-Since!).
+	dir := t.TempDir()
+	src := filepath.Join(dir, "core.db")
+	dst := filepath.Join(dir, "core.db.copy")
+	if err := os.WriteFile(src, []byte("dbdata"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Date(2025, 6, 15, 12, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(src, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := update.CopyFilePreserveMtime(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	dstInfo, err := os.Stat(dst)
+	if err != nil || !dstInfo.ModTime().Equal(oldTime) {
+		t.Fatalf("expected preserved mtime %v, got %v (err=%v)", oldTime, dstInfo.ModTime(), err)
 	}
 }
 
@@ -462,7 +513,7 @@ func TestAURSecurityVercmpSyncAndSplitFilter(t *testing.T) {
 		}
 	}
 
-	// 2. Pure-Go ALPM vercmp edge cases
+	// 2. Pure-Go ALPM vercmp edge cases (including separator-run lengths matching real Arch `vercmp`)
 	cases := []struct {
 		a, b string
 		want int
@@ -473,6 +524,9 @@ func TestAURSecurityVercmpSyncAndSplitFilter(t *testing.T) {
 		{"1.0a-1", "1.0-1", -1},
 		{"1.0.1-1", "1.0-1", 1},
 		{"2.2.1-1", "2.2.1-1", 0},
+		{"1..0-1", "1.0-1", 1},
+		{".1-1", "1-1", 1},
+		{"1.0..1-1", "1.0.1-1", 1},
 	}
 	for _, tc := range cases {
 		if got := aur.CompareVersions(tc.a, tc.b); got != tc.want {
@@ -496,16 +550,17 @@ func TestAURSecurityVercmpSyncAndSplitFilter(t *testing.T) {
 		t.Fatalf("unexpected bin alts (should skip foo-bin and dedup paru/paru-git): %+v", alts)
 	}
 
-	// 4. GroupByLayers respects CheckDeps as well as Depends/MakeDepends
+	// 4. GroupByLayers respects CheckDeps AND virtual Provides
 	layers := aur.GroupByLayers([]aur.OutdatedPkg{
-		{Name: "app", PackageBase: "app", CheckDeps: []string{"testlib>=1.0"}},
+		{Name: "app", PackageBase: "app", Depends: []string{"virtlib>=1.0"}, CheckDeps: []string{"testlib>=1.0"}},
+		{Name: "virtlib-git", PackageBase: "virtlib-git", Provides: []string{"virtlib=1.2"}},
 		{Name: "testlib", PackageBase: "testlib"},
 	})
-	if len(layers) != 2 || layers[0][0].Name != "testlib" || layers[1][0].Name != "app" {
-		t.Fatalf("expected CheckDeps layering [testlib] -> [app], got %+v", layers)
+	if len(layers) != 2 || len(layers[0]) != 2 || layers[1][0].Name != "app" {
+		t.Fatalf("expected CheckDeps+Provides layering [testlib, virtlib-git] -> [app], got %+v", layers)
 	}
 
-	// 5. Split-package & -debug-tools filtering
+	// 5. Split-package, symlink rejection, empty wanted rejection, & -debug-tools filtering
 	pkgDest := t.TempDir()
 	for _, name := range []string{
 		"foo-1.0-1-x86_64.pkg.tar",
@@ -517,17 +572,25 @@ func TestAURSecurityVercmpSyncAndSplitFilter(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	symPkg := filepath.Join(pkgDest, "evil-1.0-1-x86_64.pkg.tar")
+	if err := os.Symlink(filepath.Join(pkgDest, "foo-1.0-1-x86_64.pkg.tar"), symPkg); err != nil {
+		t.Fatal(err)
+	}
 	listOut := strings.Join([]string{
 		filepath.Join(pkgDest, "foo-1.0-1-x86_64.pkg.tar"),
 		filepath.Join(pkgDest, "foo-extra-1.0-1-x86_64.pkg.tar"),
 		filepath.Join(pkgDest, "foo-debug-1.0-1-x86_64.pkg.tar"),
 		filepath.Join(pkgDest, "foo-debug-tools-1.0-1-x86_64.pkg.tar"),
+		symPkg,
 		"/tmp/outside-1.0-1-x86_64.pkg.tar",
 	}, "\n")
-	wanted := map[string]bool{"foo": true, "foo-debug-tools": true}
+	wanted := map[string]bool{"foo": true, "foo-debug-tools": true, "evil": true}
 	kept := aur.FilterBuiltPackageFiles(listOut, pkgDest, wanted)
 	if len(kept) != 2 {
-		t.Fatalf("expected 2 wanted pkgs (foo + foo-debug-tools, excluding foo-extra, foo-debug, outside), got %v", kept)
+		t.Fatalf("expected 2 wanted regular pkgs (foo + foo-debug-tools, excluding foo-extra, foo-debug, symlink evil, outside), got %v", kept)
+	}
+	if emptyKept := aur.FilterBuiltPackageFiles(listOut, pkgDest, nil); len(emptyKept) != 0 {
+		t.Fatalf("expected empty wanted map to reject all packages, got %v", emptyKept)
 	}
 
 	// 6. SyncRepos handles dirty local PKGBUILD + upstream update via fetch+reset

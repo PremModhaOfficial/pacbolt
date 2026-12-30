@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check conflict markers and whitespace
+        run: |
+          BASE="$(git rev-parse --verify HEAD~1 2>/dev/null || git hash-object -t tree /dev/null)"
+          git diff --check "$BASE" HEAD
+      - name: ShellCheck scripts
+        run: |
+          shopt -s nullglob
+          files=(e2e/*.sh scripts/*.sh)
+          if [ "${#files[@]}" -gt 0 ]; then
+            shellcheck "${files[@]}"
+          fi
+
+  go:
+    runs-on: ubuntu-latest
+    env:
+      GOMAXPROCS: "4"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Check gofmt
+        run: |
+          out="$(gofmt -l .)"
+          if [ -n "$out" ]; then
+            echo "Unformatted Go files:" >&2
+            echo "$out" >&2
+            exit 1
+          fi
+      - name: go vet
+        run: go vet ./...
+      - name: go test -race
+        run: go test -race ./...
+
+  rust:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_BUILD_JOBS: "4"
+      RUST_TEST_THREADS: "4"
+    steps:
+      - uses: actions/checkout@v4
+      - id: has-rust
+        run: |
+          if [ -f rust/Cargo.toml ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.has-rust.outputs.present == 'true'
+        with:
+          components: rustfmt, clippy
+      - name: cargo fmt
+        if: steps.has-rust.outputs.present == 'true'
+        run: cargo fmt --manifest-path rust/Cargo.toml -- --check
+      - name: cargo clippy
+        if: steps.has-rust.outputs.present == 'true'
+        run: cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
+      - name: cargo test
+        if: steps.has-rust.outputs.present == 'true'
+        run: cargo test --manifest-path rust/Cargo.toml

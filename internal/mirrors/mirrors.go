@@ -203,10 +203,10 @@ func Filter(all []Candidate, opts Options) []Candidate {
 		return si < sj
 	})
 
-	// If no country filter is set, pick round-robin across countries (up to maxPerCountry each)
+	// If no country filter is set, ALWAYS apply the per-country diversity cap round-robin
 	// so every region is represented in Stage 1 TTFB screening.
 	var out []Candidate
-	if len(countrySet) == 0 && opts.MaxCandidates > 0 && len(valid) > opts.MaxCandidates {
+	if len(countrySet) == 0 {
 		byCountry := map[string][]Candidate{}
 		var countryKeys []string
 		for _, c := range valid {
@@ -222,12 +222,12 @@ func Filter(all []Candidate, opts Options) []Candidate {
 			}
 		}
 		sort.Strings(countryKeys)
-		for round := 0; round < maxPerCountry && len(out) < opts.MaxCandidates; round++ {
+		for round := 0; round < maxPerCountry; round++ {
 			for _, cc := range countryKeys {
 				if round < len(byCountry[cc]) {
 					out = append(out, byCountry[cc][round])
-					if len(out) >= opts.MaxCandidates {
-						break
+					if opts.MaxCandidates > 0 && len(out) >= opts.MaxCandidates {
+						return out
 					}
 				}
 			}
@@ -395,6 +395,7 @@ func runProbePool(ctx context.Context, candidates []Candidate, workers int, fn f
 
 	results := make([]Result, 0, len(candidates))
 	var mu sync.Mutex
+	var cbMu sync.Mutex
 	var wg sync.WaitGroup
 	doneCount := 0
 
@@ -410,10 +411,13 @@ func runProbePool(ctx context.Context, candidates []Candidate, workers int, fn f
 				mu.Lock()
 				results = append(results, r)
 				doneCount++
-				if onProgress != nil {
-					onProgress(doneCount, len(candidates), r)
-				}
+				d := doneCount
 				mu.Unlock()
+				if onProgress != nil {
+					cbMu.Lock()
+					onProgress(d, len(candidates), r)
+					cbMu.Unlock()
+				}
 			}
 		}()
 	}
@@ -579,11 +583,19 @@ func RenderMirrorlist(results []Result, top int) string {
 // and atomically writes + fsyncs the replacement.
 func WriteMirrorlistAtomically(path, content string, backup bool) (backupPath string, err error) {
 	mode := os.FileMode(0o644)
+	origUID, origGID := -1, -1
 	if info, statErr := os.Lstat(path); statErr == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return "", fmt.Errorf("refusing to replace symlink %s", path)
 		}
 		mode = info.Mode().Perm()
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
+			origUID = int(st.Uid)
+			origGID = int(st.Gid)
+			if os.Geteuid() != 0 && origUID != os.Geteuid() {
+				return "", fmt.Errorf("cannot preserve ownership (uid %d) on %s as non-root", origUID, path)
+			}
+		}
 		if backup {
 			orig, readErr := os.ReadFile(path)
 			if readErr != nil {
@@ -597,6 +609,12 @@ func WriteMirrorlistAtomically(path, content string, backup bool) (backupPath st
 			if _, wErr := bf.Write(orig); wErr != nil {
 				bf.Close()
 				return "", fmt.Errorf("backup write %s: %w", backupPath, wErr)
+			}
+			if origUID >= 0 && os.Geteuid() == 0 {
+				if cErr := bf.Chown(origUID, origGID); cErr != nil {
+					bf.Close()
+					return "", fmt.Errorf("backup chown %s: %w", backupPath, cErr)
+				}
 			}
 			if sErr := bf.Sync(); sErr != nil {
 				bf.Close()
@@ -626,6 +644,13 @@ func WriteMirrorlistAtomically(path, content string, backup bool) (backupPath st
 		_ = os.Remove(tmpName)
 		return backupPath, err
 	}
+	if origUID >= 0 && os.Geteuid() == 0 {
+		if err := tmp.Chown(origUID, origGID); err != nil {
+			tmp.Close()
+			_ = os.Remove(tmpName)
+			return backupPath, fmt.Errorf("chown %s: %w", path, err)
+		}
+	}
 	if err := tmp.Sync(); err != nil {
 		tmp.Close()
 		_ = os.Remove(tmpName)
@@ -640,8 +665,11 @@ func WriteMirrorlistAtomically(path, content string, backup bool) (backupPath st
 		return backupPath, err
 	}
 	if df, dErr := os.Open(dir); dErr == nil {
-		_ = df.Sync()
+		sErr := df.Sync()
 		_ = df.Close()
+		if sErr != nil {
+			return backupPath, fmt.Errorf("sync dir %s: %w", dir, sErr)
+		}
 	}
 	return backupPath, nil
 }
@@ -650,7 +678,7 @@ func noHTTPSDowngradeRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= 5 {
 		return errors.New("stopped after 5 redirects")
 	}
-	if len(via) > 0 && strings.EqualFold(via[0].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+	if len(via) > 0 && strings.EqualFold(via[len(via)-1].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
 		return fmt.Errorf("refused HTTPS->%s redirect to %s", req.URL.Scheme, req.URL.Host)
 	}
 	return nil
