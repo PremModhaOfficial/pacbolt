@@ -1,0 +1,148 @@
+namespace pacbolt
+
+fn make_candidate(url: str, proto: str, cc: str, last_sync: str, score: f64) -> MirrorCandidate {
+    MirrorCandidate {
+        url: url.clone(),
+        protocol: proto.clone(),
+        active: true,
+        country: "",
+        country_code: cc.clone(),
+        completion_pct: 1.0,
+        delay: .None,
+        score: .Some(score),
+        ipv4: true,
+        ipv6: true,
+        last_sync: .Some(last_sync.clone()),
+    }
+}
+
+test "mirror filter validation and dedupe" {
+    provide { std.sys.Host } {
+        let now_ts = std.time.Timestamp { ns: now_ns() }
+        let now_str = std.time.format_rfc3339(now_ts)
+        let all: Vec<MirrorCandidate> = [
+            make_candidate("http://fast.test/", "http", "IN", now_str.clone(), 5.0),
+            make_candidate("http://slow.test/", "http", "DE", now_str.clone(), 1.0),
+            make_candidate("http://fast.test/", "http", "IN", now_str.clone(), 5.0),
+            make_candidate("http://portal.test/", "http", "IN", now_str.clone(), 2.0),
+            make_candidate("http://evil.test/\nSigLevel = Never", "http", "IN", now_str.clone(), 1.0),
+            make_candidate("http://lie.test/", "https", "IN", now_str.clone(), 1.0),
+            MirrorCandidate { url: "http://never.test/", protocol: "http", active: true, country: "", country_code: "IN", completion_pct: 1.0, delay: .None, score: .None, ipv4: true, ipv6: true, last_sync: .None },
+        ]
+        let opts = mirrors_default_options()
+        opts.protocol = "http"
+        opts.countries = ["IN", "DE"]
+        opts.probe_timeout_ms = 2000
+        let filtered = filter_mirrors(all, opts)
+        assert filtered.len() == 3
+        assert filtered[0].url == "http://slow.test/"
+        assert filtered[1].url == "http://portal.test/"
+        assert filtered[2].url == "http://fast.test/"
+    }
+}
+
+test "mirror benchmark with stub client and render sanitize" {
+    let portal_html = "<html>Captive Portal Login</html>"
+    let portal_body: Vec<u8> = []
+    for i in 0..portal_html.len() {
+        portal_body.push(portal_html.byte(i))
+    }
+    let hdrs = http.ClientHeaders.new()
+    hdrs.set("Content-Type", "text/html; charset=utf-8")?
+    let probe = "extra/os/x86_64/extra.db"
+    let cfg = http.ClientStubConfig.empty().with_route(http.StubRoute {
+        method: .Some(.Get),
+        matcher: .Url { url: "http://portal.test/${probe}" },
+        reply: .Ok { status: 200, headers: hdrs, body: portal_body },
+    })
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(cfg) } {
+        let payload: Vec<u8> = Vec.filled<u8>(2048, 7)
+        http.ClientStubCtrl.on_bytes(.Get, .Url { url: "http://fast.test/${probe}" }, 206, payload.clone())
+        http.ClientStubCtrl.on_bytes(.Get, .Url { url: "http://slow.test/${probe}" }, 503, b"down")
+        let all: Vec<MirrorCandidate> = [
+            make_candidate("http://fast.test/", "http", "IN", "2026-12-30T00:00:00Z", 5.0),
+            make_candidate("http://portal.test/", "http", "IN", "2026-12-30T00:00:00Z", 2.0),
+            make_candidate("http://slow.test/", "http", "DE", "2026-12-30T00:00:00Z", 1.0),
+        ]
+        let opts = mirrors_default_options()
+        opts.protocol = "http"
+        opts.countries = ["IN", "DE"]
+        opts.probe_timeout_ms = 2000
+        let results = mirrors_benchmark(all, opts)
+        assert results.len() == 3
+        assert results[0].err == ""
+        assert results[0].server_template.starts_with("http://fast.test/")
+        let found_portal = false
+        let found_slow = false
+        for r in results.clone() {
+            if r.server_template.contains("portal.test") {
+                found_portal = true
+                assert r.err.contains("text/html")
+            }
+            if r.server_template.contains("slow.test") {
+                found_slow = true
+                assert r.err.contains("HTTP 503")
+            }
+        }
+        assert found_portal && found_slow
+        let rendered = render_mirrorlist(results, 2)
+        assert rendered.contains("Server = http://fast.test/")
+        assert std.text.count(rendered, "Server = ") == 1
+    }
+}
+
+test "mirror render sanitizes country injection and server urls" {
+    provide { std.sys.Host } {
+        let rr = MirrorResult {
+            candidate: make_candidate("http://x.test/", "http", "IN\nSigLevel = Never", "2026-12-30T00:00:00Z", 1.0),
+            server_template: "http://x.test/$$repo/os/$$arch",
+            ttfb_ns: 100_000_000,
+            total_ns: 500_000_000,
+            bytes: 1024,
+            speed_mbs: 2.5,
+            rank_score: 2.0,
+            err: "",
+        }
+        let rendered = render_mirrorlist([rr], 2)
+        assert !rendered.contains("SigLevel")
+        let cands = candidates_from_server_urls(["https://m.example/arch/$$repo/os/$$arch/"])
+        assert cands.len() == 1
+        assert cands[0].url == "https://m.example/arch/"
+    }
+}
+
+test "fetch mirror status candidates via stub" {
+    provide { http.Client.Stub(.empty()) } {
+        let raw = r#"{"urls":[{"url":"https://m.example/archlinux/","protocol":"https","active":true,"country":"India","country_code":"IN","completion_pct":1.0,"delay":10,"score":0.5,"ipv4":true,"ipv6":true,"last_sync":"2026-12-30T00:00:00Z"}]}"#
+        http.ClientStubCtrl.on_get("/mirrors/status/json/", 200, raw)
+        let list = fetch_mirror_candidates("https://archlinux.org/mirrors/status/json/")?
+        assert list.len() == 1
+        assert list[0].country_code == "IN"
+        assert list[0].url == "https://m.example/archlinux/"
+    }
+}
+
+test "mirrorlist atomic write backup mode and symlink refusal" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.test.TempDir.with_prefix("mlwrite")?
+        defer std.test.TempDir.close_quiet(move t)
+        let target = t.join("mirrorlist")?
+        std.sys.write_text(target.clone(), "old-content\n")?
+        let fd = std.sys.Fs.open(target.clone(), .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0o640)?
+        let backup = write_mirrorlist_atomically(target.clone(), "new-content\n", true)?
+        assert backup != ""
+        assert (std.text.from_utf8_slice(fs_read_bytes(target.clone())?)?) == "new-content\n"
+        assert (std.text.from_utf8_slice(fs_read_bytes(backup)?)?) == "old-content\n"
+        let st = fs_lstat_opt(target.clone())
+        match st {
+            .Some(info) => assert (info.mode & 0o777) == 0o640,
+            .None => assert false,
+        }
+        let link = t.join("linkml")?
+        std.sys.Fs.symlink(target.clone(), link)?
+        let wr: Result<str, AppError> = try write_mirrorlist_atomically(link, "x\n", true)
+        assert wr is .Err(_)
+    }
+}

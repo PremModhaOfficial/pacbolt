@@ -1,0 +1,573 @@
+namespace pacbolt
+
+pub struct UpdateOptions {
+    pub sync: bool,
+    pub dry_run: bool,
+    pub no_install: bool,
+    pub pacman_only: bool,
+    pub aur_only: bool,
+    pub aur_helper: bool,
+    pub no_confirm_aur: bool,
+    pub download_sig: bool,
+    pub concurrency: u64,
+    pub aur_jobs: u64,
+    pub max_mirrors: u64,
+    pub cache_dir: str,
+    pub stall_sec: u64,
+}
+
+pub struct UpgradePlan {
+    pub tasks: Vec<DownloadTask>,
+    pub cached_count: u64,
+}
+
+pub struct AurPrefetch {
+    pub outdated: Vec<OutdatedPkg>,
+    pub foreign: u64,
+    pub synced: Option<AurSyncResult>,
+    pub err: str,
+}
+
+fn extract_safe_url_file_name(raw: str) -> Option<str> {
+    let parts = parse_url(raw.clone())
+    if parts is .None {
+        return .None
+    }
+    let p = parts ?? UrlParts { scheme: "", authority: "", path: "" }
+    if p.scheme != "http" && p.scheme != "https" {
+        return .None
+    }
+    if p.authority == "" {
+        return .None
+    }
+    let fname = url_basename(raw)
+    if validate_file_name(fname.clone()) is .Err(_) {
+        return .None
+    }
+    if fname == "" {
+        return .None
+    }
+    .Some(fname)
+}
+
+pub fn parse_upgrade_plan(
+    output: str,
+    pc: PacmanConfig,
+    default_mirrors: Vec<str>,
+    arch: str,
+    max_mirrors: u64,
+    download_sig: bool,
+) -> UpgradePlan needs { std.sys.Fs } {
+    let parsed_inc: Map<str, Vec<str>> = Map.new()
+    let repo_mirrors: Map<str, Vec<str>> = Map.new()
+    for r in pc.repos {
+        let list: Vec<str> = []
+        for s in r.servers {
+            list.push(s.clone())
+        }
+        for inc in r.includes {
+            let mut_matches: Vec<str> = []
+            if inc.contains("*") || inc.contains("?") {
+                let ms = glob_expand(inc.clone())
+                for m in ms {
+                    mut_matches.push(m.clone())
+                }
+            }
+            if mut_matches.len() == 0 {
+                mut_matches.push(inc.clone())
+            }
+            mut_matches.sort()
+            for m in mut_matches {
+                let clean = std.path.normalize(m)
+                if clean == "/etc/pacman.d/mirrorlist" {
+                    for dm in default_mirrors.clone() {
+                        list.push(dm.clone())
+                    }
+                    continue
+                }
+                if parsed_inc.contains(clean.clone()) {
+                    let cached: Vec<str> = parsed_inc.lookup(clean.clone()) ?? []
+                    for c in cached {
+                        list.push(c.clone())
+                    }
+                    continue
+                }
+                let ml_res: Result<Mirrorlist, AppError> = try parse_mirrorlist(clean.clone())
+                match ml_res {
+                    .Ok(ml2) => {
+                        parsed_inc.insert(clean.clone(), ml2.servers.clone())
+                        for s in ml2.servers {
+                            list.push(s.clone())
+                        }
+                    },
+                    .Err(_) => parsed_inc.insert(clean.clone(), []),
+                }
+            }
+        }
+        if max_mirrors > 0 && list.len() > max_mirrors {
+            list.truncate(max_mirrors)
+        }
+        repo_mirrors.insert(r.name.clone(), list)
+    }
+
+    let plan = UpgradePlan { tasks: [], cached_count: 0 }
+    for raw_line in split_lines(output) {
+        let line = raw_line.trim()
+        if line == "" || line.starts_with("::") || line.starts_with("warning:") {
+            continue
+        }
+        let parts = line.split("|")
+        if parts.len() >= 5 {
+            let repo = parts[0].trim()
+            let name = parts[1].trim()
+            let size_parsed: Option<i64> = try {
+                let v = std.num.parse_i64(parts[3].trim())?
+                .Some(v)
+            } catch {
+                _ => .None,
+            }
+            let size = size_parsed ?? 0
+            let primary = parts[4].trim()
+            if primary.starts_with("file://") {
+                plan.cached_count += 1
+                continue
+            }
+            let fname_opt = extract_safe_url_file_name(primary.clone())
+            if fname_opt is .None {
+                continue
+            }
+            let fname = fname_opt ?? ""
+            let mirrors_for_repo: Vec<str> = repo_mirrors.lookup(repo) ?? []
+            plan.tasks.push(DownloadTask {
+                repo: repo.clone(),
+                arch: arch.clone(),
+                pkg_name: name.clone(),
+                file_name: fname,
+                expected_size: size,
+                primary_url: primary.clone(),
+                mirrors: mirrors_for_repo.clone(),
+                download_sig,
+            })
+            continue
+        }
+        if line.starts_with("file://") {
+            plan.cached_count += 1
+            continue
+        }
+        let fname_opt = extract_safe_url_file_name(line.clone())
+        if fname_opt is .Some(fname) {
+            plan.tasks.push(DownloadTask {
+                repo: "",
+                arch: arch.clone(),
+                pkg_name: "",
+                file_name: fname.clone(),
+                expected_size: 0,
+                primary_url: line.clone(),
+                mirrors: [],
+                download_sig,
+            })
+        }
+    }
+    plan
+}
+
+fn cleanup_isolated_db(dir: str) needs { std.os.Libc } {
+    let r: Result<(), std.os.Errno> = try std.os.remove_all(dir)
+    let _ = r
+}
+
+fn chmod_path_700(path: str) needs { std.sys.Fs } fails { AppError } {
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        _ => fail AppError { msg: "open $path for chmod failed" },
+    }
+    let sr: Result<(), std.sys.IoError> = try std.sys.set_file_mode(fd, 0o700)
+    std.sys.Fs.close_quiet(move fd)
+    if sr is .Err(_) {
+        fail AppError { msg: "chmod $path failed" }
+    }
+}
+
+fn create_isolated_sync_db() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, std.sys.Stdio } fails { AppError } {
+    if !which_in_path("fakeroot") {
+        fail AppError { msg: "fakeroot not found" }
+    }
+    let tmp_base = match std.sys.Env.var("TMPDIR") {
+        .Some(v) => if v != "" { v.clone() } else { "/tmp".clone() },
+        .None => "/tmp".clone(),
+    }
+    let tmp_dir = std.os.temp_dir(tmp_base, "pacbolt-db") catch {
+        _ => fail AppError { msg: "isolated sync: mkdtemp failed" },
+    }
+    chmod_path_700(tmp_dir.clone()) catch {
+        e => {
+            cleanup_isolated_db(tmp_dir.clone())
+            fail e
+        },
+    }
+    let local_link = path_join(tmp_dir.clone(), "local")
+    let sl: Result<(), std.sys.IoError> = try std.sys.Fs.symlink("/var/lib/pacman/local", local_link)
+    if sl is .Err(_) {
+        cleanup_isolated_db(tmp_dir.clone())
+        fail AppError { msg: "isolated sync: symlink local failed" }
+    }
+    let sync_dir = path_join(tmp_dir.clone(), "sync")
+    let mkr: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(sync_dir.clone())
+    if mkr is .Err(_) {
+        cleanup_isolated_db(tmp_dir.clone())
+        fail AppError { msg: "isolated sync: create sync dir failed" }
+    }
+    chmod_path_700(sync_dir.clone()) catch {
+        e => {
+            cleanup_isolated_db(tmp_dir.clone())
+            fail e
+        },
+    }
+    let entries_res: Result<Vec<std.sys.DirEntry>, AppError> = try fs_list("/var/lib/pacman/sync")
+    if entries_res is .Ok(entries) {
+        for e in entries {
+            if e.kind != std.sys.FileKind.Dir && e.name.ends_with(".db") {
+                let src = path_join("/var/lib/pacman/sync", e.name.clone())
+                let dst = path_join(sync_dir.clone(), e.name.clone())
+                let cr: Result<u64, std.sys.IoError> = try std.sys.Fs.copy_file(src, dst)
+                let _ = cr
+            }
+        }
+    }
+    write_line("==> [pacman] Syncing isolated database (safe checkupdates mode)...")
+    let fr: Result<std.sys.Output, AppError> = try run_prog_status("fakeroot", ["--", "pacman", "-Sy", "--dbpath", tmp_dir.clone(), "--logfile", "/dev/null"])
+    match fr {
+        .Ok(o) => {
+            if !exit_is_success(o.status) {
+                cleanup_isolated_db(tmp_dir.clone())
+                if o.stderr.trim() != "" {
+                    fail AppError { msg: "isolated sync failed: ${o.stderr.trim()}" }
+                }
+                fail AppError { msg: "isolated sync failed: ${o.stdout.trim()}" }
+            }
+        },
+        .Err(e) => {
+            cleanup_isolated_db(tmp_dir.clone())
+            fail AppError { msg: "isolated sync failed: ${e.msg}" }
+        },
+    }
+    tmp_dir
+}
+
+fn is_dir_writable(dir: str) -> bool needs { std.sys.Process, std.os.Libc, std.sys.Clock } {
+    let pid = std.sys.Process.pid()
+    let probe = "${dir}/.pacbolt-writecheck-${pid}-${now_ns()}"
+    let fd = std.os.open(probe.clone(), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 0o600) catch {
+        _ => return false,
+    }
+    let cl: Result<(), std.os.Errno> = try std.os.close(move fd)
+    let ok = match cl {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    std.os.unlink_quiet(probe)
+    ok
+}
+
+fn resolve_pkg_cache_dir(override_dir: str, pc: PacmanConfig) -> (str, bool) needs { std.sys.Env, std.os.Libc, std.sys.Clock, std.sys.Process } fails { AppError } {
+    if override_dir != "" {
+        let clean = std.path.normalize(override_dir.clone())
+        let using_custom = clean != std.path.normalize(pc.cache_dir.clone())
+        return (clean, using_custom)
+    }
+    let euid: u32 = std.os.current_euid() ?? 0xFFFFFFFF
+    if euid == 0 && is_dir_writable(pc.cache_dir.clone()) {
+        return (pc.cache_dir.clone(), false)
+    }
+    let base = user_cache_base()?
+    ("${base}/pacbolt/pkg", true)
+}
+
+fn detect_arch() -> str needs { std.sys.Process } {
+    let r: Result<std.sys.Output, AppError> = try run_prog_status("uname", ["-m"])
+    match r {
+        .Ok(o) => {
+            if exit_is_success(o.status) && o.stdout.trim() != "" {
+                return o.stdout.trim().clone()
+            }
+        },
+        .Err(_) => (),
+    }
+    "x86_64"
+}
+
+fn run_pacman_install(pc: PacmanConfig, staging_cache: str, using_custom_cache: bool, sync_live: bool) -> () needs { std.sys.Process, std.sys.Stdio } fails { AppError } {
+    write_line("==> [pacman] Handing off to pacman for atomic GPG verification and installation...")
+    let op = if sync_live { "-Syu" } else { "-Su" }
+    let args: Vec<str> = [op.clone(), "--needed"]
+    if using_custom_cache && staging_cache != "" {
+        for d in pc.cache_dirs {
+            args.push("--cachedir")
+            args.push(d.clone())
+        }
+        args.push("--cachedir")
+        args.push(staging_cache.clone())
+    }
+    let euid: u32 = std.os.current_euid() ?? 0xFFFFFFFF
+    if euid == 0 {
+        run_inherit("pacman", args)?
+    } else {
+        let sargs: Vec<str> = ["pacman"]
+        for a in args {
+            sargs.push(a.clone())
+        }
+        run_inherit("sudo", sargs)?
+    }
+}
+
+fn update_pacman_phase_inner(opts: UpdateOptions, pc: PacmanConfig, ml: Mirrorlist, db_path: str) -> () needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, std.sys.Env } fails { AppError } {
+    write_line("==> [pacman] Computing upgrade plan...")
+    let plan_args: Vec<str> = ["-Sup", "--print-format", "%r|%n|%v|%s|%l"]
+    if db_path != "" {
+        plan_args.push("--dbpath")
+        plan_args.push(db_path.clone())
+    }
+    let pr = run_prog_status("pacman", plan_args)?
+    if !exit_is_success(pr.status) {
+        let msg = pr.stderr.trim()
+        if msg != "" {
+            fail AppError { msg: "pacman -Sup failed: $msg" }
+        }
+        fail AppError { msg: "pacman -Sup failed" }
+    }
+    let arch = detect_arch()
+    let plan = parse_upgrade_plan(pr.stdout.clone(), pc.clone(), ml.servers.clone(), arch, opts.max_mirrors, opts.download_sig)
+    let has_official = plan.tasks.len() > 0 || plan.cached_count > 0
+    if !has_official {
+        write_line("==> [pacman] Official repo packages are up to date.")
+    } else if plan.tasks.len() == 0 && plan.cached_count > 0 {
+        write_line("==> [pacman] ${plan.cached_count} official package(s) already cached; skipping download.")
+        if !opts.dry_run && !opts.no_install {
+            run_pacman_install(pc.clone(), "", false, opts.sync)?
+        }
+    } else {
+        let total_size: i64 = 0
+        for t in plan.tasks.clone() {
+            total_size += t.expected_size
+        }
+        write_line("==> [pacman] ${plan.tasks.len()} package(s) to fetch (${fmt_fixed(total_size.to_f64() / 1048576.0, 1)} MiB total, ${plan.cached_count} already cached) across up to ${opts.max_mirrors} mirrors (concurrency=${opts.concurrency})")
+        if opts.dry_run {
+            for t in plan.tasks.clone() {
+                write_line("  [${t.repo}] ${t.file_name} (${fmt_fixed(t.expected_size.to_f64() / 1048576.0, 2)} MiB, ${t.mirrors.len()} mirrors)")
+            }
+        } else {
+            let rcd = resolve_pkg_cache_dir(opts.cache_dir.clone(), pc.clone())?
+            let cache_dir = rcd.0
+            let using_custom = rcd.1
+            let extra_caches: Vec<str> = if using_custom { pc.cache_dirs.clone() } else { [] }
+            write_line("==> [pacman] Downloading into ${cache_dir}")
+            let dl_opts = DownloadOptions {
+                cache_dir: cache_dir.clone(),
+                extra_cache_dirs: extra_caches,
+                concurrency: opts.concurrency,
+                max_retries: 0,
+                stall_timeout_ms: opts.stall_sec * 1000,
+                user_agent: USER_AGENT.clone(),
+            }
+            let dl_res = downloader_run(plan.tasks.clone(), dl_opts)?
+            write_line("==> [pacman] Done in ${go_duration_round_100ms(dl_res.elapsed_ns)}: ${dl_res.downloaded} downloaded, ${dl_res.skipped} cached, ${dl_res.failed.len()} failed (${fmt_fixed(dl_res.bytes.to_f64() / 1048576.0, 1)} MiB)")
+            if dl_res.mirrors.len() > 0 {
+                write_line("==> [pacman] Mirror performance:")
+                let limit = if dl_res.mirrors.len() > 5 { 5 } else { dl_res.mirrors.len() }
+                let mi: u64 = 0
+                while mi < limit {
+                    let m = dl_res.mirrors[mi].clone()
+                    let state = if m.cooldown { " [cooldown]" } else { "" }
+                    write_line("    ${pad_right(short_host(m.url.clone()), 42)} ${m.downloads} ok / ${m.failures} fail | ${fmt_fixed(m.ewma_speed / 1048576.0, 2)} MiB/s${state}")
+                    mi += 1
+                }
+            }
+            if dl_res.failed.len() > 0 {
+                write_line("==> [pacman] ${dl_res.failed.len()} package(s) failed via pacbolt; pacman will fetch remaining files directly:")
+                for fe in dl_res.failed {
+                    write_line("    - ${fe.file_name}: ${fe.err}")
+                }
+            }
+            if !opts.no_install {
+                run_pacman_install(pc.clone(), cache_dir.clone(), using_custom, opts.sync)?
+            } else {
+                write_line("==> [pacman] Prefetch complete (--no-install). Live sync DB untouched; packages ready in ${cache_dir}")
+            }
+        }
+    }
+}
+
+fn update_pacman_phase(opts: UpdateOptions, pc: PacmanConfig, ml: Mirrorlist) -> () needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, std.sys.Env } fails { AppError } {
+    let db_path = ""
+    if opts.sync {
+        let db_res: Result<str, AppError> = try create_isolated_sync_db()
+        match db_res {
+            .Ok(p) => db_path = p,
+            .Err(e) => write_line("==> [pacman] Note: isolated DB sync unavailable (${e.msg}); planning against current local sync DB"),
+        }
+    }
+    let r: Result<(), AppError> = try update_pacman_phase_inner(opts, pc, ml, db_path.clone())
+    if db_path != "" {
+        cleanup_isolated_db(db_path.clone())
+    }
+    match r {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+fn prefetch_aur(opts: UpdateOptions, aur_cache_dir: str) -> AurPrefetch needs { std.sys.Process, std.sys.Fs, http.Client, std.os.Libc, std.tasks.Tasks } {
+    let res = AurPrefetch { outdated: [], foreign: 0, synced: .None, err: "" }
+    let foreign_res: Result<Vec<ForeignPkg>, AppError> = try aur_list_foreign()
+    let foreign = match foreign_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            res.err = e.msg.clone()
+            return res
+        },
+    }
+    res.foreign = foreign.len()
+    if foreign.len() == 0 {
+        return res
+    }
+    let co_res: Result<(Vec<OutdatedPkg>, Map<str, AurPackage>), AppError> = try check_outdated(foreign, AUR_RPC_URL.clone())
+    let co = match co_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            res.err = e.msg.clone()
+            return res
+        },
+    }
+    res.outdated = co.0
+    if res.outdated.len() > 0 && !opts.dry_run && aur_cache_dir != "" {
+        let sr = sync_repos(res.outdated.clone(), aur_cache_dir.clone(), AUR_GIT_BASE_URL.clone(), opts.aur_jobs)
+        res.synced = .Some(sr)
+    }
+    res
+}
+
+fn run_aur_helper() -> () needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { AppError } {
+    for helper in ["paru", "yay"] {
+        if which_in_path(helper.clone()) {
+            write_line("==> [AUR] Running upgrade with ${helper}...")
+            run_inherit(helper.clone(), ["-Sua"])?
+            return
+        }
+    }
+    write_line("==> [AUR] No AUR helper (paru/yay) found.")
+}
+
+fn run_aur_phase(opts: UpdateOptions, prefetched: Option<AurPrefetch>) -> () needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, std.sys.Env } fails { AppError } {
+    if opts.aur_helper {
+        return run_aur_helper()?
+    }
+    let bopts = AurBuildOptions {
+        cache_dir: "",
+        pkg_dest: "",
+        concurrency: opts.aur_jobs,
+        dry_run: opts.dry_run,
+        no_install: opts.no_install,
+        no_confirm_aur: opts.no_confirm_aur,
+        check_vcs: true,
+        rpc_url: "",
+        git_base_url: "",
+        has_prechecked: false,
+        prechecked_outdated: [],
+        pre_synced: .None,
+    }
+    if prefetched is .Some(ap) {
+        bopts.has_prechecked = true
+        bopts.prechecked_outdated = ap.outdated.clone()
+        bopts.pre_synced = ap.synced.clone()
+    }
+    let res = aur_run(bopts)?
+    if res.failed.len() > 0 {
+        let fc = res.failed.len()
+        write_line("==> [AUR] ${fc} failure(s):")
+        for f in res.failed {
+            write_line("    - ${f.name}: ${f.err}")
+        }
+        fail AppError { msg: "${fc} AUR package(s) failed" }
+    }
+    if res.outdated.len() > 0 && !opts.dry_run {
+        write_line("==> [AUR] Finished in ${go_duration_round_100ms(res.elapsed_ns)} (${res.built_pkgs.len()} built)")
+    }
+}
+
+pub fn update_run(opts_in: UpdateOptions) -> () needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, std.sys.Env } fails { AppError } {
+    let opts = opts_in
+    if opts.concurrency == 0 { opts.concurrency = 12 }
+    if opts.aur_jobs == 0 { opts.aur_jobs = 6 }
+    if opts.max_mirrors == 0 { opts.max_mirrors = 10 }
+    if opts.stall_sec == 0 { opts.stall_sec = 8 }
+
+    let run_aur = !opts.pacman_only
+    let euid: u32 = std.os.current_euid() ?? 0xFFFFFFFF
+    if (opts.aur_only || run_aur) && euid == 0 && !opts.dry_run {
+        fail AppError { msg: "do not run pacbolt update (with AUR) as root; use a normal user (pacbolt invokes sudo only for pacman) or pass --pacman-only" }
+    }
+    if opts.aur_only {
+        return run_aur_phase(opts, .None)?
+    }
+    let pc = parse_pacman_conf("/etc/pacman.conf") catch {
+        e => fail AppError { msg: "read /etc/pacman.conf: ${e.msg}" },
+    }
+    let ml_opt: Result<Mirrorlist, AppError> = try parse_mirrorlist("/etc/pacman.d/mirrorlist")
+    let ml = match ml_opt {
+        .Ok(v) => v,
+        .Err(_) => Mirrorlist { path: "/etc/pacman.d/mirrorlist", servers: [], reflector_cmd: "", generated_at: "" },
+    }
+
+    if run_aur && !opts.aur_helper {
+        let cache_opt: Result<(str, str), AppError> = try default_cache_dirs()
+        let aur_cache_dir = match cache_opt {
+            .Ok(d) => d.0,
+            .Err(_) => "",
+        }
+        let scope_res = scope {
+            let aur_task = fork {
+                prefetch_aur(opts.clone(), aur_cache_dir.clone())
+            }
+            let pr: Result<(), AppError> = try update_pacman_phase(opts.clone(), pc.clone(), ml.clone())
+            let ap: AurPrefetch = if pr is .Err(_) {
+                std.tasks.Task.cancel(move aur_task)
+                AurPrefetch { outdated: [], foreign: 0, synced: .None, err: "" }
+            } else {
+                std.tasks.Task.join_ok(move aur_task)
+            }
+            (pr, ap)
+        }
+        match scope_res.0 {
+            .Err(e) => fail e,
+            .Ok(_) => (),
+        }
+        let ap = scope_res.1
+        if ap.err != "" {
+            fail AppError { msg: "AUR check failed: ${ap.err}" }
+        }
+        if opts.dry_run {
+            write_line("==> [AUR] Checked ${ap.foreign} foreign packages: ${ap.outdated.len()} outdated")
+            for p in ap.outdated {
+                let tag = if p.is_bin { "bin" } else if p.is_vcs { "vcs" } else { "src" }
+                write_line("  ${pad_right(p.name.clone(), 28)} ${pad_right(p.installed_version.clone(), 18)} -> ${pad_right(p.aur_version.clone(), 18)} [${tag}]")
+            }
+            return
+        }
+        if ap.outdated.len() == 0 {
+            write_line("==> [AUR] All ${ap.foreign} foreign packages are up to date.")
+            return
+        }
+        return run_aur_phase(opts, .Some(ap))?
+    }
+
+    update_pacman_phase(opts.clone(), pc.clone(), ml.clone())?
+    if !run_aur {
+        return
+    }
+    if opts.aur_helper {
+        if opts.dry_run {
+            return
+        }
+        return run_aur_helper()?
+    }
+    return run_aur_phase(opts, .None)?
+}

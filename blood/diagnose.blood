@@ -1,0 +1,772 @@
+namespace pacbolt
+
+pub struct Finding {
+    pub severity: str,
+    pub area: str,
+    pub title: str,
+    pub detail: str,
+    pub fix: str,
+}
+
+pub struct UpgradeEvent {
+    pub started_at: str,
+    pub started_ns: i64,
+    pub sync_ns: i64,
+    pub wait_ns: i64,
+    pub txn_ns: i64,
+    pub hooks_ns: i64,
+    pub total_ns: i64,
+    pub completed: bool,
+}
+
+pub struct HookStat {
+    pub name: str,
+    pub count: u64,
+    pub total_ns: i64,
+    pub max_ns: i64,
+}
+
+pub struct LogSummary {
+    pub recent_upgrades: Vec<UpgradeEvent>,
+    pub slowest_hooks: Vec<HookStat>,
+    pub total_upgrades: u64,
+    pub avg_sync_ns: i64,
+    pub avg_wait_ns: i64,
+    pub avg_txn_ns: i64,
+}
+
+pub struct DiagnoseReport {
+    pub pacman: PacmanConfig,
+    pub mirrorlist: Mirrorlist,
+    pub makepkg: MakepkgConfig,
+    pub reflector: ReflectorConfig,
+    pub mkinitcpio: MkinitcpioConfig,
+    pub log: LogSummary,
+    pub cpus: u64,
+    pub total_ram_bytes: u64,
+    pub tmp_avail_bytes: u64,
+    pub tmp_is_tmpfs: bool,
+    pub foreign_count: u64,
+    pub aur_bin_count: u64,
+    pub aur_vcs_count: u64,
+    pub aur_debug_count: u64,
+    pub aur_bin_alts: Vec<BinAlternative>,
+    pub ccache_installed: bool,
+    pub reflector_timer: str,
+    pub custom_hooks: Vec<str>,
+    pub read_errors: Vec<str>,
+    pub findings: Vec<Finding>,
+    pub has_mirrorlist: bool,
+    pub has_makepkg: bool,
+}
+
+pub struct LogState {
+    pub sync_start_ns: i64,
+    pub sync_start_raw: str,
+    pub upgrade_start_ns: i64,
+    pub txn_start_ns: i64,
+    pub txn_end_ns: i64,
+    pub in_upgrade: bool,
+    pub in_post_hooks: bool,
+    pub had_txn_or_hook: bool,
+    pub last_hook_name: str,
+    pub last_hook_start_ns: i64,
+    pub last_scriptlet_ns: i64,
+    pub last_event_ts_ns: i64,
+    pub cur_started_at: str,
+    pub cur_started_ns: i64,
+    pub cur_sync_ns: i64,
+    pub cur_wait_ns: i64,
+    pub cur_txn_ns: i64,
+    pub cur_hooks_ns: i64,
+    pub cur_completed: bool,
+    pub recent: Vec<UpgradeEvent>,
+    pub hook_stats: Vec<HookStat>,
+    pub hook_index: Map<str, u64>,
+}
+
+fn log_state_new() -> LogState {
+    LogState {
+        sync_start_ns: 0, sync_start_raw: "", upgrade_start_ns: 0, txn_start_ns: 0, txn_end_ns: 0,
+        in_upgrade: false, in_post_hooks: false, had_txn_or_hook: false,
+        last_hook_name: "", last_hook_start_ns: 0, last_scriptlet_ns: 0, last_event_ts_ns: 0,
+        cur_started_at: "", cur_started_ns: 0, cur_sync_ns: 0, cur_wait_ns: 0, cur_txn_ns: 0,
+        cur_hooks_ns: 0, cur_completed: false,
+        recent: [], hook_stats: [], hook_index: Map.new(),
+    }
+}
+
+fn record_hook_duration(mut st: LogState, name: str, d_ns: i64) {
+    let limit = 30 * 60 * 1_000_000_000
+    if d_ns < 0 || d_ns > limit {
+        return
+    }
+    if !st.hook_index.contains(name.clone()) {
+        let idx = st.hook_stats.len()
+        st.hook_index.insert(name.clone(), idx)
+        st.hook_stats.push(HookStat { name: name.clone(), count: 0, total_ns: 0, max_ns: 0 })
+    }
+    let idx = st.hook_index.lookup(name) ?? 0
+    st.hook_stats[idx].count += 1
+    st.hook_stats[idx].total_ns += d_ns
+    if d_ns > st.hook_stats[idx].max_ns {
+        st.hook_stats[idx].max_ns = d_ns
+    }
+    if st.in_post_hooks && st.in_upgrade {
+        st.cur_hooks_ns += d_ns
+    }
+}
+
+fn flush_hook(mut st: LogState, end_ns: i64) {
+    if st.last_hook_name == "" {
+        return
+    }
+    if end_ns != 0 && end_ns >= st.last_hook_start_ns {
+        record_hook_duration(mut st, st.last_hook_name.clone(), end_ns - st.last_hook_start_ns)
+    }
+    st.last_hook_name = ""
+    st.last_hook_start_ns = 0
+    st.last_scriptlet_ns = 0
+}
+
+fn flush_trailing_hook(mut st: LogState) {
+    if st.last_hook_name == "" {
+        return
+    }
+    if st.last_scriptlet_ns != 0 && st.last_scriptlet_ns >= st.last_hook_start_ns {
+        record_hook_duration(mut st, st.last_hook_name.clone(), st.last_scriptlet_ns - st.last_hook_start_ns)
+    }
+    st.last_hook_name = ""
+    st.last_hook_start_ns = 0
+    st.last_scriptlet_ns = 0
+}
+
+fn finalize_upgrade(mut st: LogState, end_ns: i64, completed: bool) {
+    if !st.in_upgrade {
+        return
+    }
+    if !completed && !st.had_txn_or_hook {
+        st.in_upgrade = false
+        st.in_post_hooks = false
+        st.cur_started_at = ""
+        st.cur_started_ns = 0
+        st.cur_sync_ns = 0
+        st.cur_wait_ns = 0
+        st.cur_txn_ns = 0
+        st.cur_hooks_ns = 0
+        st.cur_completed = false
+        return
+    }
+    st.cur_completed = completed
+    let total_ns: i64 = 0
+    if completed && end_ns != 0 && st.cur_started_ns != 0 {
+        let d = end_ns - st.cur_started_ns
+        if d >= 0 && d <= 12 * 3600 * 1_000_000_000 {
+            total_ns = d
+        }
+    }
+    st.recent.push(UpgradeEvent {
+        started_at: st.cur_started_at.clone(),
+        started_ns: st.cur_started_ns,
+        sync_ns: st.cur_sync_ns,
+        wait_ns: st.cur_wait_ns,
+        txn_ns: st.cur_txn_ns,
+        hooks_ns: st.cur_hooks_ns,
+        total_ns,
+        completed,
+    })
+    st.in_upgrade = false
+    st.in_post_hooks = false
+    st.had_txn_or_hook = false
+    st.cur_started_at = ""
+    st.cur_started_ns = 0
+    st.cur_sync_ns = 0
+    st.cur_wait_ns = 0
+    st.cur_txn_ns = 0
+    st.cur_hooks_ns = 0
+    st.cur_completed = false
+}
+
+pub fn split_log_line_fast(line: str) -> Option<(str, str, str)> {
+    if line.len() < 6 || line.byte(0) != '[' {
+        return .None
+    }
+    let close1 = match find_byte_from(line, ']', 1) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    if close1 <= 1 {
+        return .None
+    }
+    let raw_ts = line[1..close1].clone()
+    let rest = line[close1 + 1..].trim()
+    if rest.len() < 3 || rest.byte(0) != '[' {
+        return .None
+    }
+    let close2 = match find_byte_from(rest, ']', 1) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    if close2 <= 1 {
+        return .None
+    }
+    let tag = rest[1..close2].clone()
+    let msg = rest[close2 + 1..].trim().clone()
+    .Some((raw_ts, tag, msg))
+}
+
+pub fn extract_hook_name(msg: str) -> str {
+    let prefix = "running '"
+    let s = if msg.starts_with(prefix) { msg[prefix.len()..].clone() } else { msg.clone() }
+    match find_byte_from(s, '\'', 0) {
+        .Some(idx) => s[0..idx].clone(),
+        .None => s.clone(),
+    }
+}
+
+pub fn parse_pacman_log_content(content: str) -> LogSummary {
+    let st = log_state_new()
+    for line in split_lines(content) {
+        let parsed = split_log_line_fast(line.clone())
+        if parsed is .None {
+            continue
+        }
+        let parts = parsed ?? ("", "", "")
+        let raw_ts = parts.0.clone()
+        let tag = parts.1.clone()
+        let msg = parts.2.clone()
+
+        if tag == "ALPM-SCRIPTLET" {
+            if st.last_hook_name == "" {
+                continue
+            }
+            if parse_timestamp_ns(raw_ts.clone()) is .Some(ts) {
+                if ts >= st.last_hook_start_ns {
+                    st.last_scriptlet_ns = ts
+                }
+            }
+            continue
+        }
+        if tag != "PACMAN" && tag != "ALPM" {
+            continue
+        }
+        if tag == "ALPM" && st.last_hook_name == "" && !msg.starts_with("running '") && msg != "transaction started" && msg != "transaction completed" {
+            continue
+        }
+        let ts_opt = parse_timestamp_ns(raw_ts.clone())
+        if ts_opt is .None {
+            continue
+        }
+        let ts = ts_opt ?? 0
+
+        if st.last_hook_name != "" {
+            if tag == "PACMAN" && msg.starts_with("Running '") {
+                flush_trailing_hook(mut st)
+            } else if tag == "ALPM" && (msg.starts_with("running '") || msg.starts_with("transaction ") || msg.starts_with("upgraded ") || msg.starts_with("installed ") || msg.starts_with("removed ") || msg.starts_with("downgraded ") || msg.starts_with("reinstalled ")) {
+                flush_hook(mut st, ts)
+            } else if tag == "PACMAN" {
+                flush_hook(mut st, ts)
+            }
+        }
+
+        if tag == "PACMAN" && msg == "synchronizing package lists" {
+            st.sync_start_ns = ts
+            st.sync_start_raw = raw_ts.clone()
+        } else if tag == "PACMAN" && msg == "starting full system upgrade" {
+            if st.in_upgrade {
+                finalize_upgrade(mut st, st.last_event_ts_ns, st.in_post_hooks)
+            }
+            st.in_upgrade = true
+            st.in_post_hooks = false
+            st.had_txn_or_hook = false
+            st.upgrade_start_ns = ts
+            st.cur_started_ns = ts
+            st.cur_started_at = raw_ts.clone()
+            st.cur_sync_ns = 0
+            st.cur_wait_ns = 0
+            st.cur_txn_ns = 0
+            st.cur_hooks_ns = 0
+            st.cur_completed = false
+            if st.sync_start_ns != 0 && ts >= st.sync_start_ns && ts - st.sync_start_ns <= 30 * 60 * 1_000_000_000 {
+                st.cur_sync_ns = ts - st.sync_start_ns
+                st.cur_started_ns = st.sync_start_ns
+                st.cur_started_at = st.sync_start_raw.clone()
+            }
+            st.sync_start_ns = 0
+            st.sync_start_raw = ""
+        } else if tag == "ALPM" && msg.starts_with("running '") {
+            let name = extract_hook_name(msg.clone())
+            st.last_hook_name = name
+            st.last_hook_start_ns = ts
+            st.last_scriptlet_ns = 0
+            if st.in_upgrade {
+                st.had_txn_or_hook = true
+                if st.txn_start_ns == 0 && !st.in_post_hooks && st.cur_wait_ns == 0 && st.upgrade_start_ns != 0 && ts >= st.upgrade_start_ns {
+                    let d = ts - st.upgrade_start_ns
+                    if d <= 2 * 3600 * 1_000_000_000 {
+                        st.cur_wait_ns = d
+                    }
+                }
+            }
+        } else if tag == "ALPM" && msg == "transaction started" {
+            st.txn_start_ns = ts
+            if st.in_upgrade {
+                st.had_txn_or_hook = true
+                if st.cur_wait_ns == 0 && st.upgrade_start_ns != 0 && ts >= st.upgrade_start_ns {
+                    let d = ts - st.upgrade_start_ns
+                    if d <= 2 * 3600 * 1_000_000_000 {
+                        st.cur_wait_ns = d
+                    }
+                }
+            }
+        } else if tag == "ALPM" && msg == "transaction completed" {
+            st.txn_end_ns = ts
+            if st.in_upgrade && st.txn_start_ns != 0 && ts >= st.txn_start_ns && ts - st.txn_start_ns <= 2 * 3600 * 1_000_000_000 {
+                st.cur_txn_ns = ts - st.txn_start_ns
+            }
+            st.in_post_hooks = true
+            st.txn_start_ns = 0
+        } else if tag == "PACMAN" && msg.starts_with("Running '") {
+            if st.in_upgrade && st.in_post_hooks {
+                let end_ns = if st.last_event_ts_ns != 0 && st.last_event_ts_ns > st.txn_end_ns {
+                    st.last_event_ts_ns
+                } else {
+                    st.txn_end_ns
+                }
+                finalize_upgrade(mut st, end_ns, true)
+            } else if st.in_upgrade {
+                finalize_upgrade(mut st, ts, false)
+            }
+        }
+        if st.last_event_ts_ns == 0 || ts >= st.last_event_ts_ns {
+            st.last_event_ts_ns = ts
+        }
+    }
+    flush_trailing_hook(mut st)
+    if st.in_upgrade {
+        finalize_upgrade(mut st, st.last_event_ts_ns, st.in_post_hooks)
+    }
+
+    let summary = LogSummary {
+        recent_upgrades: st.recent.clone(),
+        slowest_hooks: [],
+        total_upgrades: st.recent.len(),
+        avg_sync_ns: 0,
+        avg_wait_ns: 0,
+        avg_txn_ns: 0,
+    }
+    let sync_sum: i64 = 0
+    let wait_sum: i64 = 0
+    let txn_sum: i64 = 0
+    let completed_n: i64 = 0
+    for ev in summary.recent_upgrades.clone() {
+        if !ev.completed {
+            continue
+        }
+        sync_sum += ev.sync_ns
+        wait_sum += ev.wait_ns
+        txn_sum += ev.txn_ns
+        completed_n += 1
+    }
+    if completed_n > 0 {
+        summary.avg_sync_ns = sync_sum / completed_n
+        summary.avg_wait_ns = wait_sum / completed_n
+        summary.avg_txn_ns = txn_sum / completed_n
+    }
+    if summary.recent_upgrades.len() > 8 {
+        let n = summary.recent_upgrades.len()
+        summary.recent_upgrades = summary.recent_upgrades.slice(n - 8, n)
+    }
+    let hooks: Vec<HookStat> = []
+    for h in st.hook_stats {
+        if h.total_ns > 0 {
+            hooks.push(h.clone())
+        }
+    }
+    hooks.sort_by { a, b =>
+        if a.total_ns != b.total_ns {
+            if a.total_ns > b.total_ns { .Less } else { .Greater }
+        } else {
+            .Equal
+        }
+    }
+    if hooks.len() > 8 {
+        hooks.truncate(8)
+    }
+    summary.slowest_hooks = hooks
+    summary
+}
+
+pub fn read_mem_total_bytes(path: str) -> u64 needs { std.sys.Fs } {
+    let content_opt: Result<str, AppError> = try fs_read_text(path)
+    let content = match content_opt {
+        .Ok(c) => c,
+        .Err(_) => return 0,
+    }
+    for line in split_lines(content) {
+        if line.starts_with("MemTotal:") {
+            let fields = split_fields(line)
+            if fields.len() >= 2 {
+                let parsed: Option<u64> = try {
+                    let kb = std.num.parse_u64(fields[1].clone())?
+                    .Some(kb)
+                } catch {
+                    _ => .None,
+                }
+                if parsed is .Some(kb) {
+                    return kb * 1024
+                }
+            }
+        }
+    }
+    0
+}
+
+pub fn read_tmp_info() -> (u64, bool) needs { std.sys.Process } {
+    let r: Result<std.sys.Output, AppError> = try run_prog_status("df", ["-B1", "--output=avail,fstype", "/tmp"])
+    match r {
+        .Ok(o) => {
+            if !exit_is_success(o.status) {
+                return (0, false)
+            }
+            let lines = split_lines(o.stdout.clone())
+            let last = ""
+            for l in lines {
+                if l.trim() != "" {
+                    last = l.trim().clone()
+                }
+            }
+            let fields = split_fields(last)
+            if fields.len() >= 2 {
+                let parsed: Option<u64> = try {
+                    let v = std.num.parse_u64(fields[0].clone())?
+                    .Some(v)
+                } catch {
+                    _ => .None,
+                }
+                if parsed is .Some(v) {
+                    return (v, fields[1] == "tmpfs")
+                }
+            }
+            (0, false)
+        },
+        .Err(_) => (0, false),
+    }
+}
+
+pub fn read_reflector_timer_state() -> str needs { std.sys.Process } {
+    let r: Result<std.sys.Output, AppError> = try run_prog_status("systemctl", ["is-enabled", "reflector.timer"])
+    match r {
+        .Ok(o) => {
+            let s = o.stdout.trim()
+            if exit_is_success(o.status) {
+                return s.clone()
+            }
+            if s != "" {
+                return s.clone()
+            }
+            "unknown"
+        },
+        .Err(_) => "unknown",
+    }
+}
+
+pub fn list_dir_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries_res: Result<Vec<std.sys.DirEntry>, AppError> = try fs_list(dir)
+    let entries = match entries_res {
+        .Ok(v) => v,
+        .Err(_) => return [],
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.kind != std.sys.FileKind.Dir {
+            names.push(path_base(e.name.clone()))
+        }
+    }
+    names.sort()
+    names
+}
+
+pub fn which_in_path(name: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let path_opt = std.sys.Env.var("PATH")
+    if path_opt is .Some(p) {
+        for dir in p.split(":") {
+            if dir == "" {
+                continue
+            }
+            let cand = path_join(dir, name.clone())
+            let r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(cand)
+            match r {
+                .Ok(info) => {
+                    if info.kind == std.sys.FileKind.File && (info.mode & 0o111) != 0 {
+                        return true
+                    }
+                },
+                .Err(_) => (),
+            }
+        }
+    }
+    false
+}
+
+pub fn diagnose_run() -> DiagnoseReport needs { std.sys.Fs, std.sys.Process, std.sys.Env, http.Client, std.os.Libc } fails { AppError } {
+    let pac = parse_pacman_conf("/etc/pacman.conf") catch {
+        e => fail AppError { msg: "read /etc/pacman.conf: ${e.msg}" },
+    }
+    let ml = Mirrorlist { path: "/etc/pacman.d/mirrorlist", servers: [], reflector_cmd: "", generated_at: "" }
+    let has_ml = false
+    let mk = MakepkgConfig {
+        path: "/etc/makepkg.conf", makeflags: "", has_makeflags: false, build_dir: "", has_build_dir: false,
+        pkg_ext: "", compress_zst: "", ccache_enabled: false, ccache_disabled: false, debug_enabled: false, lto_enabled: false,
+    }
+    let has_mk = false
+    let rf = ReflectorConfig { path: "/etc/xdg/reflector/reflector.conf", exists: false, args: [], country: "", sort: "", latest: "", save: "", proto: "" }
+    let mki = MkinitcpioConfig { path: "/etc/mkinitcpio.conf", compression: "", hooks: [], presets: [] }
+    let read_errors: Vec<str> = []
+    let ml_res: Result<Mirrorlist, AppError> = try parse_mirrorlist("/etc/pacman.d/mirrorlist")
+    match ml_res {
+        .Ok(v) => {
+            ml = v
+            has_ml = true
+        },
+        .Err(e) => read_errors.push("mirrorlist: ${e.msg}"),
+    }
+    let mk_res: Result<MakepkgConfig, AppError> = try parse_makepkg_conf("/etc/makepkg.conf")
+    match mk_res {
+        .Ok(v) => {
+            mk = v
+            has_mk = true
+        },
+        .Err(e) => read_errors.push("makepkg.conf: ${e.msg}"),
+    }
+    let rf_res: Result<ReflectorConfig, AppError> = try parse_reflector_conf("/etc/xdg/reflector/reflector.conf")
+    match rf_res {
+        .Ok(v) => rf = v,
+        .Err(e) => read_errors.push("reflector.conf: ${e.msg}"),
+    }
+    let mki_res: Result<MkinitcpioConfig, AppError> = try parse_mkinitcpio_conf("/etc/mkinitcpio.conf", "/etc/mkinitcpio.d")
+    match mki_res {
+        .Ok(v) => mki = v,
+        .Err(_) => (),
+    }
+
+    let total_ram = read_mem_total_bytes("/proc/meminfo")
+    let tmp_info = read_tmp_info()
+    let ccache_installed = which_in_path("ccache")
+    let custom_hooks = list_dir_files("/etc/pacman.d/hooks")
+
+    let log_sum: LogSummary = LogSummary { recent_upgrades: [], slowest_hooks: [], total_upgrades: 0, avg_sync_ns: 0, avg_wait_ns: 0, avg_txn_ns: 0 }
+    let log_res: Result<str, AppError> = try fs_read_text("/var/log/pacman.log")
+    match log_res {
+        .Ok(content) => log_sum = parse_pacman_log_content(content),
+        .Err(e) => read_errors.push("pacman.log: ${e.msg}"),
+    }
+
+    let foreign_count: u64 = 0
+    let bin_count: u64 = 0
+    let vcs_count: u64 = 0
+    let debug_count: u64 = 0
+    let alts: Vec<BinAlternative> = []
+    let foreign_res: Result<Vec<ForeignPkg>, AppError> = try aur_list_foreign()
+    match foreign_res {
+        .Ok(foreign) => {
+            foreign_count = foreign.len()
+            for f in foreign {
+                if f.name.ends_with("-debug") {
+                    debug_count += 1
+                } else if is_bin_package(f.name.clone()) {
+                    bin_count += 1
+                } else if is_vcs_package(f.name.clone()) {
+                    vcs_count += 1
+                }
+            }
+            let alts_res: Result<Vec<BinAlternative>, AppError> = try find_bin_alternatives(foreign, AUR_RPC_URL.clone())
+            match alts_res {
+                .Ok(v) => alts = v,
+                .Err(_) => (),
+            }
+        },
+        .Err(e) => read_errors.push("pacman -Qm: ${e.msg}"),
+    }
+    let reflector_timer = read_reflector_timer_state()
+    let cpus = std.os.cpu_count()
+
+    let rep = DiagnoseReport {
+        pacman: pac,
+        mirrorlist: ml,
+        makepkg: mk,
+        reflector: rf,
+        mkinitcpio: mki,
+        log: log_sum,
+        cpus,
+        total_ram_bytes: total_ram,
+        tmp_avail_bytes: tmp_info.0,
+        tmp_is_tmpfs: tmp_info.1,
+        foreign_count,
+        aur_bin_count: bin_count,
+        aur_vcs_count: vcs_count,
+        aur_debug_count: debug_count,
+        aur_bin_alts: alts,
+        ccache_installed,
+        reflector_timer,
+        custom_hooks,
+        read_errors,
+        findings: [],
+        has_mirrorlist: has_ml,
+        has_makepkg: has_mk,
+    }
+    rep.findings = analyze_report(rep.clone())
+    rep
+}
+
+fn finding(sev: str, area: str, title: str, detail: str, fix: str) -> Finding {
+    Finding { severity: sev.clone(), area: area.clone(), title: title.clone(), detail: detail.clone(), fix: fix.clone() }
+}
+
+pub fn analyze_report(rep: DiagnoseReport) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    if rep.has_mirrorlist {
+        if rep.mirrorlist.reflector_cmd != "" {
+            let cmd = rep.mirrorlist.reflector_cmd.clone()
+            if cmd.contains("--sort score") && !cmd.contains("--country") {
+                out.push(finding("CRITICAL", "Mirrors", "Mirrorlist sorted by global score without country filter", "Last generated with: $cmd".clone(), "Run: pacbolt mirrors --top 15 --apply  (2-stage TTFB + throughput benchmark)"))
+            } else if cmd.contains("--sort age") && !cmd.contains("--country") {
+                out.push(finding("CRITICAL", "Mirrors", "Mirrorlist sorted by sync age, not download speed", "Last generated with: $cmd".clone(), "Run: pacbolt mirrors --top 15 --apply"))
+            }
+        }
+        if rep.mirrorlist.servers.len() == 0 {
+            out.push(finding("CRITICAL", "Mirrors", "No active mirrors found in /etc/pacman.d/mirrorlist", "pacman cannot download updates without Server entries.", "Run: pacbolt mirrors --top 15 --apply"))
+        } else {
+            let http_count: u64 = 0
+            for s in rep.mirrorlist.servers {
+                if s.starts_with("http://") {
+                    http_count += 1
+                }
+            }
+            let top_host = url_host(rep.mirrorlist.servers[0].clone())
+            if http_count > 0 {
+                out.push(finding("INFO", "Mirrors", "${http_count}/${rep.mirrorlist.servers.len()} mirrors use plain HTTP (top: $top_host)".clone(), "HTTPS mirrors are recommended for transport integrity/privacy.", "Run: pacbolt mirrors --protocol https --top 15 --apply"))
+            } else {
+                out.push(finding("OK", "Mirrors", "${rep.mirrorlist.servers.len()} HTTPS mirrors configured (top: $top_host)".clone(), "", ""))
+            }
+        }
+    }
+    if rep.reflector_timer == "enabled" && rep.reflector.exists {
+        if rep.reflector.sort != "rate" || rep.reflector.country == "" {
+            out.push(finding("WARN", "Reflector", "reflector.timer will overwrite your mirrorlist with unbenchmarked mirrors", "reflector.conf uses --sort \"${rep.reflector.sort}\" --country \"${rep.reflector.country}\" --latest \"${rep.reflector.latest}\"".clone(), "Run: pacbolt tune --countries <YourCountry>  (switches reflector.conf to --sort rate)"))
+        }
+    }
+    if rep.pacman.parallel_downloads <= 1 {
+        out.push(finding("CRITICAL", "Pacman", "ParallelDownloads is disabled (1 at a time)", "Single-stream downloads are bottlenecked by per-connection latency and slow mirrors.", "Run: pacbolt tune  (raises ParallelDownloads to 10) and use `pacbolt update`"))
+    } else if rep.pacman.parallel_downloads < 10 {
+        out.push(finding("WARN", "Pacman", "ParallelDownloads = ${rep.pacman.parallel_downloads} (can be raised for faster downloads)".clone(), "Even with ParallelDownloads, pacman hits one mirror per file sequentially on fallback. `pacbolt update` load-balances across multiple fast mirrors concurrently.", "Run: pacbolt tune  (raises ParallelDownloads to 10) and use `pacbolt update`"))
+    } else {
+        out.push(finding("OK", "Pacman", "ParallelDownloads = ${rep.pacman.parallel_downloads}".clone(), "", ""))
+    }
+    if rep.log.avg_sync_ns >= 15 * 1_000_000_000 {
+        out.push(finding("CRITICAL", "Timing", "DB sync averages ${round_duration_ns(rep.log.avg_sync_ns)} (should be <5s)".clone(), "Slow repository metadata downloads indicate poor mirror latency or a slow custom repo.", "Run: pacbolt mirrors --top 15 --apply"))
+    }
+    if rep.log.avg_wait_ns >= 30 * 1_000_000_000 && rep.log.avg_wait_ns > rep.log.avg_txn_ns * 2 {
+        out.push(finding("WARN", "Timing", "Download/pre-transaction phase averages ${round_duration_ns(rep.log.avg_wait_ns)} vs ${round_duration_ns(rep.log.avg_txn_ns)} to install".clone(), "Most update wall time is spent fetching packages rather than extracting/installing them.", "Use `pacbolt update` for parallel multi-mirror downloads with automatic slow-mirror failover"))
+    }
+    for repo in rep.pacman.repos {
+        if repo.name == "core" || repo.name == "extra" || repo.name == "multilib" {
+            continue
+        }
+        if repo.servers.len() > 0 {
+            out.push(finding("INFO", "Repos", "Custom repo [${repo.name}] configured (${url_host(repo.servers[0].clone())})".clone(), "Custom single-server repos can stall `pacman -Sy` if slow or unreachable.", "Check response time if DB sync hangs"))
+        }
+    }
+    if rep.has_makepkg {
+        if !rep.makepkg.has_makeflags {
+            let sev = if rep.foreign_count >= 15 { "CRITICAL" } else { "WARN" }
+            out.push(finding(sev, "AUR/Makepkg", "MAKEFLAGS is unset (single-threaded builds on ${rep.cpus} CPUs with ${rep.foreign_count} foreign packages)".clone(), "AUR packages compiled from source run with `-j1` by default, multiplying build times dramatically.", "Run: pacbolt tune  (writes /etc/makepkg.conf.d/99-pacbolt.conf with MAKEFLAGS=\"-j${rep.cpus}\")".clone()))
+        }
+        if !rep.makepkg.has_build_dir && rep.tmp_is_tmpfs && rep.tmp_avail_bytes >= 4 * 1024 * 1024 * 1024 {
+            out.push(finding("INFO", "AUR/Makepkg", "BUILDDIR is unset (${fmt_bytes(rep.tmp_avail_bytes)} free on /tmp tmpfs)".clone(), "Building small/medium AUR packages in RAM avoids disk I/O overhead.", "Run: pacbolt tune --with-tmpfs"))
+        }
+        if rep.makepkg.pkg_ext != "" && rep.makepkg.pkg_ext != ".pkg.tar" {
+            out.push(finding("INFO", "AUR/Makepkg", "PKGEXT='${rep.makepkg.pkg_ext}' compresses locally built AUR packages before immediate install".clone(), "Setting PKGEXT='.pkg.tar' skips compression/decompression for local AUR installs (huge win for -bin browsers/apps).", "Run: pacbolt tune"))
+        }
+        if rep.makepkg.debug_enabled {
+            let detail = if rep.aur_debug_count > 0 {
+                "You currently have ${rep.aur_debug_count} installed -debug package(s) from OPTIONS=(debug).".clone()
+            } else {
+                "makepkg OPTIONS includes 'debug', spending extra time stripping & packing unused -debug packages."
+            }
+            out.push(finding("WARN", "AUR/Makepkg", "OPTIONS enables 'debug' symbol packages on every AUR build", detail, "Run: pacbolt tune  (adds OPTIONS+=(!debug) drop-in)"))
+        }
+        if rep.makepkg.lto_enabled && rep.foreign_count > 0 {
+            out.push(finding("INFO", "AUR/Makepkg", "OPTIONS enables 'lto' (Link-Time Optimization) for AUR builds", "LTO can significantly slow down linking on large C/C++/Rust AUR packages.", "Optional: run `pacbolt tune --disable-lto` for faster source builds"))
+        }
+        if !rep.ccache_installed && rep.foreign_count >= 10 {
+            out.push(finding("INFO", "AUR/Makepkg", "ccache is not installed (rebuilds C/C++ AUR & -git packages from scratch)", "Installing ccache speeds up repeated rebuilds of packages like -git sources.", "sudo pacman -S ccache  (then `sudo pacbolt tune --apply` enables BUILDENV+=(ccache))"))
+        }
+    }
+    if rep.aur_bin_alts.len() > 0 {
+        let pairs: Vec<str> = []
+        let i: u64 = 0
+        for a in rep.aur_bin_alts {
+            if i >= 6 {
+                pairs.push("+${rep.aur_bin_alts.len() - i} more".clone())
+                break
+            }
+            pairs.push("${a.installed_name} -> ${a.bin_name}".clone())
+            i += 1
+        }
+        out.push(finding("WARN", "AUR", "${rep.aur_bin_alts.len()} source-built AUR package(s) have prebuilt -bin alternatives".clone(), "Avoid compiling from source: ${std.text.join(pairs, ", ")}".clone(), "Run: pacbolt aur --bin-alts  for the full list"))
+    }
+    if rep.mkinitcpio.presets.len() > 1 {
+        out.push(finding("INFO", "Hooks", "${rep.mkinitcpio.presets.len()} kernel presets installed (${std.text.join(rep.mkinitcpio.presets, ", ")})".clone(), "Every kernel or initramfs-related update rebuilds initramfs images for all installed kernels.", "Remove unused kernels if you don't need them as a fallback"))
+    }
+    if rep.custom_hooks.len() > 0 {
+        out.push(finding("INFO", "Hooks", "${rep.custom_hooks.len()} custom pacman hooks in /etc/pacman.d/hooks (${std.text.join(rep.custom_hooks, ", ")})".clone(), "Custom hooks run synchronously on matching package transactions.", ""))
+    }
+    out
+}
+
+pub fn format_report(rep: DiagnoseReport) -> str {
+    let b = ""
+    std.text.push(mut b, "=== pacbolt Diagnostic Report ===\n")
+    std.text.push(mut b, "System: ${rep.cpus} CPUs | RAM: ${fmt_bytes(rep.total_ram_bytes)} | Foreign (AUR): ${rep.foreign_count} (${rep.aur_bin_count} bin, ${rep.aur_vcs_count} vcs, ${rep.aur_debug_count} debug) | reflector.timer: ${rep.reflector_timer}\n")
+    if rep.tmp_is_tmpfs {
+        std.text.push(mut b, "/tmp:   tmpfs (${fmt_bytes(rep.tmp_avail_bytes)} available)\n")
+    }
+    std.text.push(mut b, "Pacman: ParallelDownloads=${rep.pacman.parallel_downloads} | Mirrors=${rep.mirrorlist.servers.len()} | Repos=${rep.pacman.repos.len()}\n")
+    if rep.makepkg.has_makeflags {
+        std.text.push(mut b, "Makepkg: MAKEFLAGS=\"${rep.makepkg.makeflags}\" | PKGEXT=\"${rep.makepkg.pkg_ext}\"\n")
+    } else {
+        std.text.push(mut b, "Makepkg: MAKEFLAGS=(unset) | PKGEXT=\"${rep.makepkg.pkg_ext}\"\n")
+    }
+    if rep.read_errors.len() > 0 {
+        std.text.push(mut b, "\n--- Read Warnings ---\n")
+        for e in rep.read_errors {
+            std.text.push(mut b, "  ! ${e}\n")
+        }
+    }
+    if rep.log.total_upgrades > 0 {
+        std.text.push(mut b, "\n--- Recent Upgrade Timings (/var/log/pacman.log) ---\n")
+        std.text.push(mut b, "Upgrades parsed: ${rep.log.total_upgrades} | Avg Sync: ${round_duration_ns(rep.log.avg_sync_ns)} | Avg Download/Wait: ${round_duration_ns(rep.log.avg_wait_ns)} | Avg Install: ${round_duration_ns(rep.log.avg_txn_ns)}\n")
+        for ev in rep.log.recent_upgrades {
+            let status = if ev.completed { "ok" } else { "incomplete" }
+            std.text.push(mut b, "  ${display_stamp(ev.started_at.clone())}  sync=${pad_right(round_duration_ns(ev.sync_ns), 7)} wait=${pad_right(round_duration_ns(ev.wait_ns), 8)} txn=${pad_right(round_duration_ns(ev.txn_ns), 7)} hooks=${pad_right(round_duration_ns(ev.hooks_ns), 7)} [${status}]\n")
+        }
+    }
+    if rep.log.slowest_hooks.len() > 0 {
+        std.text.push(mut b, "\n--- Slowest ALPM Hooks ---\n")
+        for h in rep.log.slowest_hooks {
+            std.text.push(mut b, "  ${pad_right(h.name.clone(), 34)} total=${pad_right(round_duration_ns(h.total_ns), 8)} max=${pad_right(round_duration_ns(h.max_ns), 7)} runs=${h.count}\n")
+        }
+    }
+    std.text.push(mut b, "\n--- Findings & Fixes ---\n")
+    for f in rep.findings {
+        std.text.push(mut b, "[${pad_right(f.severity.clone(), 8)}] ${pad_right("${f.area.clone()}:", 11)} ${f.title}\n")
+        if f.detail != "" {
+            std.text.push(mut b, "           ${f.detail}\n")
+        }
+        if f.fix != "" {
+            std.text.push(mut b, "           -> ${f.fix}\n")
+        }
+    }
+    b
+}

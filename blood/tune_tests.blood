@@ -1,0 +1,77 @@
+namespace pacbolt
+
+test "tune patchers safety and unified diff" {
+    provide { std.sys.Host, std.os.Libc } {
+        let raw = "[options]\n# ParallelDownloads controls how many streams pacman opens\n#ParallelDownloads = 3\nParallelDownloads = 5\n\n[core]\nInclude = /etc/pacman.d/mirrorlist\n"
+        let patched = patch_pacman_conf(raw, 12)?
+        let summary = patched.1
+        let body = patched.0
+        assert summary.len() == 1
+        assert body.contains("# ParallelDownloads controls")
+        assert body.contains("\nParallelDownloads = 12\n")
+        assert std.text.count(body, "\nParallelDownloads =") == 1
+        let badr: Result<(str, Vec<str>), AppError> = try patch_pacman_conf("[core]\nServer = https://x\n", 10)
+        assert badr is .Err(_)
+
+        let rfRaw = "# Custom header\n--ipv4\n--age 12\n--latest 5\n--sort age\n"
+        let rfNext = patch_reflector_conf(rfRaw, "United States,Germany")
+        let rfBody = rfNext.0
+        for want in ["# Custom header", "--ipv4", "--age 12", "--sort rate", "--country 'United States,Germany'"] {
+            assert rfBody.contains(want)
+        }
+
+        let dropIn = render_makepkg_drop_in(16, true, true, true, true)
+        let dropBody = dropIn.0
+        let mSum = dropIn.1
+        for want in ["MAKEFLAGS=\"-j16\"", "PKGEXT='.pkg.tar'", "OPTIONS+=(!debug)", "OPTIONS+=(!lto)", "BUILDENV+=(ccache)", "XDG_RUNTIME_DIR", r"${USER}"] {
+            assert dropBody.contains(want)
+        }
+        assert mSum.len() == 6
+
+        let diff = unified_diff("a\nb\n", "b\na\n", 1)
+        assert diff != "" && diff.contains("@@")
+
+        let crlfPacman = "[options]\r\nParallelDownloads = 10\r\n[core]\r\nServer = x\r\n"
+        let pcr = patch_pacman_conf(crlfPacman, 10)?
+        assert pcr.0 == crlfPacman && pcr.1.len() == 0
+        let crlfRf = "--save /etc/pacman.d/mirrorlist\r\n--protocol https\r\n--latest 30\r\n--number 15\r\n--sort rate\r\n"
+        let rpr = patch_reflector_conf(crlfRf, "")
+        assert rpr.0 == crlfRf && rpr.1.len() == 0
+        let emptyRf = patch_reflector_conf("", "")
+        assert emptyRf.0.starts_with("\n--save")
+        let dcr = unified_diff("a\r\nb\r\n", "b\r\na\r\n", 1)
+        assert dcr != "" && dcr.contains("@@")
+        let dnew = unified_diff("", "a\nb\n", 2)
+        assert dnew.contains("@@ -1,0 +1,2 @@")
+        assert !dnew.contains("-\n")
+
+        let t = std.test.TempDir.with_prefix("tune")?
+        defer std.test.TempDir.close_quiet(move t)
+        let target = t.join("reflector.conf")?
+        let bodyRf = "# Custom header\n--ipv4\n--age 12\n--latest 5\n--sort age\n"
+        std.sys.write_text(target, bodyRf.clone())?
+        let fd = std.sys.Fs.open(target, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0o640)?
+        let ch = TuneChange { path: target.clone(), summary: [], old_body: bodyRf.clone(), new_body: rfNext.0.clone(), diff: "", changed: true, validator: "" }
+        let backups = tune_apply([ch])?
+        assert backups.len() == 1
+        let st_opt = fs_lstat_opt(target.clone())
+        match st_opt {
+            .Some(st2) => assert (st2.mode & 0o777) == 0o640,
+            .None => assert false,
+        }
+        let linkPath = t.join("symlink.conf")?
+        std.sys.Fs.symlink(target.clone(), linkPath)?
+        let ch2 = TuneChange { path: linkPath.clone(), summary: [], old_body: "a", new_body: "b", diff: "", changed: true, validator: "" }
+        let ar: Result<Vec<str>, AppError> = try tune_apply([ch2])
+        assert ar is .Err(_)
+        let ch3 = TuneChange { path: target.clone(), summary: [], old_body: bodyRf.clone(), new_body: "if then (\n".clone(), diff: "", changed: true, validator: "bash-n" }
+        let br: Result<Vec<str>, AppError> = try tune_apply([ch3])
+        assert br is .Err(_)
+        let entries = fs_list(t.path())?
+        for e in entries {
+            assert !e.name.starts_with(".pacbolt-tune")
+        }
+    }
+}

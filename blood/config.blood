@@ -1,0 +1,595 @@
+namespace pacbolt
+
+pub struct Repo {
+    pub name: str,
+    pub servers: Vec<str>,
+    pub includes: Vec<str>,
+}
+
+pub struct PacmanConfig {
+    pub path: str,
+    pub parallel_downloads: u64,
+    pub has_parallel_downloads: bool,
+    pub disable_download_timeout: bool,
+    pub color: bool,
+    pub verbose_pkg_lists: bool,
+    pub download_user: str,
+    pub cache_dir: str,
+    pub cache_dirs: Vec<str>,
+    pub repos: Vec<Repo>,
+}
+
+pub struct Mirrorlist {
+    pub path: str,
+    pub servers: Vec<str>,
+    pub reflector_cmd: str,
+    pub generated_at: str,
+}
+
+pub struct MakepkgConfig {
+    pub path: str,
+    pub makeflags: str,
+    pub has_makeflags: bool,
+    pub build_dir: str,
+    pub has_build_dir: bool,
+    pub pkg_ext: str,
+    pub compress_zst: str,
+    pub ccache_enabled: bool,
+    pub ccache_disabled: bool,
+    pub debug_enabled: bool,
+    pub lto_enabled: bool,
+}
+
+pub struct ReflectorConfig {
+    pub path: str,
+    pub exists: bool,
+    pub args: Vec<str>,
+    pub country: str,
+    pub sort: str,
+    pub latest: str,
+    pub save: str,
+    pub proto: str,
+}
+
+pub struct MkinitcpioConfig {
+    pub path: str,
+    pub compression: str,
+    pub hooks: Vec<str>,
+    pub presets: Vec<str>,
+}
+
+pub fn split_option(line: str) -> (str, str, bool) {
+    match find_byte_from(line, '=', 0) {
+        .Some(i) => (line[0..i].trim().clone(), line[i + 1..].trim().clone(), true),
+        .None => (line.trim().clone(), "", false),
+    }
+}
+
+pub fn unquote(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 {
+        let a = t.byte(0)
+        let b = t.byte(t.len() - 1)
+        if (a == '"' && b == '"') || (a == '\'' && b == '\'') {
+            return t[1..t.len() - 1].clone()
+        }
+    }
+    t.clone()
+}
+
+pub fn trim_end_spaces(s: str) -> str {
+    let end = s.len()
+    while end > 0 && (s.byte(end - 1) == ' ' || s.byte(end - 1) == '\t') {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+pub fn strip_inline_comment(line: str) -> str {
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        if escaped {
+            escaped = false
+            continue
+        }
+        if c == '\\' && !in_single {
+            escaped = true
+            continue
+        }
+        if c == '\'' && !in_double {
+            in_single = !in_single
+            continue
+        }
+        if c == '"' && !in_single {
+            in_double = !in_double
+            continue
+        }
+        if c == '#' && !in_single && !in_double {
+            return trim_end_spaces(line[0..i])
+        }
+    }
+    line.clone()
+}
+
+pub fn split_shell_tokens(line: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    let has_token = false
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        if escaped {
+            cur.push_byte(c)
+            escaped = false
+            has_token = true
+            continue
+        }
+        if c == '\\' && !in_single {
+            escaped = true
+            continue
+        }
+        if c == '\'' && !in_double {
+            in_single = !in_single
+            has_token = true
+            continue
+        }
+        if c == '"' && !in_single {
+            in_double = !in_double
+            has_token = true
+            continue
+        }
+        if c == '#' && !in_single && !in_double {
+            break
+        }
+        if (c == ' ' || c == '\t') && !in_single && !in_double {
+            if has_token {
+                let tk = cur.to_str() ?? ""
+                tokens.push(tk.clone())
+                cur.clear()
+                has_token = false
+            }
+            continue
+        }
+        cur.push_byte(c)
+        has_token = true
+    }
+    if has_token {
+        let tk = cur.to_str() ?? ""
+        tokens.push(tk.clone())
+    }
+    tokens
+}
+
+fn ensure_repo(mut cfg: PacmanConfig, mut repo_index: Map<str, u64>, name: str) {
+    if !repo_index.contains(name) {
+        let idx = cfg.repos.len()
+        cfg.repos.push(Repo { name: name.clone(), servers: [], includes: [] })
+        repo_index.insert(name.clone(), idx)
+    }
+}
+
+fn parse_pacman_file(
+    path: str,
+    mut cfg: PacmanConfig,
+    mut repo_index: Map<str, u64>,
+    inherited_section: str,
+    mut seen: Set<str>,
+) -> () needs { std.sys.Fs } fails { AppError } {
+    let clean = std.path.normalize(path)
+    if seen.contains(clean) {
+        return
+    }
+    seen.insert(clean.clone())
+    let content = fs_read_text(clean)?
+    let section = inherited_section.clone()
+    for raw_line in split_lines(content) {
+        let line = raw_line.trim()
+        if line == "" || line.starts_with("#") {
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]") {
+            section = line[1..line.len() - 1].trim().clone()
+            if section != "options" && section != "" {
+                ensure_repo(mut cfg, mut repo_index, section)
+            }
+            continue
+        }
+        let (key, val_raw, has_val) = split_option(line)
+        let val = strip_inline_comment(val_raw)
+        if section == "options" {
+            match key {
+                "ParallelDownloads" => {
+                    if has_val {
+                        let parsed: Option<u64> = try {
+                            let n = std.num.parse_u64(val)?
+                            .Some(n)
+                        } catch {
+                            _ => .None,
+                        }
+                        if parsed is .Some(n) {
+                            if n > 0 {
+                                cfg.parallel_downloads = n
+                                cfg.has_parallel_downloads = true
+                            }
+                        }
+                    }
+                },
+                "DisableDownloadTimeout" => cfg.disable_download_timeout = true,
+                "Color" => cfg.color = true,
+                "VerbosePkgLists" => cfg.verbose_pkg_lists = true,
+                "DownloadUser" => {
+                    if has_val && val != "" {
+                        cfg.download_user = val.clone()
+                    }
+                },
+                "CacheDir" => {
+                    if has_val {
+                        for dir in split_fields(val) {
+                            cfg.cache_dirs.push(std.path.normalize(dir))
+                        }
+                    }
+                },
+                "Include" => {
+                    if has_val && val != "" {
+                        let matches = glob_expand(val)
+                        for m in matches {
+                            let r: Result<(), AppError> = try parse_pacman_file(m, mut cfg, mut repo_index, "options", mut seen)
+                            let _ = r
+                        }
+                    }
+                },
+                _ => (),
+            }
+        } else if section != "" {
+            ensure_repo(mut cfg, mut repo_index, section)
+            let idx = repo_index.lookup(section) ?? 0
+            match key {
+                "Server" => {
+                    if has_val && val != "" {
+                        cfg.repos[idx].servers.push(val.clone())
+                    }
+                },
+                "Include" => {
+                    if has_val && val != "" {
+                        cfg.repos[idx].includes.push(val.clone())
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+}
+
+pub fn parse_pacman_conf(path: str) -> PacmanConfig needs { std.sys.Fs } fails { AppError } {
+    let cfg = PacmanConfig {
+        path: path.clone(),
+        parallel_downloads: 1,
+        has_parallel_downloads: false,
+        disable_download_timeout: false,
+        color: false,
+        verbose_pkg_lists: false,
+        download_user: "",
+        cache_dir: "",
+        cache_dirs: [],
+        repos: [],
+    }
+    let repo_index: Map<str, u64> = Map.new()
+    let seen: Set<str> = Set.new()
+    parse_pacman_file(path, mut cfg, mut repo_index, "", mut seen)?
+    if cfg.cache_dirs.len() == 0 {
+        cfg.cache_dirs.push("/var/cache/pacman/pkg")
+    }
+    cfg.cache_dir = cfg.cache_dirs[0].clone()
+    cfg
+}
+
+pub fn parse_mirrorlist(path: str) -> Mirrorlist needs { std.sys.Fs } fails { AppError } {
+    let ml = Mirrorlist { path: path.clone(), servers: [], reflector_cmd: "", generated_at: "" }
+    let content = fs_read_text(path)?
+    for raw_line in split_lines(content) {
+        let line = raw_line.trim()
+        if line.starts_with("#") {
+            let comment = line[1..].trim().clone()
+            if comment.starts_with("With:") {
+                ml.reflector_cmd = comment[5..].trim().clone()
+            } else if comment.starts_with("When:") {
+                ml.generated_at = comment[5..].trim().clone()
+            }
+            continue
+        }
+        let (key, val_raw, ok) = split_option(line)
+        if ok && key == "Server" {
+            let val = strip_inline_comment(val_raw)
+            if val != "" {
+                ml.servers.push(val)
+            }
+        }
+    }
+    ml
+}
+
+fn apply_makepkg_array(mut cfg: MakepkgConfig, key: str, is_append: bool, content: str) {
+    let tokens = split_fields(content)
+    if key == "BUILDENV" {
+        if !is_append {
+            cfg.ccache_enabled = false
+            cfg.ccache_disabled = false
+        }
+        for tok in tokens {
+            match tok {
+                "ccache" => {
+                    cfg.ccache_enabled = true
+                    cfg.ccache_disabled = false
+                },
+                "!ccache" => {
+                    cfg.ccache_enabled = false
+                    cfg.ccache_disabled = true
+                },
+                _ => (),
+            }
+        }
+    } else if key == "OPTIONS" {
+        if !is_append {
+            cfg.debug_enabled = false
+            cfg.lto_enabled = false
+        }
+        for tok in tokens {
+            match tok {
+                "debug" => cfg.debug_enabled = true,
+                "!debug" => cfg.debug_enabled = false,
+                "lto" => cfg.lto_enabled = true,
+                "!lto" => cfg.lto_enabled = false,
+                _ => (),
+            }
+        }
+    }
+}
+
+fn parse_makepkg_file(path: str, mut cfg: MakepkgConfig) -> () needs { std.sys.Fs } fails { AppError } {
+    let content = fs_read_text(path)?
+    let array_key = ""
+    let array_append = false
+    let array_buf = ""
+    for raw_line in split_lines(content) {
+        let line = strip_inline_comment(raw_line).trim()
+        if line == "" {
+            continue
+        }
+        if array_key != "" {
+            match find_byte_from(line, ')', 0) {
+                .Some(end_idx) => {
+                    std.text.push(mut array_buf, " ")
+                    std.text.push(mut array_buf, line[0..end_idx])
+                    apply_makepkg_array(mut cfg, array_key, array_append, array_buf)
+                    array_key = ""
+                    array_append = false
+                    array_buf = ""
+                },
+                .None => {
+                    std.text.push(mut array_buf, " ")
+                    std.text.push(mut array_buf, line)
+                },
+            }
+            continue
+        }
+        let (key_raw, val, ok) = split_option(line)
+        if !ok {
+            continue
+        }
+        let key = key_raw.clone()
+        let is_append = false
+        if key.ends_with("+") {
+            is_append = true
+            key = key[0..key.len() - 1].trim()
+        }
+        if (key == "BUILDENV" || key == "OPTIONS") && val.starts_with("(") {
+            let rest = val[1..].clone()
+            match find_byte_from(rest, ')', 0) {
+                .Some(end_idx) => {
+                    apply_makepkg_array(mut cfg, key, is_append, rest[0..end_idx])
+                },
+                .None => {
+                    array_key = key
+                    array_append = is_append
+                    array_buf = rest
+                },
+            }
+            continue
+        }
+        let unquoted = unquote(val)
+        match key {
+            "MAKEFLAGS" => {
+                cfg.makeflags = unquoted
+                cfg.has_makeflags = true
+            },
+            "BUILDDIR" => {
+                cfg.build_dir = unquoted
+                cfg.has_build_dir = true
+            },
+            "PKGEXT" => {
+                cfg.pkg_ext = unquoted
+            },
+            "COMPRESSZST" => {
+                cfg.compress_zst = val
+            },
+            _ => (),
+        }
+    }
+}
+
+pub fn parse_makepkg_conf(path: str) -> MakepkgConfig needs { std.sys.Fs } fails { AppError } {
+    let cfg = MakepkgConfig {
+        path: path.clone(),
+        makeflags: "",
+        has_makeflags: false,
+        build_dir: "",
+        has_build_dir: false,
+        pkg_ext: "",
+        compress_zst: "",
+        ccache_enabled: false,
+        ccache_disabled: false,
+        debug_enabled: false,
+        lto_enabled: false,
+    }
+    parse_makepkg_file(path, mut cfg)?
+    let drop_dir = "${path}.d"
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(drop_dir)?
+    } catch {
+        std.sys.IoError { .. } => [],
+    }
+    let confs: Vec<str> = []
+    for e in entries {
+        if e.kind != std.sys.FileKind.Dir && e.name.ends_with(".conf") {
+            confs.push("${drop_dir}/${e.name}")
+        }
+    }
+    confs.sort()
+    for p in confs {
+        let r: Result<(), AppError> = try parse_makepkg_file(p, mut cfg)
+        let _ = r
+    }
+    cfg
+}
+
+fn take_reflector_value(mut i: u64, args: Vec<str>, has_inline: bool, inline_val: str) -> str {
+    if has_inline {
+        return inline_val.clone()
+    }
+    if i + 1 < args.len() {
+        i += 1
+        return args[i].clone()
+    }
+    ""
+}
+
+pub fn parse_reflector_conf(path: str) -> ReflectorConfig needs { std.sys.Fs } fails { AppError } {
+    let cfg = ReflectorConfig { path: path.clone(), exists: false, args: [], country: "", sort: "", latest: "", save: "", proto: "" }
+    if !fs_exists(path)? {
+        return cfg
+    }
+    cfg.exists = true
+    let content = fs_read_text(path)?
+    for raw_line in split_lines(content) {
+        for tok in split_shell_tokens(raw_line) {
+            cfg.args.push(tok.clone())
+        }
+    }
+    let countries: Vec<str> = []
+    let i: u64 = 0
+    while i < cfg.args.len() {
+        let arg = cfg.args[i].clone()
+        let flag_name = arg.clone()
+        let inline_val = ""
+        let has_inline = false
+        match find_byte_from(arg, '=', 0) {
+            .Some(eq) => {
+                flag_name = arg[0..eq].clone()
+                inline_val = arg[eq + 1..].clone()
+                has_inline = true
+            },
+            .None => (),
+        }
+        match flag_name {
+            "--country" | "-c" => {
+                let v = take_reflector_value(mut i, cfg.args, has_inline, inline_val)
+                if v != "" {
+                    countries.push(v)
+                }
+            },
+            "--sort" => {
+                cfg.sort = take_reflector_value(mut i, cfg.args, has_inline, inline_val)
+            },
+            "--latest" | "-l" => {
+                cfg.latest = take_reflector_value(mut i, cfg.args, has_inline, inline_val)
+            },
+            "--save" => {
+                cfg.save = take_reflector_value(mut i, cfg.args, has_inline, inline_val)
+            },
+            "--protocol" | "-p" => {
+                cfg.proto = take_reflector_value(mut i, cfg.args, has_inline, inline_val)
+            },
+            _ => (),
+        }
+        i += 1
+    }
+    if countries.len() > 0 {
+        let out = ""
+        for c in countries {
+            if out != "" {
+                std.text.push(mut out, ",")
+            }
+            std.text.push(mut out, c)
+        }
+        cfg.country = out
+    }
+    cfg
+}
+
+pub fn parse_mkinitcpio_conf(conf_path: str, preset_dir: str) -> MkinitcpioConfig needs { std.sys.Fs } fails { AppError } {
+    let cfg = MkinitcpioConfig { path: conf_path.clone(), compression: "", hooks: [], presets: [] }
+    if fs_exists(conf_path)? {
+        let content = fs_read_text(conf_path)?
+        let in_hooks = false
+        let hooks_buf = ""
+        for raw_line in split_lines(content) {
+            let line = strip_inline_comment(raw_line).trim()
+            if line == "" {
+                continue
+            }
+            if in_hooks {
+                match find_byte_from(line, ')', 0) {
+                    .Some(end_idx) => {
+                        std.text.push(mut hooks_buf, " ")
+                        std.text.push(mut hooks_buf, line[0..end_idx])
+                        cfg.hooks = split_fields(hooks_buf)
+                        in_hooks = false
+                        hooks_buf = ""
+                    },
+                    .None => {
+                        std.text.push(mut hooks_buf, " ")
+                        std.text.push(mut hooks_buf, line)
+                    },
+                }
+                continue
+            }
+            let (key, val, ok) = split_option(line)
+            if !ok {
+                continue
+            }
+            match key {
+                "COMPRESSION" => cfg.compression = unquote(val),
+                "HOOKS" => {
+                    if val.starts_with("(") {
+                        let rest = val[1..].clone()
+                        match find_byte_from(rest, ')', 0) {
+                            .Some(end_idx) => cfg.hooks = split_fields(rest[0..end_idx]),
+                            .None => {
+                                in_hooks = true
+                                hooks_buf = rest
+                            },
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(preset_dir)?
+    } catch {
+        std.sys.IoError { .. } => [],
+    }
+    for e in entries {
+        if e.kind != std.sys.FileKind.Dir && e.name.ends_with(".preset") {
+            cfg.presets.push(path_base(e.name))
+        }
+    }
+    cfg.presets.sort()
+    cfg
+}

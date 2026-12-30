@@ -1,0 +1,66 @@
+namespace pacbolt
+
+test "parse configs edge cases" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("cfg")?
+        defer std.test.TempDir.close_quiet(move t)
+
+        let mkPath = t.join("makepkg.conf")?
+        let mkDropDir = "${mkPath}.d"
+        std.sys.Fs.make_dir_all(mkDropDir)?
+        let mkBody = "#MAKEFLAGS=\"-j2\"\nPKGEXT='.pkg.tar.zst' # default zstd\nBUILDENV=(!distcc color\n  !ccache check !sign) # inline comment\nOPTIONS=(strip docs\n  debug lto)\n"
+        std.sys.write_text(mkPath, mkBody)?
+        let dropBody = "MAKEFLAGS=\"-j16\"\nOPTIONS+=(!debug)\nBUILDENV+=(ccache)\nPKGEXT='.pkg.tar'\n"
+        std.sys.write_text("${mkDropDir}/99-pacbolt.conf", dropBody)?
+        let mk = parse_makepkg_conf(mkPath)?
+        assert mk.has_makeflags && mk.makeflags == "-j16"
+        assert mk.pkg_ext == ".pkg.tar"
+        assert !mk.debug_enabled && mk.lto_enabled && mk.ccache_enabled
+
+        let pcPath = t.join("pacman.conf")?
+        let pcBody = "[options]\nParallelDownloads = 8 # tuned\nCacheDir = /var/cache/pacman/pkg /mnt/lan-cache\n[core]\nServer = https://m1.example/$$repo/os/$$arch\n[core]\nServer = https://m2.example/$$repo/os/$$arch\n"
+        std.sys.write_text(pcPath, pcBody)?
+        let pc = parse_pacman_conf(pcPath)?
+        assert pc.parallel_downloads == 8 && pc.cache_dirs.len() == 2 && pc.repos.len() == 1
+        assert pc.repos[0].servers.len() == 2
+
+        let rfPath = t.join("reflector.conf")?
+        std.sys.write_text(rfPath, "-c 'United States,Germany' # comment\n--sort=rate\n-p https\n")?
+        let rf = parse_reflector_conf(rfPath)?
+        assert rf.country == "United States,Germany" && rf.sort == "rate" && rf.proto == "https"
+
+        let mkiPath = t.join("mkinitcpio.conf")?
+        std.sys.write_text(mkiPath, "COMPRESSION=\"zstd\"\nHOOKS=(base systemd\n  autodetect filesystems)\n")?
+        let mki = parse_mkinitcpio_conf(mkiPath, t.path())?
+        assert mki.compression == "zstd" && mki.hooks.len() == 4
+    }
+}
+
+test "timestamp and formatting helpers" {
+    let ts = parse_timestamp_ns("2026-12-22T10:08:43+0530")
+    assert ts is .Some(_)
+    let t0 = ts ?? 0
+    let ts2 = parse_timestamp_ns("2026-12-22T04:38:43Z")
+    assert ts2 is .Some(_)
+    assert (ts2 ?? 1) == t0
+    assert (parse_timestamp_ns("2026-12-30T02:31:50Z") is .Some(_))
+    let d = 60_000_000_000 + 54_200_000_000
+    assert round_duration_ns(d) == "1m54.2s"
+    assert round_duration_ns(30_000_000_000) == "30s"
+    assert round_duration_ns(13_600_000_000) == "13.6s"
+    assert fmt_fixed(2.9, 2) == "2.90"
+    assert fmt_fixed(1.0, 1) == "1.0"
+    assert fmt_bytes(7 * 1024 * 1024 * 1024 + 700 * 1024 * 1024) == "7.7 GiB"
+    assert display_stamp("2026-12-22T10:08:43+0530") == "2026-12-22 10:08"
+}
+
+test "url validation helpers" {
+    let v = validate_mirror_url("https://mirror.example/archlinux/$$repo/os/$$arch/", "https")
+    assert v is .Ok("https://mirror.example/archlinux/$$repo/os/$$arch/")
+    assert (validate_mirror_url("http://evil.example/\nSigLevel = Never", "http") is .Err(_))
+    assert (validate_mirror_url("http://lie.example/", "https") is .Err(_))
+    assert url_host("https://m.example/arch/$$repo/os/$$arch") == "m.example"
+    assert mirror_origin("https://Mirror.Example:8443/arch/extra.db") == "https://mirror.example:8443"
+    assert url_basename("https://x.example/p/foo-1.2-1-x86_64.pkg.tar.zst?sig=abc") == "foo-1.2-1-x86_64.pkg.tar.zst"
+    assert url_basename("https://m1.example/..") == ".."
+}

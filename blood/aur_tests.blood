@@ -1,0 +1,134 @@
+namespace pacbolt
+
+fn make_outdated_simple(name: str, base: str) -> OutdatedPkg {
+    OutdatedPkg {
+        name: name.clone(), installed_version: "1.0-1", aur_version: "1.0-1",
+        package_base: base.clone(), depends: [], make_depends: [], check_depends: [],
+        is_vcs: false, is_bin: false,
+    }
+}
+
+test "aur validate names and vercmp" {
+    for bad in ["", "../.ssh", "-rf", ".hidden", "foo/bar", "a..b", "foo bar"] {
+        assert (validate_pkg_name(bad) is .Err(_))
+    }
+    for good in ["paru-bin", "lib32-gcc-libs", "foo+bar_1.0@2"] {
+        assert (validate_pkg_name(good) is .Ok(_))
+    }
+    let cases: Vec<(str, str, i64)> = [
+        ("1:1.0-1", "2.0-1", 1),
+        ("1.10-1", "1.2-1", 1),
+        ("1.0-10", "1.0-2", 1),
+        ("1.0a-1", "1.0-1", -1),
+        ("1.0.1-1", "1.0-1", 1),
+        ("2.2.1-1", "2.2.1-1", 0),
+    ]
+    for c in cases {
+        assert compare_versions(c.0.clone(), c.1.clone()) == c.2
+    }
+}
+
+test "aur bin alternatives via stub" {
+    let body = r#"{"version":5,"type":"multiinfo","resultcount":1,"results":[{"Name":"paru-bin","PackageBase":"paru-bin","Version":"2.2.1-1","NumVotes":900}]}"#
+    let bodyv: Vec<u8> = []
+    for i in 0..body.len() {
+        bodyv.push(body.byte(i))
+    }
+    let cfg = http.ClientStubConfig.empty().with_route(http.StubRoute {
+        method: .Some(.Get),
+        matcher: .Any,
+        reply: .Ok { status: 200, headers: http.ClientHeaders.new(), body: bodyv },
+    })
+    provide { http.Client.Stub(cfg) } {
+        let foreign = parse_foreign_list("foo 1.0-1\nfoo-bin 1.0-1\nparu 2.2.0-1\nparu-git 2.2.0-1\n")
+        let alts = find_bin_alternatives(foreign, "https://aur.test/rpc/v5/info")?
+        assert alts.len() == 1
+        assert alts[0].bin_name == "paru-bin"
+        assert alts[0].installed_name == "paru"
+    }
+}
+
+test "aur layers respect checkdeps" {
+    let app = OutdatedPkg {
+        name: "app", installed_version: "1.0-1", aur_version: "1.0-1",
+        package_base: "app", depends: [], make_depends: [], check_depends: ["testlib>=1.0"],
+        is_vcs: false, is_bin: false,
+    }
+    let testlib = make_outdated_simple("testlib", "testlib")
+    let layers = group_by_layers([app, testlib])
+    assert layers.len() == 2
+    assert layers[0][0].name == "testlib"
+    assert layers[1][0].name == "app"
+}
+
+test "aur split package filter" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("aurpkgs")?
+        defer std.test.TempDir.close_quiet(move t)
+        let pkgDest = t.path()
+        for name in ["foo-1.0-1-x86_64.pkg.tar", "foo-extra-1.0-1-x86_64.pkg.tar", "foo-debug-1.0-1-x86_64.pkg.tar", "foo-debug-tools-1.0-1-x86_64.pkg.tar"] {
+            std.sys.write_text("${pkgDest}/${name}", "pkg")?
+        }
+        let listOut = "${pkgDest}/foo-1.0-1-x86_64.pkg.tar\n${pkgDest}/foo-extra-1.0-1-x86_64.pkg.tar\n${pkgDest}/foo-debug-1.0-1-x86_64.pkg.tar\n${pkgDest}/foo-debug-tools-1.0-1-x86_64.pkg.tar\n/tmp/outside-1.0-1-x86_64.pkg.tar\n"
+        let wanted: Vec<str> = ["foo", "foo-debug-tools"]
+        let kept = filter_built_package_files(listOut, pkgDest.clone(), wanted)
+        assert kept.len() == 2
+        assert path_base(kept[0].clone()) == "foo-1.0-1-x86_64.pkg.tar"
+        assert path_base(kept[1].clone()) == "foo-debug-tools-1.0-1-x86_64.pkg.tar"
+    }
+}
+
+fn run_git_test(dir: str, args: Vec<str>) -> () needs { std.sys.Process } fails { AppError } {
+    let c = std.sys.command("git")
+    std.sys.arg(mut c, "-c")
+    std.sys.arg(mut c, "user.name=test")
+    std.sys.arg(mut c, "-c")
+    std.sys.arg(mut c, "user.email=t@t")
+    std.sys.arg(mut c, "-c")
+    std.sys.arg(mut c, "commit.gpgsign=false")
+    std.sys.arg(mut c, "-c")
+    std.sys.arg(mut c, "tag.gpgsign=false")
+    std.sys.arg(mut c, "-c")
+    std.sys.arg(mut c, "gpg.format=openpgp")
+    for a in args {
+        std.sys.arg(mut c, a.clone())
+    }
+    std.sys.in_dir(mut c, dir.clone())
+    let o = run_cmd_status(c)?
+    if !exit_is_success(o.status) {
+        fail AppError { msg: "git failed: ${o.stderr.trim()}" }
+    }
+}
+
+test "aur sync repos dirty and update" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("aursync")?
+        defer std.test.TempDir.close_quiet(move t)
+        let remoteRoot = t.path()
+        let bare = t.join("demo.git")?
+        let work = t.join("work")?
+        let cache = t.join("cache")?
+        run_git_test(remoteRoot.clone(), ["init", "--bare", bare.clone()])?
+        run_git_test(remoteRoot.clone(), ["clone", bare.clone(), work.clone()])?
+        std.sys.write_text("${work}/PKGBUILD", "pkgver=1.0\n")?
+        run_git_test(work.clone(), ["add", "PKGBUILD"])?
+        run_git_test(work.clone(), ["commit", "-m", "v1"])?
+        run_git_test(work.clone(), ["push", "origin", "HEAD"])?
+        let pkgs: Vec<OutdatedPkg> = [make_outdated_simple("demo", "demo")]
+        let sr1 = sync_repos(pkgs.clone(), cache.clone(), remoteRoot.clone(), 2)
+        assert sr1.errors.len() == 0
+        let p1 = sr1.paths.lookup("demo")
+        assert p1 is .Some(_)
+        let dir1 = p1 ?? ""
+        std.sys.write_text("${dir1}/PKGBUILD", "dirty\n")?
+        std.sys.write_text("${work}/PKGBUILD", "pkgver=2.0\n")?
+        run_git_test(work.clone(), ["commit", "-am", "v2"])?
+        run_git_test(work.clone(), ["push", "origin", "HEAD"])?
+        let sr2 = sync_repos(pkgs, cache, remoteRoot, 2)
+        assert sr2.errors.len() == 0
+        assert sr2.prev_commits.lookup("demo") is .Some(_)
+        let dir2 = sr2.paths.lookup("demo") ?? ""
+        let got = fs_read_text("${dir2}/PKGBUILD")?
+        assert got.trim() == "pkgver=2.0"
+    }
+}

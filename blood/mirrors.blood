@@ -1,0 +1,495 @@
+namespace pacbolt
+
+pub const MIRROR_STATUS_URL: str = "https://archlinux.org/mirrors/status/json/"
+
+@derive(std.Json)
+pub struct MirrorCandidate {
+    pub url: str,
+    pub protocol: str = "",
+    pub active: bool = false,
+    pub country: str = "",
+    pub country_code: str = "",
+    pub completion_pct: f64 = 0.0,
+    pub delay: Option<i64> = .None,
+    pub score: Option<f64> = .None,
+    pub ipv4: bool = false,
+    pub ipv6: bool = false,
+    pub last_sync: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct ArchStatusResponse {
+    pub urls: Vec<MirrorCandidate>,
+}
+
+pub struct MirrorResult {
+    pub candidate: MirrorCandidate,
+    pub server_template: str,
+    pub ttfb_ns: i64,
+    pub total_ns: i64,
+    pub bytes: u64,
+    pub speed_mbs: f64,
+    pub rank_score: f64,
+    pub err: str,
+}
+
+pub struct MirrorOptions {
+    pub countries: Vec<str>,
+    pub protocol: str,
+    pub max_age_hours: f64,
+    pub max_candidates: u64,
+    pub concurrency: u64,
+    pub probe_timeout_ms: u64,
+    pub probe_max_bytes: u64,
+    pub probe_path: str,
+    pub top: u64,
+    pub status_endpoint: str,
+}
+
+pub fn mirrors_default_options() -> MirrorOptions {
+    MirrorOptions {
+        countries: [],
+        protocol: "https",
+        max_age_hours: 12.0,
+        max_candidates: 120,
+        concurrency: 30,
+        probe_timeout_ms: 4000,
+        probe_max_bytes: 1024 * 1024,
+        probe_path: "extra/os/x86_64/extra.db",
+        top: 15,
+        status_endpoint: MIRROR_STATUS_URL.clone(),
+    }
+}
+
+pub fn fetch_mirror_candidates(endpoint: str) -> Vec<MirrorCandidate> needs { http.Client } fails { AppError } {
+    let url = if endpoint == "" { MIRROR_STATUS_URL.clone() } else { endpoint.clone() }
+    let resp = http_get(url, [], 15000, 16 * 1024 * 1024)?
+    if resp.status != 200 {
+        fail AppError { msg: "mirror status returned HTTP ${resp.status}" }
+    }
+    let parsed: ArchStatusResponse = try {
+        std.json.decode_bytes<ArchStatusResponse>(resp.body)?
+    } catch {
+        _ => fail AppError { msg: "decode mirror status JSON failed" },
+    }
+    parsed.urls
+}
+
+pub fn filter_mirrors(all: Vec<MirrorCandidate>, opts: MirrorOptions) -> Vec<MirrorCandidate> needs { std.sys.Clock } {
+    let country_set: Set<str> = Set.new()
+    for c in opts.countries {
+        let cc = ascii_upper(c.trim())
+        if cc != "" {
+            country_set.insert(cc)
+        }
+    }
+    let want_proto = ascii_lower(opts.protocol.trim())
+    let cutoff_ns: i64 = if opts.max_age_hours > 0.0 {
+        now_ns() - (opts.max_age_hours * 3600.0 * 1_000_000_000.0).to_i64()
+    } else {
+        0
+    }
+    let valid: Vec<MirrorCandidate> = []
+    let seen: Set<str> = Set.new()
+    for c in all {
+        if !c.active || c.completion_pct < 0.99 {
+            continue
+        }
+        if want_proto != "" && want_proto != "any" && ascii_lower(c.protocol) != want_proto {
+            continue
+        }
+        let clean = match validate_mirror_url(c.url, want_proto) {
+            .Ok(u) => u,
+            .Err(_) => continue,
+        }
+        if country_set.len() > 0 {
+            let cc = ascii_upper(c.country_code)
+            let cn = ascii_upper(c.country)
+            if !country_set.contains(cc) && !country_set.contains(cn) {
+                continue
+            }
+        }
+        if opts.max_age_hours > 0.0 {
+            match c.last_sync {
+                .Some(ls) => {
+                    match parse_timestamp_ns(ls) {
+                        .Some(t) => {
+                            if t < cutoff_ns {
+                                continue
+                            }
+                        },
+                        .None => continue,
+                    }
+                },
+                .None => continue,
+            }
+        }
+        if seen.contains(clean) {
+            continue
+        }
+        seen.insert(clean.clone())
+        let base_c = c.clone()
+        valid.push(MirrorCandidate { url: clean, ..base_c })
+    }
+
+    valid.sort_by { a, b =>
+        let sa = match a.score {
+            .Some(v) => if v > 0.0 { v } else { 9999.0 },
+            .None => 9999.0,
+        }
+        let sb = match b.score {
+            .Some(v) => if v > 0.0 { v } else { 9999.0 },
+            .None => 9999.0,
+        }
+        if sa < sb { .Less } else if sa > sb { .Greater } else { .Equal }
+    }
+
+    let out: Vec<MirrorCandidate> = []
+    if country_set.len() == 0 && opts.max_candidates > 0 && valid.len() > opts.max_candidates {
+        let cc_index: Map<str, u64> = Map.new()
+        let keys: Vec<str> = []
+        let groups: Vec<Vec<MirrorCandidate>> = []
+        for c in move valid {
+            let cc_raw = ascii_upper(c.country_code)
+            let cc = if cc_raw == "" { "ZZ" } else { cc_raw }
+            if !cc_index.contains(cc) {
+                cc_index.insert(cc.clone(), groups.len())
+                keys.push(cc.clone())
+                groups.push([])
+            }
+            let idx = cc_index.lookup(cc) ?? 0
+            if groups[idx].len() < 4 {
+                groups[idx].push(move c)
+            }
+        }
+        keys.sort()
+        let round: u64 = 0
+        while round < 4 && out.len() < opts.max_candidates {
+            for k in keys {
+                let idx = cc_index.lookup(k) ?? 0
+                if round < groups[idx].len() && out.len() < opts.max_candidates {
+                    out.push(groups[idx][round].clone())
+                }
+            }
+            round += 1
+        }
+        return out
+    }
+    if opts.max_candidates > 0 && valid.len() > opts.max_candidates {
+        valid.truncate(opts.max_candidates)
+    }
+    valid
+}
+
+pub fn candidates_from_server_urls(servers: Vec<str>) -> Vec<MirrorCandidate> {
+    let out: Vec<MirrorCandidate> = []
+    let seen: Set<str> = Set.new()
+    let suffix = r"/$repo/os/$arch"
+    for s in servers {
+        let trimmed = s.trim()
+        let mutbase = trim_right_slash(trimmed)
+        let base = if mutbase.ends_with(suffix) {
+            mutbase[0..mutbase.len() - suffix.len()].clone()
+        } else {
+            mutbase.clone()
+        }
+        let clean = match validate_mirror_url(base, "any") {
+            .Ok(u) => u,
+            .Err(_) => continue,
+        }
+        if seen.contains(clean) {
+            continue
+        }
+        seen.insert(clean.clone())
+        let proto = if clean.starts_with("http://") { "http" } else { "https" }
+        out.push(MirrorCandidate {
+            url: clean,
+            protocol: proto.clone(),
+            active: true,
+            country: "",
+            country_code: "",
+            completion_pct: 1.0,
+            delay: .None,
+            score: .None,
+            ipv4: false,
+            ipv6: false,
+            last_sync: .None,
+        })
+    }
+    out
+}
+
+fn mirror_err_result(c: MirrorCandidate, tpl: str, total_ns: i64, ttfb_ns: i64, msg: str) -> MirrorResult {
+    MirrorResult {
+        candidate: c.clone(),
+        server_template: tpl.clone(),
+        ttfb_ns,
+        total_ns,
+        bytes: 0,
+        speed_mbs: 0.0,
+        rank_score: 0.0,
+        err: msg.clone(),
+    }
+}
+
+fn probe_ttfb(
+    c: MirrorCandidate,
+    probe_path: str,
+    timeout_ms: u64,
+) -> MirrorResult needs { http.Client, std.sys.Clock } {
+    let root = trim_right_slash(c.url)
+    let tpl = "${root}/$$repo/os/$$arch"
+    let target = "${root}/${probe_path}"
+    let timer = std.time.Timer.start()
+    let resp = http_get(target, [("Range", "bytes=0-0")], timeout_ms, 4096) catch {
+        e => {
+            let elapsed = timer.elapsed_ns().to_i64()
+            if http_error_is_body_too_large(e.msg.clone()) {
+                return MirrorResult {
+                    candidate: c.clone(),
+                    server_template: tpl.clone(),
+                    ttfb_ns: elapsed,
+                    total_ns: elapsed,
+                    bytes: 0,
+                    speed_mbs: 0.0,
+                    rank_score: 0.0,
+                    err: "",
+                }
+            }
+            return mirror_err_result(c, tpl, elapsed, 0, e.msg)
+        },
+    }
+    let elapsed = timer.elapsed_ns().to_i64()
+    let st = resp.status
+    if st != 200 && st != 206 {
+        return mirror_err_result(c, tpl, elapsed, elapsed, "HTTP ${st}")
+    }
+    let ct = match resp.header("content-type") {
+        .Some(v) => ascii_lower(v),
+        .None => "",
+    }
+    if ct.contains("text/html") {
+        return mirror_err_result(c, tpl, elapsed, elapsed, "unexpected text/html response (captive portal or error page)")
+    }
+    MirrorResult {
+        candidate: c.clone(),
+        server_template: tpl.clone(),
+        ttfb_ns: elapsed,
+        total_ns: elapsed,
+        bytes: 0,
+        speed_mbs: 0.0,
+        rank_score: 0.0,
+        err: "",
+    }
+}
+
+fn probe_throughput(
+    c: MirrorCandidate,
+    probe_path: str,
+    max_bytes: u64,
+    timeout_ms: u64,
+    known_ttfb_ns: i64,
+) -> MirrorResult needs { http.Client, std.sys.Clock } {
+    let root = trim_right_slash(c.url)
+    let tpl = "${root}/$$repo/os/$$arch"
+    let target = "${root}/${probe_path}"
+    let timer = std.time.Timer.start()
+    let range = if max_bytes > 0 { "bytes=0-${max_bytes - 1}" } else { "bytes=0-0" }
+    let io_timeout = timeout_ms * 2
+    let first: Result<http.ClientResponse, AppError> = try {
+        let r = http_get(target.clone(), [("Range", range.clone())], io_timeout, max_bytes)?
+        .Ok(r)
+    } catch {
+        e => .Err(e),
+    }
+    let got_pair: (http.ClientResponse, i64) = match first {
+        .Ok(r) => (r, timer.elapsed_ns().to_i64()),
+        .Err(e) => {
+            if http_error_is_body_too_large(e.msg.clone()) {
+                let timer2 = std.time.Timer.start()
+                let big_cap: u64 = 64 * 1024 * 1024
+                let cap2 = if max_bytes < big_cap { big_cap } else { max_bytes }
+                let r2 = http_get(target.clone(), [("Range", range.clone())], io_timeout, cap2) catch {
+                    e2 => {
+                        let el2 = timer2.elapsed_ns().to_i64()
+                        return mirror_err_result(c, tpl, el2, known_ttfb_ns, e2.msg)
+                    },
+                }
+                (r2, timer2.elapsed_ns().to_i64())
+            } else {
+                let elapsed = timer.elapsed_ns().to_i64()
+                return mirror_err_result(c, tpl, elapsed, known_ttfb_ns, e.msg)
+            }
+        },
+    }
+    let resp = got_pair.0
+    let total_ns = got_pair.1
+    let st = resp.status
+    if st != 200 && st != 206 {
+        return mirror_err_result(c, tpl, total_ns, known_ttfb_ns, "HTTP ${st}")
+    }
+    let ct = match resp.header("content-type") {
+        .Some(v) => ascii_lower(v),
+        .None => "",
+    }
+    if ct.contains("text/html") {
+        return mirror_err_result(c, tpl, total_ns, known_ttfb_ns, "unexpected text/html response (captive portal or error page)")
+    }
+    let bytes = resp.body.len()
+    if bytes == 0 {
+        return mirror_err_result(c, tpl, total_ns, known_ttfb_ns, "empty response")
+    }
+    let ttfb = if known_ttfb_ns > 0 { known_ttfb_ns } else { total_ns }
+    let transfer_ns = total_ns - ttfb
+    let eff_ns = if transfer_ns < 5_000_000 { total_ns } else { transfer_ns }
+    if eff_ns <= 0 {
+        return mirror_err_result(c, tpl, total_ns, ttfb, "invalid timing")
+    }
+    let speed = (bytes.to_f64() / 1048576.0) / (eff_ns.to_f64() / 1_000_000_000.0)
+    let latency_penalty = 1.0 + (ttfb.to_f64() / 1_000_000_000.0) * 0.8
+    MirrorResult {
+        candidate: c.clone(),
+        server_template: tpl.clone(),
+        ttfb_ns: ttfb,
+        total_ns,
+        bytes,
+        speed_mbs: speed,
+        rank_score: speed / latency_penalty,
+        err: "",
+    }
+}
+
+pub fn mirrors_benchmark(
+    candidates: Vec<MirrorCandidate>,
+    opts: MirrorOptions,
+) -> Vec<MirrorResult> needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    if candidates.len() == 0 {
+        return []
+    }
+    let timeout_ms = if opts.probe_timeout_ms > 0 { opts.probe_timeout_ms } else { 4000 }
+    let max_bytes = if opts.probe_max_bytes > 0 { opts.probe_max_bytes } else { 1024 * 1024 }
+    let probe_path_raw = opts.probe_path.trim()
+    let probe_path = if probe_path_raw.starts_with("/") { probe_path_raw[1..].clone() } else { probe_path_raw.clone() }
+    let probe_path = if probe_path == "" { "extra/os/x86_64/extra.db" } else { probe_path }
+
+    let stage1_conc = if opts.concurrency > 0 { opts.concurrency } else { 30 }
+    let stage2_limit: u64 = std.num.max(opts.top + 5, 20)
+    let failed_results: Vec<MirrorResult> = []
+
+    let conc = if stage1_conc > candidates.len() { candidates.len() } else { stage1_conc }
+    let ttfb_timeout = if candidates.len() > stage2_limit {
+        if timeout_ms > 2500 { 2500 } else { timeout_ms }
+    } else {
+        timeout_ms
+    }
+    let source = candidates.clone()
+    let screened: Vec<MirrorResult> = std.tasks.for_n_bounded(source.len(), conc, { i =>
+        probe_ttfb(source[i], probe_path.clone(), ttfb_timeout)
+    })
+    let live: Vec<MirrorResult> = []
+    for r in move screened {
+        if r.err == "" {
+            live.push(move r)
+        } else {
+            failed_results.push(move r)
+        }
+    }
+    live.sort_by { a, b =>
+        if a.ttfb_ns < b.ttfb_ns { .Less } else if a.ttfb_ns > b.ttfb_ns { .Greater } else { .Equal }
+    }
+    if live.len() > stage2_limit {
+        live.truncate(stage2_limit)
+    }
+
+    let stage2_conc = if live.len() < 3 { live.len() } else { 3 }
+    let tsource = live.clone()
+    let results: Vec<MirrorResult> = if live.len() == 0 {
+        []
+    } else {
+        std.tasks.for_n_bounded(live.len(), stage2_conc, { i =>
+            probe_throughput(tsource[i].candidate, probe_path.clone(), max_bytes, timeout_ms, tsource[i].ttfb_ns)
+        })
+    }
+    for f in move failed_results {
+        results.push(move f)
+    }
+    results.sort_by { a, b =>
+        let aok = a.err == ""
+        let bok = b.err == ""
+        if aok && !bok { .Less }
+        else if !aok && bok { .Greater }
+        else if !aok {
+            if a.total_ns < b.total_ns { .Less }
+            else if a.total_ns > b.total_ns { .Greater }
+            else { .Equal }
+        } else {
+            if a.rank_score > b.rank_score { .Less }
+            else if a.rank_score < b.rank_score { .Greater }
+            else { .Equal }
+        }
+    }
+    results
+}
+
+pub fn render_mirrorlist(results: Vec<MirrorResult>, top: u64) -> str needs { std.sys.Clock } {
+    let b = ""
+    std.text.push(mut b, "################################################################################\n")
+    std.text.push(mut b, "################## Arch Linux mirrorlist generated by pacbolt ##################\n")
+    std.text.push(mut b, "################################################################################\n")
+    std.text.push(mut b, "# When: ${format_utc_now()}\n")
+    std.text.push(mut b, "# Ranked by live 2-stage TTFB + throughput from this machine.\n\n")
+    let suffix = r"/$repo/os/$arch"
+    let count: u64 = 0
+    for r in results {
+        if r.err != "" {
+            continue
+        }
+        let tpl = r.server_template.clone()
+        let base = if tpl.ends_with(suffix) { tpl[0..tpl.len() - suffix.len()].clone() } else { tpl.clone() }
+        match validate_mirror_url(base, "any") {
+            .Err(_) => continue,
+            .Ok(_) => (),
+        }
+        let cc = sanitize_comment_token(r.candidate.country_code)
+        let spd = fmt_fixed(r.speed_mbs, 2)
+        let ttfb_ms = r.ttfb_ns / 1_000_000
+        if cc != "" {
+            std.text.push(mut b, "# ${cc} | ${spd} MiB/s | TTFB ${ttfb_ms}ms\n")
+        } else {
+            std.text.push(mut b, "# ${spd} MiB/s | TTFB ${ttfb_ms}ms\n")
+        }
+        std.text.push(mut b, "Server = ${r.server_template}\n")
+        count += 1
+        if top > 0 && count >= top {
+            break
+        }
+    }
+    b
+}
+
+pub fn write_mirrorlist_atomically(
+    path: str,
+    content: str,
+    backup: bool,
+) -> str needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { AppError } {
+    let mode: u32 = 0o644
+    let backup_path = ""
+    let st_opt = fs_lstat_checked(path.clone())?
+    if st_opt is .Some(st) {
+        if st.kind == std.sys.FileKind.Symlink {
+            fail AppError { msg: "refusing to replace symlink $path" }
+        }
+        mode = (st.mode & 0o777).to_u32()
+        if backup {
+            let orig: Vec<u8> = try {
+                std.sys.Fs.read(path)?
+            } catch {
+                std.sys.IoError { kind, .. } => fail AppError { msg: "backup read $path: ${std.sys.IoKind.message(kind)}" },
+            }
+            backup_path = "${path}.pacbolt-${backup_stamp()}.bak"
+            write_exclusive_durable(backup_path, orig, mode)?
+        }
+    }
+    atomic_write_durable(path, content, mode)?
+    backup_path
+}

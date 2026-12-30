@@ -1,0 +1,552 @@
+namespace pacbolt
+
+pub const DEFAULT_MAKEPKG_DROP_IN: str = "/etc/makepkg.conf.d/99-pacbolt.conf"
+pub const MIN_PARALLEL_DOWNLOADS: u64 = 1
+pub const MAX_PARALLEL_DOWNLOADS: u64 = 32
+
+pub struct TuneOptions {
+    pub parallel_downloads: u64,
+    pub cpus: u64,
+    pub countries: str,
+    pub with_tmpfs: bool,
+    pub keep_debug: bool,
+    pub disable_lto: bool,
+    pub apply: bool,
+    pub pacman_conf_path: str,
+    pub makepkg_drop_in_path: str,
+    pub reflector_conf_path: str,
+}
+
+pub struct TuneChange {
+    pub path: str,
+    pub summary: Vec<str>,
+    pub old_body: str,
+    pub new_body: str,
+    pub diff: str,
+    pub changed: bool,
+    pub validator: str,
+}
+
+pub struct ReflectorDesired {
+    pub flag: str,
+    pub short: str,
+    pub val: str,
+    pub quote: bool,
+    pub note: str,
+}
+
+pub fn tune_default_options(cpus: u64) -> TuneOptions {
+    let c = if cpus == 0 { 4 } else { cpus }
+    TuneOptions {
+        parallel_downloads: 10,
+        cpus: c,
+        countries: "",
+        with_tmpfs: false,
+        keep_debug: false,
+        disable_lto: false,
+        apply: false,
+        pacman_conf_path: "/etc/pacman.conf",
+        makepkg_drop_in_path: DEFAULT_MAKEPKG_DROP_IN.clone(),
+        reflector_conf_path: "/etc/xdg/reflector/reflector.conf",
+    }
+}
+
+pub fn join_preserve_nl(lines: Vec<str>, trailing_nl: bool) -> str {
+    let out = ""
+    let first = true
+    for l in lines {
+        if !first {
+            std.text.push(mut out, "\n")
+        }
+        first = false
+        std.text.push(mut out, l)
+    }
+    if trailing_nl {
+        std.text.push(mut out, "\n")
+    }
+    out
+}
+
+pub fn patch_pacman_conf(content: str, parallel: u64) -> (str, Vec<str>) fails { AppError } {
+    if parallel < MIN_PARALLEL_DOWNLOADS || parallel > MAX_PARALLEL_DOWNLOADS {
+        fail AppError { msg: "parallel must be in [${MIN_PARALLEL_DOWNLOADS}, ${MAX_PARALLEL_DOWNLOADS}]" }
+    }
+    let target = "ParallelDownloads = ${parallel}"
+    let has_trailing_nl = content.ends_with("\n")
+    let lines = split_lines_raw(content.clone())
+    let summary: Vec<str> = []
+    let has_opts = false
+    let opt_start: u64 = 0
+    let opt_end: u64 = lines.len()
+    let in_options = false
+    let i: u64 = 0
+    while i < lines.len() {
+        let trimmed = lines[i].trim()
+        if trimmed.starts_with("[") && trimmed.ends_with("]") {
+            if trimmed == "[options]" {
+                opt_start = i
+                has_opts = true
+                in_options = true
+            } else if in_options {
+                opt_end = i
+                break
+            }
+        }
+        i += 1
+    }
+    if !has_opts {
+        fail AppError { msg: "missing [options] section in pacman.conf" }
+    }
+    let active_idx: Option<u64> = .None
+    let k = opt_start + 1
+    while k < opt_end {
+        let trimmed = lines[k].trim()
+        if trimmed == "" || trimmed.starts_with("#") {
+            k += 1
+            continue
+        }
+        if find_byte_from(trimmed, '=', 0) is .Some(eq) {
+            if trimmed[0..eq].trim() == "ParallelDownloads" {
+                active_idx = .Some(k)
+            }
+        }
+        k += 1
+    }
+    if active_idx is .Some(ai) {
+        if lines[ai].trim() != target {
+            lines[ai] = target.clone()
+            summary.push("Set $target")
+        }
+        return (join_preserve_nl(lines, has_trailing_nl), summary)
+    }
+    let k2 = opt_start + 1
+    while k2 < opt_end {
+        let trimmed = lines[k2].trim()
+        if trimmed.starts_with("#") {
+            let j: u64 = 0
+            while j < trimmed.len() && trimmed.byte(j) == '#' {
+                j += 1
+            }
+            let body = trimmed[j..].trim()
+            if find_byte_from(body, '=', 0) is .Some(eq) {
+                if body[0..eq].trim() == "ParallelDownloads" {
+                    lines[k2] = target.clone()
+                    summary.push("Enable $target")
+                    return (join_preserve_nl(lines, has_trailing_nl), summary)
+                }
+            }
+        }
+        k2 += 1
+    }
+    let insert_at = opt_end
+    while insert_at > opt_start + 1 && lines[insert_at - 1].trim() == "" {
+        insert_at -= 1
+    }
+    let new_lines: Vec<str> = []
+    let m: u64 = 0
+    while m < lines.len() {
+        if m == insert_at {
+            new_lines.push(target.clone())
+        }
+        new_lines.push(lines[m].clone())
+        m += 1
+    }
+    if insert_at >= lines.len() {
+        new_lines.push(target.clone())
+    }
+    summary.push("Add $target")
+    (join_preserve_nl(new_lines, has_trailing_nl), summary)
+}
+
+fn format_reflector_line(flag: str, val: str, quote_if_space: bool) -> str {
+    let has_space = false
+    for i in 0..val.len() {
+        let c = val.byte(i)
+        if c == ' ' || c == '\t' {
+            has_space = true
+        }
+    }
+    if quote_if_space && has_space {
+        let escaped = std.text.replace(val, "'", "'\\''")
+        return "${flag} '${escaped}'"
+    }
+    "${flag} ${val}"
+}
+
+pub fn patch_reflector_conf(content: str, countries_raw: str) -> (str, Vec<str>) {
+    let has_trailing_nl = content.ends_with("\n") || content == ""
+    let lines = split_lines_raw(content.clone())
+    let countries = countries_raw.trim()
+    let desired: Vec<ReflectorDesired> = []
+    desired.push(ReflectorDesired { flag: "--save", short: "", val: "/etc/pacman.d/mirrorlist", quote: false, note: "Set --save /etc/pacman.d/mirrorlist" })
+    desired.push(ReflectorDesired { flag: "--protocol", short: "-p", val: "https", quote: false, note: "Set --protocol https" })
+    desired.push(ReflectorDesired { flag: "--latest", short: "-l", val: "30", quote: false, note: "Set --latest 30" })
+    desired.push(ReflectorDesired { flag: "--number", short: "-n", val: "15", quote: false, note: "Set --number 15" })
+    desired.push(ReflectorDesired { flag: "--sort", short: "", val: "rate", quote: false, note: "Set --sort rate" })
+    if countries != "" {
+        desired.push(ReflectorDesired { flag: "--country", short: "-c", val: countries.clone(), quote: true, note: "Set --country $countries".clone() })
+    }
+    let summary: Vec<str> = []
+    let found: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < lines.len() {
+        let trimmed = lines[i].trim()
+        if trimmed != "" && !trimmed.starts_with("#") {
+            let fields = split_fields(trimmed)
+            if fields.len() > 0 {
+                let head = match find_byte_from(fields[0], '=', 0) {
+                    .Some(eq) => fields[0][0..eq].clone(),
+                    .None => fields[0].clone(),
+                }
+                for d in desired {
+                    if head == d.flag || (d.short != "" && head == d.short) {
+                        found.insert(d.flag.clone())
+                        let formatted = format_reflector_line(d.flag, d.val, d.quote)
+                        if trimmed != formatted {
+                            lines[i] = formatted
+                            summary.push(d.note.clone())
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    for d in desired {
+        if !found.contains(d.flag) {
+            lines.push(format_reflector_line(d.flag, d.val, d.quote))
+            summary.push(d.note.clone())
+        }
+    }
+    let next = join_preserve_nl(lines, has_trailing_nl)
+    if next == content {
+        return (content.clone(), [])
+    }
+    (next, summary)
+}
+
+pub fn render_makepkg_drop_in(cpus_in: u64, with_tmpfs: bool, disable_debug: bool, disable_lto: bool, enable_ccache: bool) -> (str, Vec<str>) {
+    let cpus = if cpus_in == 0 { 4 } else { cpus_in }
+    let b = ""
+    let summary: Vec<str> = []
+    std.text.push(mut b, "# Managed by pacbolt (safe drop-in override; remove this file to revert)\n")
+    std.text.push(mut b, "MAKEFLAGS=\"-j${cpus}\"\n")
+    summary.push("Enable parallel builds (MAKEFLAGS=\"-j${cpus}\")")
+    std.text.push(mut b, "PKGEXT='.pkg.tar'\n")
+    summary.push("Skip archive compression for local AUR installs (PKGEXT='.pkg.tar')")
+    if with_tmpfs {
+        std.text.push(mut b, "BUILDDIR=\"$${XDG_RUNTIME_DIR:-/tmp/makepkg-$${USER}}/makepkg\"\n")
+        summary.push("Build AUR packages in per-user RAM tmpfs (BUILDDIR)")
+    }
+    if disable_debug {
+        std.text.push(mut b, "OPTIONS+=(!debug)\n")
+        summary.push("Disable -debug symbol package generation (OPTIONS+=(!debug))")
+    }
+    if disable_lto {
+        std.text.push(mut b, "OPTIONS+=(!lto)\n")
+        summary.push("Disable LTO for faster AUR linking (OPTIONS+=(!lto))")
+    }
+    if enable_ccache {
+        std.text.push(mut b, "BUILDENV+=(ccache)\n")
+        summary.push("Enable ccache compiler caching (BUILDENV+=(ccache))")
+    }
+    (b, summary)
+}
+
+pub fn make_tune_change(path: str, old_body: str, new_body: str, summary: Vec<str>) -> TuneChange {
+    let changed = old_body != new_body
+    let diff = ""
+    if changed {
+        diff = unified_diff(old_body.clone(), new_body.clone(), 2)
+    }
+    TuneChange {
+        path: path.clone(),
+        summary: summary.clone(),
+        old_body: old_body.clone(),
+        new_body: new_body.clone(),
+        diff,
+        changed,
+        validator: "",
+    }
+}
+
+pub struct DiffOp {
+    pub kind: str,
+    pub text: str,
+    pub old_l: u64,
+    pub new_l: u64,
+}
+
+pub fn unified_diff(old_body: str, new_body: str, ctx_lines: i64) -> str {
+    if old_body == new_body {
+        return ""
+    }
+    let old_lines = split_lines_for_diff(old_body.clone())
+    let new_lines = split_lines_for_diff(new_body.clone())
+    let n = old_lines.len()
+    let m = new_lines.len()
+    let dp: Vec<Vec<i64>> = []
+    let r: u64 = 0
+    while r <= n {
+        dp.push(Vec.filled<i64>(m + 1, 0))
+        r += 1
+    }
+    let i = n
+    while i > 0 {
+        i -= 1
+        let j = m
+        while j > 0 {
+            j -= 1
+            let val = if old_lines[i] == new_lines[j] {
+                dp[i + 1][j + 1] + 1
+            } else if dp[i + 1][j] >= dp[i][j + 1] {
+                dp[i + 1][j]
+            } else {
+                dp[i][j + 1]
+            }
+            dp[i][j] = val
+        }
+    }
+    let ops: Vec<DiffOp> = []
+    let oi: u64 = 0
+    let oj: u64 = 0
+    while oi < n || oj < m {
+        if oi < n && oj < m && old_lines[oi] == new_lines[oj] {
+            ops.push(DiffOp { kind: " ", text: old_lines[oi].clone(), old_l: oi + 1, new_l: oj + 1 })
+            oi += 1
+            oj += 1
+        } else if oi < n && (oj == m || dp[oi + 1][oj] >= dp[oi][oj + 1]) {
+            ops.push(DiffOp { kind: "-", text: old_lines[oi].clone(), old_l: oi + 1, new_l: oj + 1 })
+            oi += 1
+        } else {
+            ops.push(DiffOp { kind: "+", text: new_lines[oj].clone(), old_l: oi + 1, new_l: oj + 1 })
+            oj += 1
+        }
+    }
+    let keep: Vec<bool> = Vec.filled<bool>(ops.len(), false)
+    let idx: u64 = 0
+    while idx < ops.len() {
+        if ops[idx].kind != " " {
+            let lo_i = idx.to_i64() - ctx_lines
+            let lo: u64 = if lo_i < 0 { 0 } else { lo_i.to_u64() }
+            let hi_i = idx.to_i64() + ctx_lines
+            let hi: u64 = if hi_i >= ops.len().to_i64() {
+                if ops.len() == 0 { 0 } else { ops.len() - 1 }
+            } else {
+                hi_i.to_u64()
+            }
+            let k = lo
+            while k <= hi {
+                keep[k] = true
+                k += 1
+            }
+        }
+        idx += 1
+    }
+    let b = ""
+    let pos: u64 = 0
+    while pos < ops.len() {
+        if !keep[pos] {
+            pos += 1
+            continue
+        }
+        let start = pos
+        let old_start = ops[start].old_l
+        let new_start = ops[start].new_l
+        let old_cnt: u64 = 0
+        let new_cnt: u64 = 0
+        while pos < ops.len() && keep[pos] {
+            if ops[pos].kind == " " {
+                old_cnt += 1
+                new_cnt += 1
+            } else if ops[pos].kind == "-" {
+                old_cnt += 1
+            } else {
+                new_cnt += 1
+            }
+            pos += 1
+        }
+        std.text.push(mut b, "@@ -${old_start},${old_cnt} +${new_start},${new_cnt} @@\n")
+        let k = start
+        while k < pos {
+            std.text.push(mut b, ops[k].kind.clone())
+            std.text.push(mut b, ops[k].text.clone())
+            std.text.push(mut b, "\n")
+            k += 1
+        }
+    }
+    b
+}
+
+pub fn tune_build_plan(opts: TuneOptions) -> Vec<TuneChange> needs { std.sys.Fs, std.sys.Env } fails { AppError } {
+    if opts.parallel_downloads < MIN_PARALLEL_DOWNLOADS || opts.parallel_downloads > MAX_PARALLEL_DOWNLOADS {
+        fail AppError { msg: "--parallel must be between ${MIN_PARALLEL_DOWNLOADS} and ${MAX_PARALLEL_DOWNLOADS} (got ${opts.parallel_downloads})" }
+    }
+    if contains_control(opts.countries) {
+        fail AppError { msg: "--countries cannot contain newlines or control characters" }
+    }
+    let changes: Vec<TuneChange> = []
+    if fs_exists(opts.pacman_conf_path)? {
+        let body = fs_read_text(opts.pacman_conf_path.clone())?
+        let patched = patch_pacman_conf(body.clone(), opts.parallel_downloads) catch {
+            e => fail AppError { msg: "patch ${opts.pacman_conf_path}: ${e.msg}" },
+        }
+        let ch = make_tune_change(opts.pacman_conf_path.clone(), body, patched.0, patched.1)
+        ch.validator = "pacman-conf"
+        changes.push(move ch)
+    } else {
+        fail AppError { msg: "read ${opts.pacman_conf_path}: not found" }
+    }
+    let drop_path = if opts.makepkg_drop_in_path == "" { DEFAULT_MAKEPKG_DROP_IN.clone() } else { opts.makepkg_drop_in_path.clone() }
+    let old_drop = if fs_exists(drop_path.clone())? { fs_read_text(drop_path.clone())? } else { "" }
+    let ccache_ok = which_in_path("ccache".clone())
+    let rendered = render_makepkg_drop_in(opts.cpus, opts.with_tmpfs, !opts.keep_debug, opts.disable_lto, ccache_ok)
+    let ch2 = make_tune_change(drop_path, old_drop, rendered.0, rendered.1)
+    ch2.validator = "bash-n"
+    changes.push(move ch2)
+    if fs_exists(opts.reflector_conf_path.clone())? {
+        let body = fs_read_text(opts.reflector_conf_path.clone())?
+        let patched = patch_reflector_conf(body.clone(), opts.countries.clone())
+        changes.push(make_tune_change(opts.reflector_conf_path.clone(), body, patched.0, patched.1))
+    }
+    changes
+}
+
+fn validate_temp_config(validator: str, tmp_path: str) -> () needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { AppError } {
+    if validator == "pacman-conf" {
+        if !which_in_path("pacman-conf".clone()) {
+            return
+        }
+        let c = std.sys.command("pacman-conf")
+        std.sys.arg(mut c, "--config")
+        std.sys.arg(mut c, tmp_path.clone())
+        std.sys.arg(mut c, "ParallelDownloads")
+        let r: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(c)
+        match r {
+            .Ok(o) => {
+                if !exit_is_success(o.status) {
+                    fail AppError { msg: "pacman-conf check failed: ${o.stderr.trim()}" }
+                }
+            },
+            .Err(_) => fail AppError { msg: "pacman-conf check failed to run" },
+        }
+    } else if validator == "bash-n" {
+        if !which_in_path("bash".clone()) {
+            return
+        }
+        let c = std.sys.command("bash")
+        std.sys.arg(mut c, "-n")
+        std.sys.arg(mut c, tmp_path.clone())
+        let r: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(c)
+        match r {
+            .Ok(o) => {
+                if !exit_is_success(o.status) {
+                    fail AppError { msg: "bash -n syntax check failed: ${o.stderr.trim()}${o.stdout.trim()}" }
+                }
+            },
+            .Err(_) => fail AppError { msg: "bash -n syntax check failed to run" },
+        }
+    }
+}
+
+fn write_temp_staged(dir: str, body: str, mode: u32) -> str needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Process } fails { AppError } {
+    let pid = std.sys.Process.pid()
+    let path = "${dir}/.pacbolt-tune-${pid}-${now_ns()}"
+    let fd = std.os.open(path.clone(), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, mode) catch {
+        e => fail AppError { msg: "temp file for $path failed: ${std.os.Errno.message(e)}" },
+    }
+    let wr: Result<(), std.os.Errno> = try std.os.write_all(fd, body)
+    match wr {
+        .Err(e) => {
+            let _cl: Result<(), std.os.Errno> = try std.os.close(move fd)
+            std.os.unlink_quiet(path.clone())
+            fail AppError { msg: "write temp $path failed: ${std.os.Errno.message(e)}" }
+        },
+        .Ok(_) => (),
+    }
+    let mr: Result<(), std.sys.IoError> = try std.sys.set_file_mode(fd, mode)
+    match mr {
+        .Err(e) => {
+            let _cl: Result<(), std.os.Errno> = try std.os.close(move fd)
+            std.os.unlink_quiet(path.clone())
+            fail AppError { msg: "chmod temp $path failed: ${io_error_message(e)}" }
+        },
+        .Ok(_) => (),
+    }
+    let sr: Result<(), std.os.Errno> = try std.os.sync(fd)
+    match sr {
+        .Err(e) => {
+            let _cl: Result<(), std.os.Errno> = try std.os.close(move fd)
+            std.os.unlink_quiet(path.clone())
+            fail AppError { msg: "sync temp $path failed: ${std.os.Errno.message(e)}" }
+        },
+        .Ok(_) => (),
+    }
+    let cl: Result<(), std.os.Errno> = try std.os.close(move fd)
+    match cl {
+        .Err(e) => {
+            std.os.unlink_quiet(path.clone())
+            fail AppError { msg: "close temp $path failed: ${std.os.Errno.message(e)}" }
+        },
+        .Ok(_) => (),
+    }
+    path
+}
+
+pub fn tune_apply(changes: Vec<TuneChange>) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc, std.sys.Clock } fails { AppError } {
+    let backups: Vec<str> = []
+    let ts = backup_stamp()
+    for ch in changes {
+        if !ch.changed {
+            continue
+        }
+        let dir = path_dir(ch.path.clone())
+        let mk: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(dir.clone())
+        if mk is .Err(_) {
+            fail AppError { msg: "create dir $dir failed" }
+        }
+        let mode: u32 = 0o644
+        let existed = false
+        let st_opt = fs_lstat_checked(ch.path.clone())?
+        if st_opt is .Some(info) {
+            if info.kind == std.sys.FileKind.Symlink {
+                fail AppError { msg: "refusing to overwrite symlink ${ch.path}" }
+            }
+            existed = true
+            mode = (info.mode & 0o777).to_u32()
+        }
+        let tmp_path = write_temp_staged(dir.clone(), ch.new_body.clone(), mode)?
+        let vr: Result<(), AppError> = try validate_temp_config(ch.validator.clone(), tmp_path.clone())
+        match vr {
+            .Err(e) => {
+                std.os.unlink_quiet(tmp_path.clone())
+                fail AppError { msg: "validation failed for ${ch.path}: ${e.msg}" }
+            },
+            .Ok(_) => (),
+        }
+        if existed {
+            let backup_path = "${ch.path}.pacbolt-${ts}.bak"
+            let bw: Result<(), AppError> = try write_exclusive_durable(backup_path.clone(), ch.old_body.clone(), mode)
+            match bw {
+                .Err(e) => {
+                    std.os.unlink_quiet(tmp_path.clone())
+                    fail AppError { msg: "backup ${ch.path} failed: ${e.msg}" }
+                },
+                .Ok(_) => (),
+            }
+            backups.push(backup_path)
+        }
+        let rr: Result<(), std.os.Errno> = try std.os.rename(tmp_path.clone(), ch.path.clone())
+        match rr {
+            .Err(e) => {
+                std.os.unlink_quiet(tmp_path.clone())
+                fail AppError { msg: "rename temp for ${ch.path} failed: ${std.os.Errno.message(e)}" }
+            },
+            .Ok(_) => (),
+        }
+        let sr: Result<(), std.os.Errno> = try std.os.sync_dir(dir.clone())
+        let _ = sr
+    }
+    backups
+}

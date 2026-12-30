@@ -1,0 +1,15 @@
+namespace pacbolt
+
+test "parse pacman log" {
+    let sample = "[2026-12-22T09:00:00+0530] [PACMAN] Running 'pacman -Syu'\n[2026-12-22T09:00:00+0530] [PACMAN] synchronizing package lists\n[2026-12-22T09:00:02+0530] [PACMAN] starting full system upgrade\n[2026-12-22T10:08:43+0530] [PACMAN] Running 'pacman -Syu'\n[2026-12-22T10:08:43+0530] [PACMAN] synchronizing package lists\n[2026-12-22T10:09:13+0530] [PACMAN] starting full system upgrade\n[2026-12-22T10:10:13+0530] [ALPM] running '00-timeshift-autosnap.hook'...\n[2026-12-22T10:10:15+0530] [ALPM] transaction started\n[2026-12-22T10:10:25+0530] [ALPM] transaction completed\n[2026-12-22T10:10:25+0530] [ALPM] running '90-mkinitcpio-install.hook'...\n[2026-12-22T10:10:37+0530] [ALPM] running 'zz-snap-pac-post.hook'...\n[2026-12-22T10:10:40+0530] [ALPM-SCRIPTLET] ==> post snapshot 42 created\n[2026-12-22T10:30:00+0530] [PACMAN] Running 'pacman -Q'\n"
+    let sum = parse_pacman_log_content(sample)
+    assert sum.total_upgrades == 1
+    let ev = sum.recent_upgrades[0]
+    assert ev.sync_ns == 30_000_000_000
+    assert ev.wait_ns == 60_000_000_000
+    assert ev.txn_ns == 10_000_000_000
+    assert ev.hooks_ns == 15_000_000_000
+    assert ev.completed
+    assert sum.slowest_hooks.len() > 0
+    assert sum.slowest_hooks[0].name == "90-mkinitcpio-install.hook"
+}

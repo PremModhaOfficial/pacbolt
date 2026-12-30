@@ -1,0 +1,112 @@
+namespace pacbolt
+
+pub layer BaseHost = {
+    std.sys.Host,
+    std.tasks.PoolTasks,
+    http.DnsLookup,
+    tls.Unaudited,
+    std.os.Libc,
+}
+
+pub const USER_AGENT: str = "pacbolt/0.3"
+
+fn add_req_header(move req: http.ClientRequest, name: str, value: str) -> http.ClientRequest fails { AppError } {
+    try {
+        req.with_header(name, value)?
+    } catch {
+        _ => fail AppError { msg: "invalid HTTP header $name" },
+    }
+}
+
+fn build_client_request(
+    url: str,
+    headers: Vec<(str, str)>,
+    connect_ms: u64,
+    headers_ms: u64,
+    idle_ms: u64,
+    total_ms: u64,
+    max_bytes: u64,
+    user_agent: str,
+) -> http.ClientRequest fails { AppError } {
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { total_ms: total_ms, connect_ms: connect_ms, headers_ms: headers_ms, idle_ms: idle_ms })
+        .with_max_response_bytes(max_bytes)
+    req = add_req_header(move req, "User-Agent", user_agent.clone())?
+    for h in headers {
+        let k = h.0.clone()
+        let v = h.1.clone()
+        req = add_req_header(move req, k, v)?
+    }
+    req
+}
+
+pub fn http_get_timed_ua(
+    url: str,
+    headers: Vec<(str, str)>,
+    connect_ms: u64,
+    headers_ms: u64,
+    idle_ms: u64,
+    total_ms: u64,
+    max_bytes: u64,
+    user_agent: str,
+) -> http.ClientResponse needs { http.Client } fails { AppError } {
+    let current = url.clone()
+    let hops: u64 = 0
+    loop {
+        let req = build_client_request(current.clone(), headers.clone(), connect_ms, headers_ms, idle_ms, total_ms, max_bytes, user_agent.clone())?
+        let resp: http.ClientResponse = try {
+            http.Client.execute(req)?
+        } catch {
+            e => fail AppError { msg: "HTTP $current failed: ${http.ClientError.describe(e)}" },
+        }
+        let st = resp.status
+        if st == 301 || st == 302 || st == 303 || st == 307 || st == 308 {
+            let loc = match resp.header("location") {
+                .Some(v) => v.clone(),
+                .None => "",
+            }
+            if loc == "" {
+                return resp
+            }
+            if hops >= 4 {
+                fail AppError { msg: "stopped after 5 redirects" }
+            }
+            let next = resolve_redirect(current, loc)
+            let p1 = parse_url(current)
+            let p2 = parse_url(next)
+            if p1 is .Some(a) {
+                if a.scheme == "https" {
+                    if p2 is .Some(b) {
+                        if b.scheme != "https" {
+                            fail AppError { msg: "refused HTTPS->${b.scheme} redirect to ${b.authority}" }
+                        }
+                    }
+                }
+            }
+            current = next
+            hops += 1
+            continue
+        }
+        return resp
+    }
+}
+
+pub fn http_get_timed(
+    url: str,
+    headers: Vec<(str, str)>,
+    connect_ms: u64,
+    headers_ms: u64,
+    idle_ms: u64,
+    total_ms: u64,
+    max_bytes: u64,
+) -> http.ClientResponse needs { http.Client } fails { AppError } {
+    http_get_timed_ua(url, headers, connect_ms, headers_ms, idle_ms, total_ms, max_bytes, USER_AGENT.clone())?
+}
+
+pub fn http_get(url: str, headers: Vec<(str, str)>, timeout_ms: u64, max_bytes: u64) -> http.ClientResponse needs { http.Client } fails { AppError } {
+    http_get_timed(url, headers, timeout_ms, timeout_ms, timeout_ms, timeout_ms, max_bytes)?
+}
+
+pub fn http_error_is_body_too_large(msg: str) -> bool {
+    msg.contains("body of ") && msg.contains(" over ")
+}

@@ -1,0 +1,723 @@
+namespace pacbolt
+
+pub const MAX_UNBOUNDED_PKG_BYTES: u64 = 8 * 1024 * 1024 * 1024
+pub const MAX_SIG_BYTES: u64 = 64 * 1024
+pub const O_NOFOLLOW_LINUX: i32 = 0o400000
+
+pub struct DownloadTask {
+    pub repo: str,
+    pub arch: str,
+    pub pkg_name: str,
+    pub file_name: str,
+    pub expected_size: i64,
+    pub primary_url: str,
+    pub mirrors: Vec<str>,
+    pub download_sig: bool,
+}
+
+pub struct DownloadOptions {
+    pub cache_dir: str,
+    pub extra_cache_dirs: Vec<str>,
+    pub concurrency: u64,
+    pub max_retries: u64,
+    pub stall_timeout_ms: u64,
+    pub user_agent: str,
+}
+
+pub struct TaskError {
+    pub file_name: str,
+    pub pkg_name: str,
+    pub err: str,
+}
+
+pub struct MirrorStat {
+    pub url: str,
+    pub downloads: u64,
+    pub failures: u64,
+    pub bytes: i64,
+    pub ewma_speed: f64,
+    pub cooldown: bool,
+}
+
+pub struct BatchResult {
+    pub downloaded: u64,
+    pub skipped: u64,
+    pub failed: Vec<TaskError>,
+    pub bytes: i64,
+    pub elapsed_ns: i64,
+    pub mirrors: Vec<MirrorStat>,
+}
+
+pub struct CandidatePair {
+    pub mirror_key: str,
+    pub full_url: str,
+}
+
+pub struct MirrorPoolEntry {
+    pub key: str,
+    pub ewma_bytes_sec: f64,
+    pub downloads: u64,
+    pub failures: u64,
+    pub consec_fails: u64,
+    pub inflight: u64,
+    pub total_bytes: i64,
+    pub cooldown_until_ns: i64,
+}
+
+pub struct MirrorPool {
+    pub entries: Map<str, u64>,
+    pub order: Vec<str>,
+    pub items: Vec<MirrorPoolEntry>,
+}
+
+pub fn mirror_pool_new() -> MirrorPool {
+    MirrorPool { entries: Map.new(), order: [], items: [] }
+}
+
+pub fn mirror_pool_ensure(mut p: MirrorPool, candidates: Vec<CandidatePair>) {
+    for c in candidates {
+        if !p.entries.contains(c.mirror_key) {
+            let idx = p.items.len()
+            p.entries.insert(c.mirror_key.clone(), idx)
+            p.order.push(c.mirror_key.clone())
+            p.items.push(MirrorPoolEntry {
+                key: c.mirror_key.clone(),
+                ewma_bytes_sec: 0.0,
+                downloads: 0,
+                failures: 0,
+                consec_fails: 0,
+                inflight: 0,
+                total_bytes: 0,
+                cooldown_until_ns: 0,
+            })
+        }
+    }
+}
+
+pub fn mirror_pool_pick(mut p: MirrorPool, candidates: Vec<CandidatePair>, tried: Set<str>) -> Option<CandidatePair> needs { std.sys.Clock } {
+    let now = now_ns()
+    let best_idx: u64 = 0
+    let has_best = false
+    let best_score = -1.0
+    let fallback_idx: u64 = 0
+    let has_fallback = false
+    let idx_loop: u64 = 0
+    for c in candidates {
+        let idx_c = idx_loop
+        idx_loop += 1
+        if tried.contains(c.full_url) {
+            continue
+        }
+        if !has_fallback {
+            fallback_idx = idx_c
+            has_fallback = true
+        }
+        if !p.entries.contains(c.mirror_key) {
+            let ni = p.items.len()
+            p.entries.insert(c.mirror_key.clone(), ni)
+            p.order.push(c.mirror_key.clone())
+            p.items.push(MirrorPoolEntry {
+                key: c.mirror_key.clone(), ewma_bytes_sec: 0.0, downloads: 0, failures: 0,
+                consec_fails: 0, inflight: 0, total_bytes: 0, cooldown_until_ns: 0,
+            })
+        }
+        let ei = p.entries.lookup(c.mirror_key) ?? 0
+        let e = p.items[ei].clone()
+        if e.cooldown_until_ns != 0 && now < e.cooldown_until_ns {
+            continue
+        }
+        let base_score = if e.ewma_bytes_sec > 0.0 {
+            e.ewma_bytes_sec
+        } else {
+            let opt = 10_000_000.0 - idx_c.to_f64() * 150_000.0
+            if opt < 1_000_000.0 { 1_000_000.0 } else { opt }
+        }
+        let effective = base_score / (1.0 + e.inflight.to_f64())
+        if !has_best || effective > best_score {
+            best_score = effective
+            best_idx = idx_c
+            has_best = true
+        }
+    }
+    if has_best {
+        let chosen_opt: Option<CandidatePair> = if best_idx < candidates.len() { .Some(candidates[best_idx].clone()) } else { .None }
+        if chosen_opt is .Some(cp) {
+            let ei = p.entries.lookup(cp.mirror_key) ?? 0
+            p.items[ei].inflight += 1
+            return .Some(cp)
+        }
+        return .None
+    }
+    if has_fallback && fallback_idx < candidates.len() {
+        let cp = candidates[fallback_idx].clone()
+        if p.entries.lookup(cp.mirror_key) is .Some(ei) {
+            p.items[ei].inflight += 1
+        }
+        return .Some(cp)
+    }
+    .None
+}
+
+pub fn mirror_pool_record_success(mut p: MirrorPool, mirror_key: str, bytes: i64, dur_ns: i64) {
+    if p.entries.lookup(mirror_key) is .Some(ei) {
+        if p.items[ei].inflight > 0 {
+            p.items[ei].inflight -= 1
+        }
+        p.items[ei].downloads += 1
+        p.items[ei].total_bytes += bytes
+        p.items[ei].consec_fails = 0
+        p.items[ei].cooldown_until_ns = 0
+        if dur_ns > 0 && bytes > 0 {
+            let sample = bytes.to_f64() / (dur_ns.to_f64() / 1_000_000_000.0)
+            if p.items[ei].ewma_bytes_sec == 0.0 {
+                p.items[ei].ewma_bytes_sec = sample
+            } else {
+                p.items[ei].ewma_bytes_sec = p.items[ei].ewma_bytes_sec * 0.6 + sample * 0.4
+            }
+        }
+    }
+}
+
+pub fn mirror_pool_record_failure(mut p: MirrorPool, mirror_key: str) needs { std.sys.Clock } {
+    if p.entries.lookup(mirror_key) is .Some(ei) {
+        if p.items[ei].inflight > 0 {
+            p.items[ei].inflight -= 1
+        }
+        p.items[ei].failures += 1
+        p.items[ei].consec_fails += 1
+        p.items[ei].ewma_bytes_sec = p.items[ei].ewma_bytes_sec * 0.35
+        if p.items[ei].consec_fails >= 2 {
+            let cooldown_sec = p.items[ei].consec_fails * 15
+            let cooldown = if cooldown_sec > 120 { 120 } else { cooldown_sec }
+            p.items[ei].cooldown_until_ns = now_ns() + (cooldown * 1_000_000_000).to_i64()
+        }
+    }
+}
+
+pub fn mirror_pool_stats(p: MirrorPool) -> Vec<MirrorStat> needs { std.sys.Clock } {
+    let now = now_ns()
+    let out: Vec<MirrorStat> = []
+    for k in p.order {
+        let ei = p.entries.lookup(k) ?? 0
+        let e = p.items[ei].clone()
+        if e.downloads == 0 && e.failures == 0 {
+            continue
+        }
+        out.push(MirrorStat {
+            url: e.key.clone(),
+            downloads: e.downloads,
+            failures: e.failures,
+            bytes: e.total_bytes,
+            ewma_speed: e.ewma_bytes_sec,
+            cooldown: e.cooldown_until_ns != 0 && now < e.cooldown_until_ns,
+        })
+    }
+    out.sort_by { a, b =>
+        if a.bytes != b.bytes {
+            if a.bytes > b.bytes { .Less } else { .Greater }
+        } else if a.downloads != b.downloads {
+            if a.downloads > b.downloads { .Less } else { .Greater }
+        } else {
+            .Equal
+        }
+    }
+    out
+}
+
+pub fn validate_file_name(name: str) -> Result<(), AppError> {
+    if name == "" || name == "." || name == ".." {
+        return .Err(AppError { msg: "invalid package filename \"$name\"" })
+    }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '/' || c == '\\' || c == 0 {
+            return .Err(AppError { msg: "package filename \"$name\" contains path separator" })
+        }
+    }
+    .Ok(())
+}
+
+pub fn build_candidate_pairs(t: DownloadTask) -> Vec<CandidatePair> {
+    let out: Vec<CandidatePair> = []
+    let seen: Set<str> = Set.new()
+    for m in t.mirrors {
+        let base = expand_repo_url(m, t.repo, t.arch)
+        let u_raw = "${base}/${t.file_name}"
+        let u = u_raw.trim().clone()
+        if u == "" || seen.contains(u) {
+            continue
+        }
+        seen.insert(u.clone())
+        out.push(CandidatePair { mirror_key: mirror_origin(u), full_url: u })
+    }
+    let pu = t.primary_url.trim()
+    if pu != "" && !seen.contains(pu) {
+        seen.insert(pu.clone())
+        out.push(CandidatePair { mirror_key: mirror_origin(pu), full_url: pu.clone() })
+    }
+    out
+}
+
+pub fn prioritize_candidate(cands: Vec<CandidatePair>, first: CandidatePair) -> Vec<CandidatePair> {
+    let out: Vec<CandidatePair> = []
+    if first.full_url != "" {
+        out.push(first.clone())
+    }
+    for c in cands {
+        if c.full_url != first.full_url {
+            out.push(c.clone())
+        }
+    }
+    out
+}
+
+pub fn find_cached_file(primary_dir: str, extra_dirs: Vec<str>, file_name: str, expected_size: i64) -> Option<(str, i64)> needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    dirs.push(primary_dir.clone())
+    for d in extra_dirs {
+        dirs.push(d.clone())
+    }
+    for dir in dirs {
+        if dir == "" {
+            continue
+        }
+        let p = path_join(dir, file_name.clone())
+        if fs_stat_opt(p.clone()) is .Some(info) {
+            if info.kind == std.sys.FileKind.File {
+                let sz = info.len.to_i64()
+                if expected_size <= 0 || sz == expected_size {
+                    return .Some((p, sz))
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn file_exists_non_empty(path: str) -> bool needs { std.sys.Fs } {
+    if fs_stat_opt(path) is .Some(info) {
+        return info.kind == std.sys.FileKind.File && info.len > 0
+    }
+    false
+}
+
+fn open_safe_part_file(path: str, flags: i32, mode: u32) -> std.os.Fd needs { std.sys.Fs, std.os.Libc } fails { AppError } {
+    let fd = std.os.open(path, flags | O_NOFOLLOW_LINUX | std.os.O_CLOEXEC, mode) catch {
+        _ => fail AppError { msg: "open partial $path failed" },
+    }
+    let st_res: Result<std.sys.CStat, std.os.Errno> = try {
+        std.os.BorrowedFd.fstat(std.os.Fd.borrow(fd))?
+    }
+    let st = match st_res {
+        .Ok(s) => s,
+        .Err(_) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail AppError { msg: "fstat partial $path failed" }
+        },
+    }
+    let mode_bits = std.sys.stat_mode(st)
+    if (mode_bits & 0o170000) != 0o100000 {
+        std.sys.Fs.close_quiet(move fd)
+        fail AppError { msg: "refusing non-regular file $path" }
+    }
+    let euid: u32 = std.os.current_euid() ?? 0xFFFFFFFF
+    if std.sys.stat_uid(st) != euid {
+        std.sys.Fs.close_quiet(move fd)
+        fail AppError { msg: "refusing partial file $path not owned by current user" }
+    }
+    fd
+}
+
+fn verify_root_cache_dir_safety(dir: str) -> () needs { std.os.Libc } fails { AppError } {
+    let lp = path_join(dir, ".")
+    let _ = lp
+    let st_res: Result<std.sys.CStat, std.os.Errno> = try std.os.lstat(dir)
+    let st = match st_res {
+        .Ok(s) => s,
+        .Err(_) => fail AppError { msg: "cache dir $dir: lstat failed" },
+    }
+    let mode_bits = std.sys.stat_mode(st)
+    if (mode_bits & 0o170000) != 0o040000 {
+        fail AppError { msg: "cache dir $dir is not a directory" }
+    }
+    if (mode_bits & 0o002) != 0 {
+        fail AppError { msg: "refusing world-writable cache directory $dir when running as root" }
+    }
+    if std.sys.stat_uid(st) != 0 {
+        fail AppError { msg: "refusing non-root-owned cache directory $dir when running as root" }
+    }
+}
+
+fn write_fd_and_close(move fd: std.os.Fd, bytes: [u8]) -> Result<(), AppError> needs { std.os.Libc } {
+    let wr: Result<(), std.os.Errno> = try std.os.write_all(fd, bytes)
+    let cl: Result<(), std.os.Errno> = try std.os.close(move fd)
+    match wr {
+        .Err(e) => .Err(AppError { msg: "write failed: ${std.os.Errno.message(e)}" }),
+        .Ok(_) => match cl {
+            .Err(e) => .Err(AppError { msg: "close failed: ${std.os.Errno.message(e)}" }),
+            .Ok(_) => .Ok(()),
+        },
+    }
+}
+
+pub struct DownloadAttempt {
+    pub ok: bool,
+    pub bytes: u64,
+    pub err: str,
+}
+
+fn download_file_with_resume(
+    raw_url: str,
+    part_path: str,
+    expected_size: i64,
+    timeout_ms: u64,
+    user_agent: str,
+) -> DownloadAttempt needs { http.Client, std.sys.Fs, std.os.Libc } {
+    let existing: i64 = 0
+    if fs_lstat_opt(part_path) is .Some(info) {
+        if info.kind != std.sys.FileKind.File {
+            return DownloadAttempt { ok: false, bytes: 0, err: "refusing non-regular file ${part_path}" }
+        }
+        let sz = info.len.to_i64()
+        if expected_size > 0 && sz == expected_size {
+            return DownloadAttempt { ok: true, bytes: 0, err: "" }
+        }
+        if expected_size > 0 && sz > expected_size {
+            std.os.unlink_quiet(part_path)
+        } else if sz > 0 {
+            existing = sz
+        }
+    }
+    let headers: Vec<(str, str)> = []
+    if existing > 0 {
+        headers.push(("Range", "bytes=${existing}-"))
+    }
+    let max_bytes: u64 = if expected_size > 0 {
+        (expected_size + 1).to_u64()
+    } else {
+        MAX_UNBOUNDED_PKG_BYTES
+    }
+    let resp = http_get_timed_ua(raw_url, headers, timeout_ms, timeout_ms, timeout_ms, 0, max_bytes, user_agent.clone()) catch {
+        e => return DownloadAttempt { ok: false, bytes: 0, err: e.msg }
+    }
+    let st = resp.status
+    let part_flags: i32 = 0
+    let cur_existing = existing
+    if st == 206 {
+        if existing > 0 {
+            let want = "bytes ${existing}-"
+            let cr = match resp.header("content-range") {
+                .Some(v) => v.clone(),
+                .None => "",
+            }
+            if !cr.starts_with(want) {
+                std.os.unlink_quiet(part_path)
+                return DownloadAttempt { ok: false, bytes: 0, err: "invalid 206 Content-Range \"$cr\" (expected \"$want\")" }
+            }
+            part_flags = std.os.O_WRONLY | std.os.O_APPEND
+        } else {
+            part_flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC
+        }
+    } else if st == 200 {
+        if existing > 0 {
+            std.os.unlink_quiet(part_path)
+            cur_existing = 0
+        }
+        part_flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC
+    } else if st == 416 {
+        if expected_size > 0 && existing == expected_size {
+            return DownloadAttempt { ok: true, bytes: 0, err: "" }
+        }
+        std.os.unlink_quiet(part_path)
+        return DownloadAttempt { ok: false, bytes: 0, err: "HTTP 416 (reset partial)" }
+    } else {
+        return DownloadAttempt { ok: false, bytes: 0, err: "HTTP ${st}" }
+    }
+    let fd = open_safe_part_file(part_path, part_flags, 0o644) catch {
+        e => return DownloadAttempt { ok: false, bytes: 0, err: e.msg }
+    }
+    let body = resp.body
+    let wr_res: Result<(), AppError> = write_fd_and_close(move fd, body)
+    match wr_res {
+        .Err(e) => return DownloadAttempt { ok: false, bytes: 0, err: e.msg },
+        .Ok(_) => (),
+    }
+    let written = body.len()
+    let total = cur_existing + written.to_i64()
+    if expected_size > 0 && total != expected_size {
+        std.os.unlink_quiet(part_path)
+        return DownloadAttempt { ok: false, bytes: written, err: "size mismatch: got $total, expected $expected_size" }
+    }
+    DownloadAttempt { ok: true, bytes: written, err: "" }
+}
+
+@derive(Copy, Eq)
+pub enum OutcomeKind {
+    Downloaded,
+    Skipped,
+    Failed,
+}
+
+pub struct TaskOutcome {
+    pub kind: OutcomeKind,
+    pub bytes: i64,
+    pub chosen_url: str,
+    pub chosen_key: str,
+    pub cached_path: str,
+    pub need_sig: bool,
+    pub err: str,
+}
+
+fn download_one_task(
+    task: DownloadTask,
+    opts: DownloadOptions,
+    pool: std.sync.Shared<std.sync.Mutex<MirrorPool>>,
+) -> TaskOutcome needs { http.Client, std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    match validate_file_name(task.file_name) {
+        .Err(e) => return TaskOutcome { kind: .Failed, bytes: 0, chosen_url: "", chosen_key: "", cached_path: "", need_sig: false, err: e.msg },
+        .Ok(_) => (),
+    }
+    match find_cached_file(opts.cache_dir, opts.extra_cache_dirs, task.file_name, task.expected_size) {
+        .Some(found) => {
+            let cached_path = found.0
+            let sz = found.1
+            let in_primary = path_dir(cached_path.clone()) == std.path.normalize(opts.cache_dir)
+            let need_sig = task.download_sig && in_primary && !file_exists_non_empty("${cached_path}.sig")
+            return TaskOutcome { kind: .Skipped, bytes: sz, chosen_url: "", chosen_key: "", cached_path, need_sig, err: "" }
+        },
+        .None => (),
+    }
+    let dst = path_join(opts.cache_dir, task.file_name)
+    let part_path = "${dst}.pacbolt.part"
+    let candidates = build_candidate_pairs(task)
+    if candidates.len() == 0 {
+        return TaskOutcome { kind: .Failed, bytes: 0, chosen_url: "", chosen_key: "", cached_path: "", need_sig: false, err: "no download URLs for ${task.file_name}" }
+    }
+    if fs_lstat_opt(part_path) is .Some(info) {
+        if info.kind != std.sys.FileKind.File {
+            return TaskOutcome { kind: .Failed, bytes: 0, chosen_url: "", chosen_key: "", cached_path: "", need_sig: false, err: "refusing non-regular partial file $part_path" }
+        }
+        if task.expected_size > 0 && info.len.to_i64() > task.expected_size {
+            std.os.unlink_quiet(part_path)
+        }
+    }
+    let max_attempts: u64 = if opts.max_retries > 0 {
+        opts.max_retries
+    } else {
+        let cc = candidates.len()
+        if cc < 3 { 3 } else if cc > 8 { 8 } else { cc }
+    }
+    let tried: Set<str> = Set.new()
+    let last_err = ""
+    let attempt: u64 = 0
+    while attempt < max_attempts {
+        attempt += 1
+        let picked = std.sync.Shared.with_mutex(pool, { mut p => mirror_pool_pick(mut p, candidates.clone(), tried.clone()) })
+        let cp: CandidatePair = match picked {
+            .Some(c) => c,
+            .None => {
+                tried.clear()
+                std.time.sleep(std.time.millis(400))
+                let picked2 = std.sync.Shared.with_mutex(pool, { mut p => mirror_pool_pick(mut p, candidates.clone(), tried.clone()) })
+                match picked2 {
+                    .Some(c) => c,
+                    .None => break,
+                }
+            },
+        }
+        tried.insert(cp.full_url.clone())
+        let attempt_timer = std.time.Timer.start()
+        let res = download_file_with_resume(cp.full_url.clone(), part_path.clone(), task.expected_size, opts.stall_timeout_ms, opts.user_agent.clone())
+        let dur_ns = attempt_timer.elapsed_ns().to_i64()
+        if res.ok {
+            if task.download_sig {
+                std.os.unlink_quiet("${dst}.sig")
+            }
+            let rr: Result<(), std.sys.IoError> = try std.sys.Fs.rename(part_path.clone(), dst.clone())
+            match rr {
+                .Err(_) => {
+                    std.sync.Shared.with_mutex(pool, { mut p => mirror_pool_record_failure(mut p, cp.mirror_key.clone()) })
+                    std.os.unlink_quiet(part_path)
+                    return TaskOutcome { kind: .Failed, bytes: 0, chosen_url: cp.full_url.clone(), chosen_key: cp.mirror_key.clone(), cached_path: "", need_sig: false, err: "rename ${task.file_name} failed" }
+                },
+                .Ok(_) => (),
+            }
+            std.sync.Shared.with_mutex(pool, { mut p => mirror_pool_record_success(mut p, cp.mirror_key.clone(), res.bytes.to_i64(), dur_ns) })
+            return TaskOutcome { kind: .Downloaded, bytes: res.bytes.to_i64(), chosen_url: cp.full_url.clone(), chosen_key: cp.mirror_key.clone(), cached_path: "", need_sig: task.download_sig, err: "" }
+        }
+        std.sync.Shared.with_mutex(pool, { mut p => mirror_pool_record_failure(mut p, cp.mirror_key.clone()) })
+        last_err = "${cp.full_url}: ${res.err}"
+    }
+    std.os.unlink_quiet(part_path)
+    TaskOutcome { kind: .Failed, bytes: 0, chosen_url: "", chosen_key: "", cached_path: "", need_sig: false, err: last_err }
+}
+
+pub fn download_optional_sig(sig_url: str, dst: str, timeout_ms: u64, user_agent: str) -> () needs { http.Client, std.sys.Fs, std.os.Libc } fails { AppError } {
+    let resp = http_get_timed_ua(sig_url, [], timeout_ms, timeout_ms, timeout_ms, 0, MAX_SIG_BYTES + 1, user_agent.clone())?
+    if resp.status != 200 {
+        fail AppError { msg: "sig HTTP ${resp.status}" }
+    }
+    if resp.body.len() == 0 || resp.body.len() > MAX_SIG_BYTES {
+        fail AppError { msg: "invalid sig size ${resp.body.len()}" }
+    }
+    atomic_write_durable(dst, resp.body, 0o644)?
+}
+
+pub fn download_optional_sig_with_failover(candidates: Vec<CandidatePair>, dst: str, timeout_ms: u64, user_agent: str) -> () needs { http.Client, std.sys.Fs, std.os.Libc } {
+    if file_exists_non_empty(dst) {
+        return
+    }
+    let limit = if candidates.len() > 3 { 3 } else { candidates.len() }
+    let i: u64 = 0
+    while i < limit {
+        i += 1
+        let sig_url = "${candidates[i - 1].full_url}.sig"
+        let r: Result<(), AppError> = try download_optional_sig(sig_url, dst.clone(), timeout_ms, user_agent.clone())
+        if r is .Ok(_) {
+            return
+        }
+    }
+}
+
+pub struct PreparedTask {
+    pub task: DownloadTask,
+    pub candidates: Vec<CandidatePair>,
+    pub orig_index: u64,
+}
+
+pub struct SigJob {
+    pub dst: str,
+    pub candidates: Vec<CandidatePair>,
+}
+
+pub fn downloader_run(tasks: Vec<DownloadTask>, opts: DownloadOptions) -> BatchResult needs { http.Client, std.sys.Clock, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { AppError } {
+    if opts.cache_dir == "" {
+        fail AppError { msg: "cache directory is required" }
+    }
+    let cache_norm = std.path.normalize(opts.cache_dir)
+    let cache_existed = fs_exists(cache_norm)?
+    let cache_mode: u32 = if cache_norm == "/var/cache/pacman/pkg" { 0o755 } else { 0o700 }
+    let mk: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(cache_norm)
+    match mk {
+        .Err(_) => fail AppError { msg: "create cache dir ${opts.cache_dir} failed" },
+        .Ok(_) => (),
+    }
+    if !cache_existed {
+        let dfd = std.sys.Fs.open(cache_norm, .Read) catch {
+            _ => fail AppError { msg: "open cache dir for chmod failed" },
+        }
+        std.sys.set_file_mode(dfd, cache_mode) catch {
+            _ => {
+                std.sys.Fs.close_quiet(move dfd)
+                fail AppError { msg: "set cache dir mode failed" }
+            },
+        }
+        std.sys.Fs.close_quiet(move dfd)
+    }
+    let euid: u32 = std.os.current_euid() ?? 0xFFFFFFFF
+    if euid == 0 {
+        verify_root_cache_dir_safety(cache_norm)?
+    }
+
+    let mutopts = opts
+    if mutopts.concurrency == 0 { mutopts.concurrency = 12 }
+    if mutopts.stall_timeout_ms == 0 { mutopts.stall_timeout_ms = 8000 }
+    if mutopts.user_agent == "" { mutopts.user_agent = USER_AGENT.clone() }
+    let run_opts = DownloadOptions {
+        cache_dir: cache_norm.clone(),
+        extra_cache_dirs: mutopts.extra_cache_dirs.clone(),
+        concurrency: mutopts.concurrency,
+        max_retries: mutopts.max_retries,
+        stall_timeout_ms: mutopts.stall_timeout_ms,
+        user_agent: mutopts.user_agent.clone(),
+    }
+
+    let ordered: Vec<PreparedTask> = []
+    let oi: u64 = 0
+    for t in tasks {
+        ordered.push(PreparedTask { task: t.clone(), candidates: build_candidate_pairs(t), orig_index: oi })
+        oi += 1
+    }
+    ordered.sort_by { a, b =>
+        if a.task.expected_size != b.task.expected_size {
+            if a.task.expected_size > b.task.expected_size { .Less } else { .Greater }
+        } else if a.orig_index != b.orig_index {
+            if a.orig_index < b.orig_index { .Less } else { .Greater }
+        } else {
+            .Equal
+        }
+    }
+
+    let pool: std.sync.Shared<std.sync.Mutex<MirrorPool>> = std.sync.Shared.new_mutex<MirrorPool>(mirror_pool_new())
+    defer std.sync.Shared.release_mutex(pool)
+    std.sync.Shared.with_mutex(pool, { mut p =>
+        for pt in ordered {
+            mirror_pool_ensure(mut p, pt.candidates.clone())
+        }
+    })
+
+    let start_timer = std.time.Timer.start()
+    let workers = if mutopts.concurrency > ordered.len() { ordered.len() } else { mutopts.concurrency }
+    let outcomes: Vec<TaskOutcome> = if ordered.len() == 0 {
+        []
+    } else {
+        std.tasks.for_n_bounded(ordered.len(), workers, { i =>
+            download_one_task(ordered[i].task.clone(), run_opts.clone(), pool)
+        })
+    }
+
+    let downloaded: u64 = 0
+    let skipped: u64 = 0
+    let failed: Vec<TaskError> = []
+    let bytes_total: i64 = 0
+    let sig_jobs: Vec<SigJob> = []
+    let idx: u64 = 0
+    for o in outcomes {
+        let pt = ordered[idx]
+        idx += 1
+        match o.kind {
+            .Downloaded => {
+                downloaded += 1
+                bytes_total += o.bytes
+                if o.need_sig {
+                    let all_cands = pt.candidates.clone()
+                    let chosen = CandidatePair { mirror_key: o.chosen_key.clone(), full_url: o.chosen_url.clone() }
+                    let ordered_cands = prioritize_candidate(all_cands, chosen)
+                    let fname = pt.task.file_name.clone()
+                    sig_jobs.push(SigJob { dst: "${run_opts.cache_dir}/${fname}.sig", candidates: ordered_cands })
+                }
+            },
+            .Skipped => {
+                skipped += 1
+                if o.need_sig {
+                    let all_cands = pt.candidates.clone()
+                    let empty = CandidatePair { mirror_key: "", full_url: "" }
+                    let ordered_cands = prioritize_candidate(all_cands, empty)
+                    sig_jobs.push(SigJob { dst: "${o.cached_path}.sig", candidates: ordered_cands })
+                }
+            },
+            .Failed => {
+                failed.push(TaskError { file_name: pt.task.file_name.clone(), pkg_name: pt.task.pkg_name.clone(), err: o.err.clone() })
+            },
+        }
+    }
+
+    if sig_jobs.len() > 0 {
+        let sig_workers = if sig_jobs.len() < 4 { sig_jobs.len() } else { 4 }
+        let sig_source = sig_jobs.clone()
+        let _: Vec<()> = std.tasks.for_n_bounded(sig_jobs.len(), sig_workers, { i =>
+            download_optional_sig_with_failover(sig_source[i].candidates.clone(), sig_source[i].dst.clone(), run_opts.stall_timeout_ms, run_opts.user_agent.clone())
+        })
+    }
+
+    let elapsed_ns = start_timer.elapsed_ns().to_i64()
+    let mirrors = std.sync.Shared.with_mutex(pool, { p => mirror_pool_stats(p) })
+    BatchResult {
+        downloaded,
+        skipped,
+        failed,
+        bytes: bytes_total,
+        elapsed_ns,
+        mirrors,
+    }
+}

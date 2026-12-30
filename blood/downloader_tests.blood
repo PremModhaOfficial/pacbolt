@@ -1,0 +1,168 @@
+namespace pacbolt
+
+test "validate filenames and candidate order" {
+    for bad in ["", ".", "..", "../escape.pkg.tar.zst", "a/b.pkg.tar", "a\\b.pkg.tar"] {
+        assert (validate_file_name(bad) is .Err(_))
+    }
+    for good in ["pkg-1.0-1-x86_64.pkg.tar.zst", "foo+bar.pkg.tar"] {
+        assert (validate_file_name(good) is .Ok(_))
+    }
+    let t = DownloadTask {
+        repo: "extra", arch: "x86_64", pkg_name: "app", file_name: "app-1.0-1-x86_64.pkg.tar.zst",
+        expected_size: 100, primary_url: "https://primary.test/repo/x86_64/app-1.0-1-x86_64.pkg.tar.zst",
+        mirrors: [r"https://m1.test/$repo/os/$arch", r"https://m1.test/$repo/os/$arch", r"http://m2.test/$repo/os/$arch"],
+        download_sig: true,
+    }
+    let pairs = build_candidate_pairs(t)
+    assert pairs.len() == 3
+    assert pairs[0].full_url == "https://m1.test/extra/os/x86_64/app-1.0-1-x86_64.pkg.tar.zst"
+    assert pairs[0].mirror_key == "https://m1.test"
+    assert pairs[1].full_url == "http://m2.test/extra/os/x86_64/app-1.0-1-x86_64.pkg.tar.zst"
+    assert pairs[2].full_url.starts_with("https://primary.test/")
+}
+
+test "mirror pool load balancing cooldown and stats" {
+    provide { std.sys.Clock.Fixed } {
+        let pool = mirror_pool_new()
+        let cands: Vec<CandidatePair> = [
+            CandidatePair { mirror_key: "https://a.test", full_url: "https://a.test/f" },
+            CandidatePair { mirror_key: "https://b.test", full_url: "https://b.test/f" },
+        ]
+        mirror_pool_ensure(mut pool, cands.clone())
+        let tried: Set<str> = Set.new()
+        let p1 = mirror_pool_pick(mut pool, cands.clone(), tried.clone()) ?? CandidatePair { mirror_key: "", full_url: "" }
+        let p2 = mirror_pool_pick(mut pool, cands.clone(), tried.clone()) ?? CandidatePair { mirror_key: "", full_url: "" }
+        assert p1.full_url == "https://a.test/f"
+        assert p2.full_url == "https://b.test/f"
+        mirror_pool_record_failure(mut pool, "https://a.test")
+        mirror_pool_record_failure(mut pool, "https://a.test")
+        let tried2: Set<str> = Set.new()
+        let p3 = mirror_pool_pick(mut pool, cands.clone(), tried2) ?? CandidatePair { mirror_key: "", full_url: "" }
+        assert p3.full_url == "https://b.test/f"
+        let stats_mid = mirror_pool_stats(pool)
+        assert stats_mid.len() == 1 && stats_mid[0].cooldown
+        mirror_pool_record_success(mut pool, "https://b.test", 1000, 1_000_000_000)
+        mirror_pool_record_success(mut pool, "https://a.test", 500, 1_000_000_000)
+        let stats = mirror_pool_stats(pool)
+        assert stats.len() == 2
+        assert stats[0].url == "https://b.test"
+        assert !stats[1].cooldown
+    }
+}
+
+fn route_for(move cfg: http.ClientStubConfig, method: http.Method, url: str, status: u16, body: Vec<u8>) -> http.ClientStubConfig {
+    cfg.with_route(http.StubRoute {
+        method: .Some(method),
+        matcher: .Url { url: url.clone() },
+        reply: .Ok { status: status, headers: http.ClientHeaders.new(), body: body.clone() },
+    })
+}
+
+test "downloader failover cache skip traversal sig and resume" {
+    let payload: Vec<u8> = Vec.filled<u8>(4096, 65)
+    let payload_tail: Vec<u8> = payload[1000..4096].to_vec()
+    let cr_headers: http.ClientHeaders = http.ClientHeaders.new()
+    cr_headers.set("Content-Range", "bytes 1000-4095/4096")?
+    let sig_body: Vec<u8> = []
+    for i in 0.."MOCKSIG".len() {
+        sig_body.push("MOCKSIG".byte(i))
+    }
+    let html_body: Vec<u8> = []
+    for i in 0.."<html>oops</html>".len() {
+        html_body.push("<html>oops</html>".byte(i))
+    }
+    let mut_cfg = http.ClientStubConfig.empty()
+    // 6 normal tasks across mirrors
+    for i in 0..6 {
+        let fname = "pkg-${i}-1.0-1-x86_64.pkg.tar.zst"
+        let full_bad = "http://bad.test/extra/os/x86_64/${fname}"
+        let full_corrupt = "http://corrupt.test/extra/os/x86_64/${fname}"
+        let full_good = "http://good.test/extra/os/x86_64/${fname}"
+        mut_cfg = route_for(move mut_cfg, .Get, full_bad, 503, html_body.clone())
+        mut_cfg = route_for(move mut_cfg, .Get, full_corrupt, 200, html_body.clone())
+        mut_cfg = route_for(move mut_cfg, .Get, full_good, 206, payload.clone())
+        mut_cfg = route_for(move mut_cfg, .Get, "${full_good}.sig", 200, sig_body.clone())
+    }
+    // resume task
+    let part_name = "pkg-partial-1.0-1-x86_64.pkg.tar.zst"
+    let full_partial = "http://good.test/extra/os/x86_64/${part_name}"
+    mut_cfg = mut_cfg.with_route(http.StubRoute {
+        method: .Some(.Get),
+        matcher: .Url { url: full_partial.clone() },
+        reply: .Ok { status: 206, headers: cr_headers, body: payload_tail.clone() },
+    })
+    mut_cfg = route_for(move mut_cfg, .Get, "${full_partial}.sig", 200, sig_body.clone())
+    mut_cfg = route_for(move mut_cfg, .Get, "http://good.test/extra/os/x86_64/extra-cached-1.0-1-x86_64.pkg.tar.zst.sig", 200, sig_body.clone())
+    mut_cfg = route_for(move mut_cfg, .Get, "http://good.test/extra/os/x86_64/../escape.pkg.tar.zst", 206, payload.clone())
+
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(mut_cfg) } {
+        let t = std.test.TempDir.with_prefix("dl")?
+        defer std.test.TempDir.close_quiet(move t)
+        let cacheDir = t.join("cache")?
+        let extraDir = t.join("extra")?
+        std.sys.Fs.make_dir_all(extraDir)?
+        std.sys.Fs.write("${extraDir}/extra-cached-1.0-1-x86_64.pkg.tar.zst", payload.clone())?
+        std.sys.Fs.make_dir_all(cacheDir)?
+        let part_path = "${cacheDir}/${part_name}.pacbolt.part"
+        std.sys.Fs.write(part_path, payload[0..1000].to_vec())?
+
+        let tasks: Vec<DownloadTask> = []
+        for i in 0..6 {
+            tasks.push(DownloadTask {
+                repo: "extra", arch: "x86_64", pkg_name: "pkg-${i}",
+                file_name: "pkg-${i}-1.0-1-x86_64.pkg.tar.zst",
+                expected_size: 4096,
+                primary_url: "http://good.test/extra/os/x86_64/pkg-${i}-1.0-1-x86_64.pkg.tar.zst",
+                mirrors: [r"http://bad.test/$repo/os/$arch", r"http://corrupt.test/$repo/os/$arch", r"http://good.test/$repo/os/$arch"],
+                download_sig: true,
+            })
+        }
+        tasks.push(DownloadTask {
+            repo: "extra", arch: "x86_64", pkg_name: "pkg-partial",
+            file_name: part_name.clone(), expected_size: 4096,
+            primary_url: full_partial,
+            mirrors: [r"http://good.test/$repo/os/$arch"], download_sig: true,
+        })
+        tasks.push(DownloadTask {
+            repo: "extra", arch: "x86_64", pkg_name: "extra-cached",
+            file_name: "extra-cached-1.0-1-x86_64.pkg.tar.zst", expected_size: 4096,
+            primary_url: "", mirrors: [r"http://good.test/$repo/os/$arch"], download_sig: false,
+        })
+        tasks.push(DownloadTask {
+            repo: "extra", arch: "x86_64", pkg_name: "evil",
+            file_name: "../escape.pkg.tar.zst", expected_size: 0,
+            primary_url: "", mirrors: [r"http://good.test/$repo/os/$arch"], download_sig: false,
+        })
+        let opts = DownloadOptions {
+            cache_dir: cacheDir.clone(), extra_cache_dirs: [extraDir], concurrency: 1, max_retries: 0,
+            stall_timeout_ms: 2000, user_agent: "test",
+        }
+        let res = downloader_run(tasks, opts)?
+        assert res.downloaded == 7
+        assert res.skipped == 1
+        assert res.failed.len() == 1
+        assert res.mirrors.len() == 3
+        assert res.bytes == 6 * 4096 + 3096
+        let found_bad = false
+        let found_good = false
+        for m in res.mirrors.clone() {
+            if m.url == "http://bad.test" {
+                found_bad = true
+                assert m.failures >= 1 && m.failures <= 2
+            }
+            if m.url == "http://good.test" {
+                found_good = true
+                assert m.downloads == 7
+            }
+        }
+        assert found_bad && found_good
+        // verify contents and sigs
+        for i in 0..6 {
+            let p = "${cacheDir}/pkg-${i}-1.0-1-x86_64.pkg.tar.zst"
+            assert fs_read_bytes(p)? == payload
+            assert fs_read_bytes("${p}.sig")? == sig_body
+        }
+        assert fs_read_bytes("${cacheDir}/${part_name}")? == payload
+        assert fs_read_bytes("${cacheDir}/${part_name}.sig")? == sig_body
+    }
+}

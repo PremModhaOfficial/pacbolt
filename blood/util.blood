@@ -1,0 +1,1090 @@
+namespace pacbolt
+
+pub struct AppError {
+    pub msg: str
+}
+
+impl std.Show for AppError {
+    fn show(e: AppError, mut out: str) {
+        std.text.push(mut out, e.msg)
+    }
+}
+
+pub fn is_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+pub fn split_fields(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let start: u64 = 0
+    let in_tok = false
+    for i in 0..n {
+        let c = s.byte(i)
+        if is_space(c) {
+            if in_tok {
+                out.push(s[start..i].clone())
+                in_tok = false
+            }
+        } else if !in_tok {
+            start = i
+            in_tok = true
+        }
+    }
+    if in_tok {
+        out.push(s[start..n].clone())
+    }
+    out
+}
+
+pub fn split_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let start: u64 = 0
+    for i in 0..n {
+        if s.byte(i) == '\n' {
+            let end = if i > start && s.byte(i - 1) == '\r' { i - 1 } else { i }
+            out.push(s[start..end].clone())
+            start = i + 1
+        }
+    }
+    if start < n {
+        let end = if n > start && s.byte(n - 1) == '\r' { n - 1 } else { n }
+        out.push(s[start..end].clone())
+    }
+    out
+}
+
+pub fn split_lines_raw(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if s == "" {
+        out.push("".clone())
+        return out
+    }
+    let body = if s.ends_with("\n") { s[0..s.len() - 1].clone() } else { s.clone() }
+    let start: u64 = 0
+    for i in 0..body.len() {
+        if body.byte(i) == '\n' {
+            out.push(body[start..i].clone())
+            start = i + 1
+        }
+    }
+    out.push(body[start..body.len()].clone())
+    out
+}
+
+pub fn split_lines_for_diff(s: str) -> Vec<str> {
+    if s == "" {
+        return []
+    }
+    split_lines_raw(s.clone())
+}
+
+pub fn find_byte_from(s: str, needle: u8, from: u64) -> Option<u64> {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn last_byte(s: str, needle: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn find_sub_from(s: str, needle: str, from: u64) -> Option<u64> {
+    let r: Option<u64> = try {
+        let i = std.text.find_from(s, needle, from)?
+        .Some(i)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    r
+}
+
+pub fn has_forbidden_url_chars(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c <= 0x20 || c == 127 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn hex_val(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' {
+        return .Some(c - '0')
+    }
+    if c >= 'a' && c <= 'f' {
+        return .Some(c - 'a' + 10)
+    }
+    if c >= 'A' && c <= 'F' {
+        return .Some(c - 'A' + 10)
+    }
+    .None
+}
+
+pub fn valid_percent_escapes(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' {
+            if i + 2 >= s.len() {
+                return false
+            }
+            if hex_val(s.byte(i + 1)) is .None || hex_val(s.byte(i + 2)) is .None {
+                return false
+            }
+            i += 3
+        } else {
+            i += 1
+        }
+    }
+    true
+}
+
+pub fn valid_port(port: str) -> bool {
+    if port == "" {
+        return false
+    }
+    let v: u64 = 0
+    for i in 0..port.len() {
+        let c = port.byte(i)
+        if c < '0' || c > '9' {
+            return false
+        }
+        v = v * 10 + (c - '0').to_u64()
+        if v > 65535 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn valid_authority(auth: str) -> bool {
+    if auth == "" {
+        return false
+    }
+    if auth.starts_with("[") {
+        let close = match find_byte_from(auth, ']', 1) {
+            .Some(i) => i,
+            .None => return false,
+        }
+        if close <= 1 {
+            return false
+        }
+        let rest = auth[close + 1..]
+        if rest == "" {
+            return true
+        }
+        if !rest.starts_with(":") {
+            return false
+        }
+        return valid_port(rest[1..])
+    }
+    if find_byte_from(auth, ':', 0) is .Some(colon) {
+        let host = auth[0..colon]
+        let port = auth[colon + 1..]
+        if host == "" || port.contains(":") {
+            return false
+        }
+        return valid_port(port)
+    }
+    true
+}
+
+pub fn contains_control(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '\r' || c == '\n' || c == 0 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c - 'A' + 'a')
+        } else {
+            b.push_byte(c)
+        }
+    }
+    let t = b.to_str() ?? ""
+    t.clone()
+}
+
+pub fn trim_right_slash(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+pub fn pad_right(s: str, width: u64) -> str {
+    if s.len() >= width {
+        return s.clone()
+    }
+    let out = s.clone()
+    let extra = width - s.len()
+    for _ in 0..extra {
+        std.text.push(mut out, " ")
+    }
+    out
+}
+
+pub fn pad_left(s: str, width: u64) -> str {
+    if s.len() >= width {
+        return s.clone()
+    }
+    let out = ""
+    let extra = width - s.len()
+    for _ in 0..extra {
+        std.text.push(mut out, " ")
+    }
+    std.text.push(mut out, s)
+    out
+}
+
+pub fn pad_zero_left(s: str, width: u64) -> str {
+    if s.len() >= width {
+        return s.clone()
+    }
+    let out = ""
+    let extra = width - s.len()
+    for _ in 0..extra {
+        std.text.push(mut out, "0")
+    }
+    std.text.push(mut out, s)
+    out
+}
+
+pub fn fmt_fixed(x: f64, decimals: u64) -> str {
+    let neg = x < 0.0
+    let ax = if neg { -x } else { x }
+    let scale: u64 = 1
+    for _ in 0..decimals {
+        scale *= 10
+    }
+    let scaled = (ax * scale.to_f64() + 0.5).to_u64()
+    let int_part = scaled / scale
+    let frac = scaled % scale
+    let out = if neg && scaled > 0 { "-" } else { "" }
+    std.text.push_u64(mut out, int_part)
+    if decimals > 0 {
+        std.text.push(mut out, ".")
+        let fs = ""
+        std.text.push_u64(mut fs, frac)
+        std.text.push(mut out, pad_zero_left(fs, decimals))
+    }
+    out
+}
+
+pub fn fmt_bytes(b: u64) -> str {
+    let KB: u64 = 1024
+    let MB: u64 = 1024 * 1024
+    let GB: u64 = 1024 * 1024 * 1024
+    if b >= GB {
+        return "${fmt_fixed(b.to_f64() / GB.to_f64(), 1)} GiB"
+    }
+    if b >= MB {
+        return "${fmt_fixed(b.to_f64() / MB.to_f64(), 1)} MiB"
+    }
+    if b >= KB {
+        return "${fmt_fixed(b.to_f64() / KB.to_f64(), 1)} KiB"
+    }
+    "${b} B"
+}
+
+pub fn round_duration_ns(ns: i64) -> str {
+    if ns <= 0 {
+        return "-"
+    }
+    if ns < 1_000_000 {
+        return "<1ms"
+    }
+    if ns < 1_000_000_000 {
+        return "${ns / 1_000_000}ms"
+    }
+    let STEP: i64 = 100_000_000
+    let r = ((ns + STEP / 2) / STEP) * STEP
+    let h = r / 3_600_000_000_000
+    let rem = r % 3_600_000_000_000
+    let m = rem / 60_000_000_000
+    let rem2 = rem % 60_000_000_000
+    let s = rem2 / 1_000_000_000
+    let tenth = (rem2 % 1_000_000_000) / 100_000_000
+    let out = ""
+    if h > 0 {
+        std.text.push_u64(mut out, h.to_u64())
+        std.text.push(mut out, "h")
+    }
+    if h > 0 || m > 0 {
+        std.text.push_u64(mut out, m.to_u64())
+        std.text.push(mut out, "m")
+    }
+    std.text.push_u64(mut out, s.to_u64())
+    if tenth > 0 {
+        std.text.push(mut out, ".${tenth}")
+    }
+    std.text.push(mut out, "s")
+    out
+}
+
+pub fn go_duration_round_100ms(ns: i64) -> str {
+    if ns <= 0 {
+        return "0s"
+    }
+    let step: i64 = 100_000_000
+    let r = ((ns + step / 2) / step) * step
+    if r == 0 {
+        return "0s"
+    }
+    if r < 1_000_000_000 {
+        return "${r / 1_000_000}ms"
+    }
+    let h = r / 3_600_000_000_000
+    let rem = r % 3_600_000_000_000
+    let m = rem / 60_000_000_000
+    let rem2 = rem % 60_000_000_000
+    let s = rem2 / 1_000_000_000
+    let tenth = (rem2 % 1_000_000_000) / 100_000_000
+    let out = ""
+    if h > 0 {
+        std.text.push_u64(mut out, h.to_u64())
+        std.text.push(mut out, "h")
+    }
+    if h > 0 || m > 0 {
+        std.text.push_u64(mut out, m.to_u64())
+        std.text.push(mut out, "m")
+    }
+    std.text.push_u64(mut out, s.to_u64())
+    if tenth > 0 {
+        std.text.push(mut out, ".${tenth}")
+    }
+    std.text.push(mut out, "s")
+    out
+}
+
+pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yy = y - if m <= 2 { 1 } else { 0 }
+    let era = if yy >= 0 { yy / 400 } else { (yy - 399) / 400 }
+    let yoe = yy - era * 400
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+pub fn parse_2(s: str, at: u64) -> Option<i64> {
+    if at + 2 > s.len() {
+        return .None
+    }
+    let a = s.byte(at)
+    let b = s.byte(at + 1)
+    if a < '0' || a > '9' || b < '0' || b > '9' {
+        return .None
+    }
+    .Some((a - '0').to_i64() * 10 + (b - '0').to_i64())
+}
+
+pub fn parse_4(s: str, at: u64) -> Option<i64> {
+    let hi = parse_2(s, at)?
+    let lo = parse_2(s, at + 2)?
+    .Some(hi * 100 + lo)
+}
+
+pub fn safe_epoch_ns(secs: i64, frac_ns: i64) -> Option<i64> {
+    let max_sec: i64 = 9_223_372_035
+    if secs > max_sec || secs < -max_sec {
+        return .None
+    }
+    .Some(secs * 1_000_000_000 + frac_ns)
+}
+
+pub fn parse_timestamp_ns(raw: str) -> Option<i64> {
+    let n = raw.len()
+    if n < 16 {
+        return .None
+    }
+    if raw.byte(4) != '-' || raw.byte(7) != '-' {
+        return .None
+    }
+    let y = parse_4(raw, 0)?
+    let mo = parse_2(raw, 5)?
+    let d = parse_2(raw, 8)?
+    if mo < 1 || mo > 12 || d < 1 || d > 31 {
+        return .None
+    }
+    let is_space = raw.byte(10) == ' '
+    let is_t = raw.byte(10) == 'T'
+    if !is_space && !is_t {
+        return .None
+    }
+    let h = parse_2(raw, 11)?
+    if raw.byte(13) != ':' {
+        return .None
+    }
+    let mi = parse_2(raw, 14)?
+    if h > 23 || mi > 59 {
+        return .None
+    }
+    let days = days_from_civil(y, mo, d)
+    if n == 16 {
+        if !is_space {
+            return .None
+        }
+        let secs = days * 86400 + h * 3600 + mi * 60
+        return safe_epoch_ns(secs, 0)
+    }
+    if !is_t || raw.byte(16) != ':' {
+        return .None
+    }
+    let se = parse_2(raw, 17)?
+    if se > 59 {
+        return .None
+    }
+    let pos: u64 = 19
+    let frac_ns: i64 = 0
+    if pos < n && raw.byte(pos) == '.' {
+        pos += 1
+        let digits: u64 = 0
+        let scale: i64 = 100_000_000
+        while pos < n && raw.byte(pos) >= '0' && raw.byte(pos) <= '9' {
+            if digits < 9 {
+                frac_ns += (raw.byte(pos) - '0').to_i64() * scale
+                scale /= 10
+            }
+            digits += 1
+            pos += 1
+        }
+        if digits == 0 {
+            return .None
+        }
+    }
+    if pos >= n {
+        return .None
+    }
+    let zc = raw.byte(pos)
+    let offset: i64 = 0
+    if zc == 'Z' {
+        pos += 1
+        if pos != n {
+            return .None
+        }
+    } else if zc == '+' || zc == '-' {
+        let sign: i64 = if zc == '-' { -1 } else { 1 }
+        let oh = parse_2(raw, pos + 1)?
+        if oh > 23 {
+            return .None
+        }
+        let om: i64 = 0
+        if n == pos + 5 {
+            om = parse_2(raw, pos + 3)?
+        } else if n == pos + 6 && raw.byte(pos + 3) == ':' {
+            om = parse_2(raw, pos + 4)?
+        } else {
+            return .None
+        }
+        if om > 59 {
+            return .None
+        }
+        offset = sign * (oh * 3600 + om * 60)
+    } else {
+        return .None
+    }
+    let secs = days * 86400 + h * 3600 + mi * 60 + se - offset
+    safe_epoch_ns(secs, frac_ns)
+}
+
+pub fn now_ns() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns()
+}
+
+pub fn format_utc_now() -> str needs { std.sys.Clock } {
+    let ts = std.time.Timestamp { ns: now_ns() }
+    let dt = std.time.utc(ts)
+    "${std.time.format_civil(dt, "%Y-%m-%d %H:%M:%S")} UTC"
+}
+
+pub fn display_stamp(raw_ts: str) -> str {
+    if raw_ts.len() >= 16 {
+        return "${raw_ts[0..10]} ${raw_ts[11..16]}"
+    }
+    raw_ts.clone()
+}
+
+pub fn short_host(raw: str) -> str {
+    let s = raw.clone()
+    if s.starts_with("https://") {
+        s = s[8..].clone()
+    } else if s.starts_with("http://") {
+        s = s[7..].clone()
+    }
+    match find_byte_from(s, '/', 0) {
+        .Some(i) => s[0..i].clone(),
+        .None => s.clone(),
+    }
+}
+
+pub struct UrlParts {
+    pub scheme: str,
+    pub authority: str,
+    pub path: str,
+}
+
+pub fn parse_url(raw: str) -> Option<UrlParts> {
+    if has_forbidden_url_chars(raw) || !valid_percent_escapes(raw.clone()) {
+        return .None
+    }
+    let sep = match find_sub_from(raw, "://", 0) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    if sep == 0 {
+        return .None
+    }
+    let scheme = ascii_lower(raw[0..sep].clone())
+    let after = sep + 3
+    if after >= raw.len() {
+        return .None
+    }
+    let rest = raw[after..]
+    let end_auth = match find_byte_from(rest, '/', 0) {
+        .Some(slash) => {
+            let e = slash
+            if find_byte_from(rest, '?', 0) is .Some(q) {
+                if q < e { e = q }
+            }
+            if find_byte_from(rest, '#', 0) is .Some(h) {
+                if h < e { e = h }
+            }
+            e
+        },
+        .None => {
+            let e2 = rest.len()
+            if find_byte_from(rest, '?', 0) is .Some(q) {
+                if q < e2 { e2 = q }
+            }
+            if find_byte_from(rest, '#', 0) is .Some(h) {
+                if h < e2 { e2 = h }
+            }
+            e2
+        },
+    }
+    if end_auth == 0 {
+        return .None
+    }
+    let auth_raw = rest[0..end_auth]
+    let host_start: u64 = 0
+    if last_byte(auth_raw, '@') is .Some(at) {
+        host_start = at + 1
+    }
+    if host_start >= end_auth {
+        return .None
+    }
+    let hostport = auth_raw[host_start..end_auth].clone()
+    if !valid_authority(hostport.clone()) {
+        return .None
+    }
+    let authority = ascii_lower(hostport)
+    let path_end = rest.len()
+    if end_auth < rest.len() {
+        if find_byte_from(rest, '?', end_auth) is .Some(q) {
+            path_end = q
+        }
+        if find_byte_from(rest, '#', end_auth) is .Some(h) {
+            if h < path_end { path_end = h }
+        }
+    }
+    let path_raw = if end_auth < path_end { rest[end_auth..path_end].clone() } else { "" }
+    .Some(UrlParts { scheme, authority, path: path_raw.clone() })
+}
+
+pub fn validate_mirror_url(raw: str, allowed_proto: str) -> Result<str, str> {
+    if has_forbidden_url_chars(raw) {
+        return .Err("mirror URL contains forbidden whitespace/control chars")
+    }
+    let parts = match parse_url(raw) {
+        .Some(p) => p,
+        .None => return .Err("invalid mirror URL"),
+    }
+    if parts.scheme != "https" && parts.scheme != "http" {
+        return .Err("unsupported scheme ${parts.scheme}")
+    }
+    let want = ascii_lower(allowed_proto.trim())
+    if want != "" && want != "any" && parts.scheme != want {
+        return .Err("scheme ${parts.scheme} does not match required protocol $want")
+    }
+    let clean = trim_right_slash(raw)
+    .Ok("$clean/")
+}
+
+pub fn url_host(raw: str) -> str {
+    match parse_url(raw) {
+        .Some(p) => p.authority,
+        .None => raw.clone(),
+    }
+}
+
+pub fn mirror_origin(raw: str) -> str {
+    match parse_url(raw) {
+        .Some(p) => "${p.scheme}://${p.authority}",
+        .None => raw.clone(),
+    }
+}
+
+pub fn percent_decode_str(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' && i + 2 < s.len() {
+            let hi = hex_val(s.byte(i + 1)) ?? 0
+            let lo = hex_val(s.byte(i + 2)) ?? 0
+            b.push_byte(hi * 16 + lo)
+            i += 3
+        } else {
+            b.push_byte(s.byte(i))
+            i += 1
+        }
+    }
+    let t = b.to_str() ?? ""
+    t.clone()
+}
+
+pub fn url_basename(raw: str) -> str {
+    let parts = match parse_url(raw) {
+        .Some(p) => p,
+        .None => return "",
+    }
+    let path = parts.path
+    if path == "" {
+        return ""
+    }
+    let trimmed = trim_right_slash(path)
+    if trimmed == "" {
+        return ""
+    }
+    let base = match last_byte(trimmed, '/') {
+        .Some(i) => trimmed[i + 1..].clone(),
+        .None => trimmed.clone(),
+    }
+    percent_decode_str(base)
+}
+
+pub fn path_dir(p: str) -> str {
+    let end = p.len()
+    while end > 1 && p.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let i = end
+    while i > 0 {
+        i -= 1
+        if p.byte(i) == '/' {
+            if i == 0 {
+                return "/"
+            }
+            let j = i
+            while j > 1 && p.byte(j - 1) == '/' {
+                j -= 1
+            }
+            return p[0..j].clone()
+        }
+    }
+    "."
+}
+
+pub fn path_base(p: str) -> str {
+    let end = p.len()
+    while end > 1 && p.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == 0 {
+        return ""
+    }
+    let s = p[0..end].clone()
+    let i = end
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == '/' {
+            return s[i + 1..end].clone()
+        }
+    }
+    s.clone()
+}
+
+pub fn path_join(a: str, b: str) -> str {
+    if a == "" {
+        return std.path.normalize(b)
+    }
+    if b.starts_with("/") {
+        return std.path.normalize(b)
+    }
+    if a.ends_with("/") {
+        return std.path.normalize("${a}${b}")
+    }
+    std.path.normalize("${a}/${b}")
+}
+
+pub fn glob_match(pat: str, name: str) -> bool {
+    let pi: u64 = 0
+    let ni: u64 = 0
+    let star: Option<u64> = .None
+    let match_idx: u64 = 0
+    while ni < name.len() {
+        if pi < pat.len() && (pat.byte(pi) == '?' || pat.byte(pi) == name.byte(ni)) {
+            pi += 1
+            ni += 1
+        } else if pi < pat.len() && pat.byte(pi) == '*' {
+            star = .Some(pi)
+            match_idx = ni
+            pi += 1
+        } else {
+            match star {
+                .Some(sp) => {
+                    pi = sp + 1
+                    match_idx += 1
+                    ni = match_idx
+                },
+                .None => return false,
+            }
+        }
+    }
+    while pi < pat.len() && pat.byte(pi) == '*' {
+        pi += 1
+    }
+    pi == pat.len()
+}
+
+pub fn glob_expand(pattern: str) -> Vec<str> needs { std.sys.Fs } {
+    let has_wild = false
+    for i in 0..pattern.len() {
+        let c = pattern.byte(i)
+        if c == '*' || c == '?' {
+            has_wild = true
+        }
+    }
+    if !has_wild {
+        let r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(pattern.clone())
+        match r {
+            .Ok(_) => return [pattern.clone()],
+            .Err(_) => return [],
+        }
+    }
+    let dir = path_dir(pattern)
+    let base = path_base(pattern)
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => [],
+    }
+    let out: Vec<str> = []
+    for e in entries {
+        if glob_match(base, e.name) {
+            out.push(if dir == "/" { "/${e.name}" } else { "${dir}/${e.name}" })
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn io_error_message(e: std.sys.IoError) -> str {
+    match e {
+        std.sys.IoError { kind, .. } => std.sys.IoKind.message(kind),
+    }
+}
+
+pub fn fs_read_text(path: str) -> str needs { std.sys.Fs } fails { AppError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail AppError { msg: "read $path: ${std.sys.IoKind.message(kind)}" },
+        std.Malformed { .. } => fail AppError { msg: "read $path: invalid UTF-8" },
+    }
+}
+
+pub fn fs_exists(path: str) -> bool needs { std.sys.Fs } fails { AppError } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail AppError { msg: "stat $path: ${std.sys.IoKind.message(kind)}" },
+    }
+}
+
+pub fn fs_list(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { AppError } {
+    try {
+        std.sys.Fs.list(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail AppError { msg: "list $path: ${std.sys.IoKind.message(kind)}" },
+    }
+}
+
+
+pub fn ascii_upper(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'a' && c <= 'z' {
+            b.push_byte(c - 'a' + 'A')
+        } else {
+            b.push_byte(c)
+        }
+    }
+    let t = b.to_str() ?? ""
+    t.clone()
+}
+
+pub fn sanitize_comment_token(s: str) -> str {
+    if s == "" || s.len() > 16 {
+        return ""
+    }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !ok {
+            return ""
+        }
+    }
+    s.clone()
+}
+
+pub fn normalize_dot_segments(p: str) -> str {
+    let abs = p.starts_with("/")
+    let trailing = p.ends_with("/")
+    let stack: Vec<str> = []
+    for seg in p.split("/") {
+        if seg == "" || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if stack.len() > 0 {
+                stack.truncate(stack.len() - 1)
+            }
+            continue
+        }
+        stack.push(seg.clone())
+    }
+    let joined = std.text.join(stack, "/")
+    let out = if abs { "/${joined}" } else { joined }
+    if trailing && out != "" && out != "/" && !out.ends_with("/") {
+        return "${out}/"
+    }
+    if out == "" {
+        if abs {
+            return "/"
+        }
+        return "."
+    }
+    out
+}
+
+pub fn resolve_redirect(base: str, loc: str) -> str {
+    let llow = ascii_lower(loc.clone())
+    if llow.starts_with("http://") || llow.starts_with("https://") {
+        return loc.clone()
+    }
+    let bp = parse_url(base)
+    match bp {
+        .None => loc.clone(),
+        .Some(p) => {
+            let origin = "${p.scheme}://${p.authority}"
+            if loc.starts_with("//") {
+                return "${p.scheme}:${loc}"
+            }
+            if loc.starts_with("?") || loc.starts_with("#") {
+                return "${origin}${p.path}${loc}"
+            }
+            let cut: Option<u64> = match find_byte_from(loc, '?', 0) {
+                .Some(q) => match find_byte_from(loc, '#', 0) {
+                    .Some(h) => .Some(if h < q { h } else { q }),
+                    .None => .Some(q),
+                },
+                .None => find_byte_from(loc, '#', 0),
+            }
+            let ref_path = match cut {
+                .Some(c) => loc[0..c].clone(),
+                .None => loc.clone(),
+            }
+            let suffix = match cut {
+                .Some(c) => loc[c..].clone(),
+                .None => "".clone(),
+            }
+            if ref_path == "" {
+                return "${origin}${p.path}${suffix}"
+            }
+            let merged = if ref_path.starts_with("/") {
+                ref_path.clone()
+            } else {
+                let dir = if p.path.ends_with("/") {
+                    p.path.clone()
+                } else {
+                    path_dir(p.path.clone())
+                }
+                if dir == "." {
+                    "/${ref_path}"
+                } else {
+                    "${dir}/${ref_path}"
+                }
+            }
+            "${origin}${normalize_dot_segments(merged)}${suffix}"
+        },
+    }
+}
+
+pub fn atomic_write_durable(path: str, bytes: [u8], mode: u32) -> () needs { std.sys.Fs, std.os.Libc } fails { AppError } {
+    let f = std.sys.AtomicFile.create(path, mode) catch {
+        std.sys.IoError { kind, .. } => fail AppError { msg: "create temp for $path: ${std.sys.IoKind.message(kind)}" },
+    }
+    let raw_fd = std.os.BorrowedFd.raw_fd(std.sys.AtomicFile.borrow_fd(f))
+    let cr: Result<(), std.os.Errno> = try std.os.fchmod(raw_fd, mode)
+    match cr {
+        .Err(e) => {
+            std.sys.AtomicFile.abort(move f)
+            fail AppError { msg: "chmod temp for $path: ${std.os.Errno.message(e)}" }
+        },
+        .Ok(_) => (),
+    }
+    try {
+        std.sys.AtomicFile.write_all(f, bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.AtomicFile.abort(move f)
+            fail AppError { msg: "write $path: ${std.sys.IoKind.message(kind)}" }
+        },
+    }
+    std.sys.AtomicFile.commit_durable(move f, .Stable) catch {
+        std.sys.IoError { kind, .. } => fail AppError { msg: "commit $path: ${std.sys.IoKind.message(kind)}" },
+    }
+}
+
+pub fn write_exclusive_durable(path: str, bytes: [u8], mode: u32) -> () needs { std.os.Libc } fails { AppError } {
+    let fd = std.os.open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, mode) catch {
+        e => fail AppError { msg: "create $path failed: ${std.os.Errno.message(e)}" },
+    }
+    let wr: Result<(), std.os.Errno> = try std.os.write_all(fd, bytes)
+    match wr {
+        .Err(e) => {
+            let _cl: Result<(), std.os.Errno> = try std.os.close(move fd)
+            fail AppError { msg: "write $path failed: ${std.os.Errno.message(e)}" }
+        },
+        .Ok(_) => (),
+    }
+    let sr: Result<(), std.os.Errno> = try std.os.sync(fd)
+    match sr {
+        .Err(e) => {
+            let _cl: Result<(), std.os.Errno> = try std.os.close(move fd)
+            fail AppError { msg: "sync $path failed: ${std.os.Errno.message(e)}" }
+        },
+        .Ok(_) => (),
+    }
+    let cl: Result<(), std.os.Errno> = try std.os.close(move fd)
+    match cl {
+        .Err(e) => fail AppError { msg: "close $path failed: ${std.os.Errno.message(e)}" },
+        .Ok(_) => (),
+    }
+}
+
+pub fn backup_stamp() -> str needs { std.sys.Clock } {
+    let ts = std.time.Timestamp { ns: now_ns() }
+    let dt_res: Result<std.time.DateTime, std.sys.IoError> = try std.time.local(ts)
+    let dt = match dt_res {
+        .Ok(d) => d,
+        .Err(_) => std.time.utc(ts),
+    }
+    std.time.format_civil(dt, "%Y%m%d-%H%M%S")
+}
+
+pub fn exit_is_code(exit: std.sys.Exit, code: u8) -> bool {
+    match exit {
+        .Code { code: c } => c == code,
+        _ => false,
+    }
+}
+
+pub fn exit_is_success(exit: std.sys.Exit) -> bool {
+    exit_is_code(exit, 0)
+}
+
+pub fn exit_code_num(exit: std.sys.Exit) -> u8 {
+    match exit {
+        .Code { code } => code,
+        .Signal { number } => 128 + number,
+        .Unknown => 255,
+    }
+}
+
+pub fn fs_lstat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(path)
+    match r {
+        .Ok(st) => .Some(st),
+        .Err(_) => .None,
+    }
+}
+
+pub fn fs_stat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    match r {
+        .Ok(st) => .Some(st),
+        .Err(_) => .None,
+    }
+}
+
+pub fn fs_lstat_checked(path: str) -> Result<Option<std.sys.Stat>, AppError> needs { std.sys.Fs } {
+    let r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(path)
+    match r {
+        .Ok(st) => .Ok(.Some(st)),
+        .Err(std.sys.IoError { kind, .. }) => {
+            if kind == std.sys.IoKind.NotFound {
+                .Ok(.None)
+            } else {
+                .Err(AppError { msg: "stat $path: ${std.sys.IoKind.message(kind)}" })
+            }
+        },
+    }
+}
+
+priv fn fs_read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { AppError } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail AppError { msg: "read $path: ${std.sys.IoKind.message(kind)}" },
+    }
+}
+
+pub fn expand_repo_url(server_template: str, repo: str, arch: str) -> str {
+    let s = std.text.replace(server_template, r"$repo", repo)
+    let s2 = std.text.replace(s, r"$arch", arch)
+    trim_right_slash(s2)
+}
+
+pub fn user_cache_base() -> str needs { std.sys.Env } fails { AppError } {
+    let xdg = std.sys.Env.var("XDG_CACHE_HOME")
+    if xdg is .Some(v) {
+        if v != "" {
+            if !v.starts_with("/") {
+                fail AppError { msg: "resolve user cache dir: path in $$XDG_CACHE_HOME is relative" }
+            }
+            return v.clone()
+        }
+    }
+    let home = std.sys.Env.var("HOME")
+    if home is .Some(h) {
+        if h != "" {
+            return "${h}/.cache"
+        }
+    }
+    fail AppError { msg: "resolve user cache dir: neither $$XDG_CACHE_HOME nor $$HOME are defined" }
+}

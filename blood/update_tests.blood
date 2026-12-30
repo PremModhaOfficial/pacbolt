@@ -1,0 +1,23 @@
+namespace pacbolt
+
+test "parse upgrade plan file urls and sanitization" {
+    provide { std.sys.Host } {
+        let pc = PacmanConfig {
+            path: "", parallel_downloads: 1, has_parallel_downloads: false,
+            disable_download_timeout: false, color: false, verbose_pkg_lists: false,
+            download_user: "", cache_dir: "", cache_dirs: [],
+            repos: [
+                Repo { name: "core", servers: [], includes: ["/etc/pacman.d/mirrorlist"] },
+                Repo { name: "whiteboard", servers: [r"https://install.dev.fast/repos/arch/$arch"], includes: [] },
+            ],
+        }
+        let default_mirrors: Vec<str> = [r"https://m1.example/$repo/os/$arch"]
+        let out = ":: Some header\ncore|linux|6.12.1-1|0|file:///var/cache/pacman/pkg/linux-6.12.1-1-x86_64.pkg.tar.zst\nwhiteboard|wb-app|1.2.3-1|5000000|https://install.dev.fast/repos/arch/x86_64/wb-app-1.2.3-1-x86_64.pkg.tar.zst?sig=abc\ncore|evil|1.0-1|10|https://m1.example/.."
+        let plan = parse_upgrade_plan(out, pc, default_mirrors, "x86_64", 10, true)
+        assert plan.cached_count == 1
+        assert plan.tasks.len() == 1
+        assert plan.tasks[0].file_name == "wb-app-1.2.3-1-x86_64.pkg.tar.zst"
+        assert plan.tasks[0].expected_size == 5000000
+        assert plan.tasks[0].mirrors.len() == 1
+    }
+}
