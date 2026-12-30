@@ -20,11 +20,11 @@
 ### 20-Second Launch Film
 
 <p align="center">
-  <a href="https://github.com/PremModhaOfficial/pacbolt/raw/main/docs/assets/brag.mp4">
+  <a href="https://premmodhaofficial.github.io/pacbolt/#launch-video">
     <img src="docs/assets/brag.jpg" alt="Watch the 20s pacbolt launch film" width="85%" />
   </a>
   <br />
-  <em>Click the poster to watch <a href="https://github.com/PremModhaOfficial/pacbolt/raw/main/docs/assets/brag.mp4"><code>brag.mp4</code></a> (1920×1080 @ 30fps, built with HyperFrames) — or play it inline on the <a href="https://premmodhaofficial.github.io/pacbolt/">launch page</a>.</em>
+  <em>Click the poster to watch inline on the <a href="https://premmodhaofficial.github.io/pacbolt/#launch-video">launch page</a> (WebM VP9 + H.264 MP4, 1920×1080 @ 30fps), or download <a href="https://github.com/PremModhaOfficial/pacbolt/raw/main/docs/assets/brag.mp4"><code>brag.mp4</code></a> / <a href="https://github.com/PremModhaOfficial/pacbolt/raw/main/docs/assets/brag.webm"><code>brag.webm</code></a>.</em>
 </p>
 
 ---
