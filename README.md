@@ -1,60 +1,119 @@
-# pacbolt
+<p align="center">
+  <img src="docs/assets/hero-banner.jpg" alt="pacbolt — Fast, Safe Arch Linux Updates" width="100%" />
+</p>
 
-Fast Arch Linux **unified pacman + AUR** updater, mirror benchmarker, diagnostic tool, and tuner — built in pure Go (zero external dependencies).
+<p align="center">
+  <a href="https://premmodhaofficial.github.io/pacbolt/"><strong>Read the Engineering Launch Post &amp; Interactive Demo →</strong></a>
+</p>
 
-`pacbolt` keeps **100% of pacman's dependency resolution, PGP verification, conflict checks, hooks, and atomic installation** intact, while speeding up both official repos **and** AUR:
+<p align="center">
+  <img src="https://img.shields.io/badge/Arch_Linux-pacman_%2B_AUR-38bdf8?style=flat-square&logo=archlinux&logoColor=white" alt="Arch Linux" />
+  <img src="https://img.shields.io/badge/Rust_Winner-2.09_MiB_%7C_5.5_MiB_RSS-fb923c?style=flat-square&logo=rust&logoColor=white" alt="Rust Winner" />
+  <img src="https://img.shields.io/badge/Real_Arch_E2E-9%2F9_%C3%973_PASS-34d399?style=flat-square" alt="9/9 x3 E2E" />
+  <img src="https://img.shields.io/badge/Partial_Upgrades-Zero_(Invariant_1)-059669?style=flat-square" alt="Zero Partial Upgrades" />
+</p>
 
-1. **Diagnoses pacman + AUR bottlenecks (`pacbolt diagnose`)**
-   - Parses `/var/log/pacman.log` into DB sync, download/wait, install, and ALPM hook timings.
-   - Audits `/etc/pacman.conf`, `/etc/pacman.d/mirrorlist`, `/etc/xdg/reflector/reflector.conf`, `reflector.timer`, `/etc/makepkg.conf` (`MAKEFLAGS`, `BUILDDIR`, `PKGEXT`, `OPTIONS=(debug lto)`, `ccache`), and kernel presets/hooks.
-   - Checks foreign packages via AUR RPC v5 for prebuilt `-bin` alternatives (`paru` → `paru-bin`, `yay` → `yay-bin`, etc.).
-2. **Benchmarks real mirror throughput (`pacbolt mirrors`)**
-   - Queries official Arch mirror status, filters synced mirrors, and concurrently probes real download speed (MiB/s) and TTFB latency.
-   - Supports atomic writes with timestamped backups (`--apply`).
-3. **Unified concurrent pacman + AUR updates (`pacbolt update`)**
-   - Downloads official pacman packages across multiple mirrors in parallel (work-stealing pool, live EWMA mirror scoring, circuit-breaking, stall timeout, `Range` resume, byte-size check, `.sig` prefetching).
-   - **Concurrently** checks AUR RPC v5 and shallow-clones outdated AUR PKGBUILDs while pacman downloads run.
-   - Prefetches AUR sources in parallel, respects topological AUR dependency layers, builds with `PKGEXT='.pkg.tar'`, and installs all built AUR packages in a **single batched `pacman -U` transaction** (avoiding repeated snap-pac/icon/desktop hooks).
-4. **Standalone AUR tool (`pacbolt aur`)**
-   - Fast batched update checker, parallel PKGBUILD/source prefetch, batched installer, and `--bin-alts` scanner to swap slow source builds for prebuilt `-bin` packages.
-5. **Tunes pacman + makepkg + reflector safely (`pacbolt tune`)**
-   - Previews minimal diffs by default; writes timestamped `.bak` backups before applying with `--apply`.
-   - Sets `ParallelDownloads = 10`, `MAKEFLAGS="-j$(nproc)"`, `PKGEXT='.pkg.tar'`, `OPTIONS=(... !debug ...)`, optional `BUILDDIR=/tmp/makepkg` (`--with-tmpfs`), optional `!lto` (`--disable-lto`), enables `ccache` when installed, and switches `reflector.conf` to `--sort rate` with regional countries.
+---
 
-## Build & Install
+**`pacbolt`** is a single native CLI that makes Arch Linux **`pacman` + AUR** updates dramatically faster — while keeping **100% of `pacman`'s dependency resolution, PGP signature verification, conflict checks, ALPM hooks, and atomic transactions** intact.
 
-```bash
-go build -o pacbolt .
-sudo install -m 0755 pacbolt /usr/local/bin/pacbolt
-```
+### 20-Second Launch Film
+
+<p align="center">
+  <a href="https://github.com/PremModhaOfficial/pacbolt/raw/main/docs/assets/brag.mp4">
+    <img src="docs/assets/brag.jpg" alt="Watch the 20s pacbolt launch film" width="85%" />
+  </a>
+  <br />
+  <em>Click the poster to watch <a href="https://github.com/PremModhaOfficial/pacbolt/raw/main/docs/assets/brag.mp4"><code>brag.mp4</code></a> (1920×1080 @ 30fps, built with HyperFrames) — or play it inline on the <a href="https://premmodhaofficial.github.io/pacbolt/">launch page</a>.</em>
+</p>
+
+---
+
+## Core Capabilities
+
+| Command | What it does |
+| --- | --- |
+| **`pacbolt diagnose`** | Concurrently audits `pacman.conf`, `makepkg.conf.d`, `reflector.conf`, `/tmp` tmpfs headroom, `-debug` bloat, `-bin` AUR swap opportunities, and `/var/log/pacman.log` sync/hook timings — sorted `CRITICAL → OK`. |
+| **`pacbolt mirrors`** | 2-stage geo-diverse benchmarker (fast TTFB screen → low-concurrency throughput race). Rejects HTTP `503`, HTML captive portals, and HTTPS downgrades; writes `/etc/pacman.d/mirrorlist` atomically with `fsync` + timestamped backup (`--apply`). |
+| **`pacbolt update`** | Syncs into an isolated `0700` temp DB (preserving exact `mtime`), prefetches official packages in parallel across your fastest mirrors (EWMA + `1/(1+inflight)` scheduler, HTTP `206` resume, stall watchdog, circuit breakers, pipelined `.sig`), overlaps AUR RPC v5 checks, and hands off to atomic `sudo pacman -Syu --needed`. |
+| **`pacbolt aur`** | Batched AUR RPC v5 queries, pure ALPM `vercmp`, virtual `Provides` DAG layering, parallel layer builds with remainder-distributed `MAKEFLAGS`, split-package precision (never installs unwanted sub-packages), `--bin-alts` scanner, and `--devel` VCS tracking. |
+| **`pacbolt tune`** | Dry-run unified diffs by default. With `--apply`, runs transactional 2-phase preflight/stage/validate/rollback across `pacman.conf` (`pacman-conf`), `/etc/makepkg.conf.d/99-pacbolt.conf` (`bash -n`), and token-preserving `reflector.conf` patching. |
+
+---
+
+## Safety by Construction
+
+1. **Zero Partial Upgrades:** Prefetch syncs only into an isolated temp DB. `/var/lib/pacman/sync` remains byte-identical until real `sudo pacman -Syu` commits atomically.
+2. **Mandatory Untrusted Code Review:** Displays the full ANSI-sanitized `PKGBUILD`, `*.install`, and tracked files and aborts cleanly on EOF unless explicitly approved.
+3. **Live `sudo -k` Ticket Invalidation:** Invalidates cached `sudo` credentials before every `makepkg` invocation so untrusted `prepare()`/`build()` hooks cannot hijack a warm root ticket.
+4. **Hardened Cache & Atomic Writes:** Enforces `O_NOFOLLOW`, regular-file & UID ownership checks on cached packages, strict HTTP `206 Content-Range` validation, and symlink-safe atomic backups.
+
+---
+
+## Language Race: Go vs. Blood vs. Rust (Real Arch Linux E2E)
+
+We implemented the same `pacbolt` spec (`DESIGN.md`) in **Rust** (`rust/`), **Blood** (`blood/`), and **Go** (repo root), and benchmarked all three against our Go `v0.4.0` baseline inside real `archlinux:base-devel` containers using our neutral Kiri/Docker harness ([`e2e/run.sh`](e2e/run.sh)) across **3 rotated rounds (12 isolated containers, 4 CPUs each)** covering 9 real E2E tests (`T1`–`T9`, including GPG-signed repos, 503/captive-portal failover, live `sudo -k` canary, 2-layer AUR dep ordering, and split-package precision):
+
+| Implementation | Real Arch E2E (3r) | Binary Size | Diagnose Peak RSS | Prefetch `T4` | Atomic Install `T6` | 2-Layer AUR `T8` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| **Rust (`rust/`)** 🏆 | **9/9 ×3** | **2.09 MiB** | **5,664 KiB** | 296 ms | **664 ms** | 13,230 ms |
+| **Blood (`blood/`)** | **9/9 ×3** | 3.01 MiB | 14,980 KiB | 294 ms | 804 ms | **12,145 ms** |
+| **Go (tuned)** | **9/9 ×3** | 10.82 MiB | 14,432 KiB | 294 ms | 720 ms | 15,097 ms |
+| **Go baseline (`v0.4.0`)** | **9/9 ×3** | 10.66 MiB | 14,808 KiB | **288 ms** | 696 ms | 15,252 ms |
+
+*On a real Arch Linux host with broken default `reflector` mirrors (`0.61 MiB/s`, `1079ms` TTFB), `pacbolt mirrors` found `5.46 MiB/s` at `56ms` TTFB (**9× throughput, 19× lower latency**).*
+
+---
 
 ## Quickstart
+
+### Install the Winning Rust Binary (`rust/`, 2.09 MiB)
+
+```bash
+git clone https://github.com/PremModhaOfficial/pacbolt.git
+cd pacbolt/rust
+cargo build --release
+install -m 0755 target/release/pacbolt ~/.local/bin/pacbolt
+# Or system-wide so `sudo pacbolt` works directly:
+sudo install -m 0755 target/release/pacbolt /usr/local/bin/pacbolt
+```
+
+*(Pure-Go zero-dependency alternative from repo root: `go build -o pacbolt .`)*
+
+### First-Run Workflow
 
 ```bash
 # 1. Inspect both pacman & AUR bottlenecks (read-only)
 pacbolt diagnose
 
-# 2. Benchmark and apply fast regional mirrors
-pacbolt mirrors --country IN,SG,JP --top 15
-sudo pacbolt mirrors --country IN,SG,JP --top 15 --apply
+# 2. Benchmark & atomically update /etc/pacman.d/mirrorlist (keeps backup)
+sudo pacbolt mirrors --top 10 --apply
 
-# 3. Preview & apply pacman + makepkg (AUR) + reflector optimizations
+# 3. Preview, then apply safe pacman + makepkg.conf.d + reflector tuning
 pacbolt tune
 sudo pacbolt tune --apply
 
-# 4. Run a unified pacman + AUR update
+# 4. Run full accelerated official + AUR update
 pacbolt update
-pacbolt update --dry-run      # preview both pacman + AUR
-pacbolt update --pacman-only  # official repos only
-pacbolt update --aur-only     # AUR only
-pacbolt update --aur-helper   # delegate AUR step to paru/yay
 
 # 5. Find slow source AUR packages with prebuilt -bin replacements
 pacbolt aur --bin-alts
 ```
 
-## Tests
+---
+
+## Reproducing the Real Arch Linux E2E Suite
+
+Requires Docker or [Kiri](https://github.com/libracoder/kiri):
 
 ```bash
-go test -v ./...
+./e2e/run.sh --rebuild ./rust/target/release/pacbolt rust
+# Head-to-head rotated 3-round comparison:
+./e2e/run.sh --rounds 3 --compare rust=./rust/target/release/pacbolt go=./pacbolt
 ```
+
+---
+
+## Credits
+
+See [docs/assets/CREDITS.md](docs/assets/CREDITS.md) for launch video music (CC BY 4.0) and SFX (CC0) attributions.

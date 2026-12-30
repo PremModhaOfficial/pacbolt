@@ -13,3 +13,33 @@ test "parse pacman log" {
     assert sum.slowest_hooks.len() > 0
     assert sum.slowest_hooks[0].name == "90-mkinitcpio-install.hook"
 }
+
+test "parse pacman log edge cases" {
+    let noop = "[2026-12-22T09:00:00+0530] [PACMAN] Running 'pacman -Syu'\n[2026-12-22T09:00:00+0530] [PACMAN] synchronizing package lists\n[2026-12-22T09:00:02+0530] [PACMAN] starting full system upgrade\n[2026-12-22T09:00:03+0530] [PACMAN] Running 'pacman -Q'\n"
+    let s1 = parse_pacman_log_content(noop)
+    assert s1.total_upgrades == 0
+    let inc = "[2026-12-22T09:00:00+0530] [PACMAN] starting full system upgrade\n[2026-12-22T09:00:05+0530] [ALPM] running 'pre.hook'...\n[2026-12-22T09:00:09+0530] [PACMAN] Running 'pacman -Q'\n"
+    let s2 = parse_pacman_log_content(inc)
+    assert s2.total_upgrades == 1
+    let ev = s2.recent_upgrades[0]
+    assert !ev.completed && ev.wait_ns == 5_000_000_000
+    assert parse_pacman_log_content("not a log line\n").total_upgrades == 0
+    assert parse_pacman_log_content("[2026-12-22T09:00:00+0530] [PACMAN] hello\n").total_upgrades == 0
+}
+
+test "diagnose file readers" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("diagfiles")?
+        defer std.test.TempDir.close_quiet(move t)
+        let memInfo = t.join("meminfo")?
+        std.sys.write_text(memInfo, "MemFree: 5 kB\nMemTotal: 2048 kB\n")?
+        assert read_mem_total_bytes(memInfo) == 2048 * 1024
+        let hooksDir = t.join("hooks")?
+        std.sys.Fs.make_dir_all(hooksDir)?
+        std.sys.write_text("${hooksDir}/b.hook", "")?
+        std.sys.write_text("${hooksDir}/a.hook", "")?
+        std.sys.Fs.make_dir_all("${hooksDir}/c.hook")?
+        let names = list_dir_files(hooksDir)
+        assert names.len() == 2 && names[0] == "a.hook" && names[1] == "b.hook"
+    }
+}

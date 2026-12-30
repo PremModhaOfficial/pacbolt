@@ -1,0 +1,1496 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::config::expand_repo_url;
+use crate::net::{
+    header_str, io_error_is_timeout, read_limited, status_u16, HttpClient, RequestOptions,
+};
+use crate::util::{
+    clean_path, create_dir_all_mode, create_temp_file, euid, fix_duration_round_secs, fsync_dir,
+    io_err_string, join_paths, path_dir,
+};
+
+const MAX_UNBOUNDED_PKG_BYTES: i64 = 8 << 30;
+const MAX_SIG_BYTES: u64 = 64 << 10;
+const WORKER_BUF_SIZE: usize = 128 << 10;
+const MIN_DRIP_BYTES_PER_SEC: f64 = 32.0 * 1024.0;
+
+#[derive(Clone, Debug, Default)]
+pub struct Task {
+    pub repo: String,
+    pub arch: String,
+    pub file_name: String,
+    pub expected_size: i64,
+    pub primary_url: String,
+    pub mirrors: Vec<String>,
+    pub download_sig: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Progress {
+    pub done_packages: usize,
+    pub total_packages: usize,
+    pub skipped_cached: usize,
+    pub failed: usize,
+    pub bytes_done: i64,
+    pub bytes_total: i64,
+    pub speed_mbs: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MirrorStat {
+    pub url: String,
+    pub downloads: usize,
+    pub failures: usize,
+    pub bytes: i64,
+    pub ewma_speed: f64,
+    pub cooldown: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct TaskError {
+    pub task: Task,
+    pub err: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BatchResult {
+    pub downloaded: usize,
+    pub skipped: usize,
+    pub failed: Vec<TaskError>,
+    pub bytes: i64,
+    pub elapsed_ns: i64,
+    pub mirrors: Vec<MirrorStat>,
+}
+
+#[derive(Default)]
+pub struct Options {
+    pub cache_dir: String,
+    pub extra_cache_dirs: Vec<String>,
+    pub concurrency: i64,
+    pub max_retries: i64,
+    pub stall_timeout_ns: i64,
+    pub user_agent: String,
+    pub on_progress: Option<Arc<dyn Fn(Progress) + Send + Sync>>,
+}
+
+#[derive(Clone, Debug)]
+struct CandidatePair {
+    mirror_key: String,
+    full_url: String,
+}
+
+#[derive(Default)]
+struct MirrorEntry {
+    ewma_bytes_sec: f64,
+    downloads: usize,
+    failures: usize,
+    consec_fails: usize,
+    inflight: usize,
+    total_bytes: i64,
+    cooldown_at: Option<Instant>,
+}
+
+#[derive(Default)]
+struct PoolState {
+    entries: HashMap<String, MirrorEntry>,
+    order: Vec<String>,
+}
+
+struct MirrorPool {
+    state: Mutex<PoolState>,
+}
+
+impl MirrorPool {
+    fn new() -> Self {
+        MirrorPool {
+            state: Mutex::new(PoolState::default()),
+        }
+    }
+
+    fn ensure(&self, candidates: &[CandidatePair]) {
+        let mut st = self.state.lock().unwrap();
+        for c in candidates {
+            if !st.entries.contains_key(&c.mirror_key) {
+                st.entries
+                    .insert(c.mirror_key.clone(), MirrorEntry::default());
+                st.order.push(c.mirror_key.clone());
+            }
+        }
+    }
+
+    fn pick(&self, candidates: &[CandidatePair], tried: &HashSet<String>) -> Option<CandidatePair> {
+        let mut st = self.state.lock().unwrap();
+        let now = Instant::now();
+        let mut best: Option<CandidatePair> = None;
+        let mut best_score = -1.0f64;
+        let mut fallback: Option<CandidatePair> = None;
+
+        for (idx, c) in candidates.iter().enumerate() {
+            if tried.contains(&c.full_url) {
+                continue;
+            }
+            if fallback.is_none() {
+                fallback = Some(c.clone());
+            }
+            if !st.entries.contains_key(&c.mirror_key) {
+                st.entries
+                    .insert(c.mirror_key.clone(), MirrorEntry::default());
+                st.order.push(c.mirror_key.clone());
+            }
+            let skip = matches!(
+                st.entries.get(&c.mirror_key).unwrap().cooldown_at,
+                Some(t) if now < t
+            );
+            if skip {
+                continue;
+            }
+            let e = st.entries.get(&c.mirror_key).unwrap();
+            let base_score = if e.ewma_bytes_sec > 0.0 {
+                e.ewma_bytes_sec
+            } else {
+                (10_000_000.0 - idx as f64 * 150_000.0).max(1_000_000.0)
+            };
+            let effective = base_score / (1.0 + e.inflight as f64);
+            if best.is_none() || effective > best_score {
+                best_score = effective;
+                best = Some(c.clone());
+            }
+        }
+        if let Some(b) = best {
+            if let Some(e) = st.entries.get_mut(&b.mirror_key) {
+                e.inflight += 1;
+            }
+            return Some(b);
+        }
+        if let Some(f) = fallback {
+            if let Some(e) = st.entries.get_mut(&f.mirror_key) {
+                e.inflight += 1;
+            }
+            return Some(f);
+        }
+        None
+    }
+
+    fn record_success(&self, mirror_key: &str, bytes: i64, dur: Duration) {
+        let mut st = self.state.lock().unwrap();
+        let e = match st.entries.get_mut(mirror_key) {
+            Some(e) => e,
+            None => return,
+        };
+        if e.inflight > 0 {
+            e.inflight -= 1;
+        }
+        e.downloads += 1;
+        e.total_bytes += bytes;
+        e.consec_fails = 0;
+        e.cooldown_at = None;
+        let secs = dur.as_secs_f64();
+        if secs > 0.0 && bytes > 0 {
+            let sample = bytes as f64 / secs;
+            if e.ewma_bytes_sec == 0.0 {
+                e.ewma_bytes_sec = sample;
+            } else {
+                e.ewma_bytes_sec = e.ewma_bytes_sec * 0.6 + sample * 0.4;
+            }
+        }
+    }
+
+    fn record_failure(&self, mirror_key: &str) {
+        let mut st = self.state.lock().unwrap();
+        let e = match st.entries.get_mut(mirror_key) {
+            Some(e) => e,
+            None => return,
+        };
+        if e.inflight > 0 {
+            e.inflight -= 1;
+        }
+        e.failures += 1;
+        e.consec_fails += 1;
+        e.ewma_bytes_sec *= 0.35;
+        if e.consec_fails >= 2 {
+            let cooldown_secs = (e.consec_fails as u64 * 15).min(120);
+            e.cooldown_at = Some(Instant::now() + Duration::from_secs(cooldown_secs));
+        }
+    }
+
+    fn stats(&self) -> Vec<MirrorStat> {
+        let st = self.state.lock().unwrap();
+        let now = Instant::now();
+        let mut out: Vec<MirrorStat> = Vec::new();
+        for k in &st.order {
+            if let Some(e) = st.entries.get(k) {
+                if e.downloads == 0 && e.failures == 0 {
+                    continue;
+                }
+                out.push(MirrorStat {
+                    url: k.clone(),
+                    downloads: e.downloads,
+                    failures: e.failures,
+                    bytes: e.total_bytes,
+                    ewma_speed: e.ewma_bytes_sec,
+                    cooldown: matches!(e.cooldown_at, Some(t) if now < t),
+                });
+            }
+        }
+        drop(st);
+        out.sort_by(|a, b| {
+            if a.bytes != b.bytes {
+                b.bytes.cmp(&a.bytes)
+            } else {
+                b.downloads.cmp(&a.downloads)
+            }
+        });
+        out
+    }
+}
+
+fn mirror_origin(raw_url: &str) -> String {
+    match crate::net::parse_url(raw_url) {
+        Ok(u) if !u.host.is_empty() => {
+            format!(
+                "{}://{}",
+                u.scheme.to_ascii_lowercase(),
+                u.host_port().to_ascii_lowercase()
+            )
+        }
+        _ => raw_url.to_string(),
+    }
+}
+
+pub fn validate_file_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name == "." || name == ".." {
+        return Err(format!("invalid package filename \"{}\"", name));
+    }
+    if name.contains(['/', '\\', '\0']) {
+        return Err(format!(
+            "package filename \"{}\" contains path separator",
+            name
+        ));
+    }
+    Ok(())
+}
+
+fn build_candidate_pairs(t: &Task) -> Vec<CandidatePair> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<CandidatePair> = Vec::new();
+    let mut add = |u: &str| {
+        let u = u.trim();
+        if u.is_empty() || seen.contains(u) {
+            return;
+        }
+        seen.insert(u.to_string());
+        out.push(CandidatePair {
+            mirror_key: mirror_origin(u),
+            full_url: u.to_string(),
+        });
+    };
+    for m in &t.mirrors {
+        let base = expand_repo_url(m, &t.repo, &t.arch);
+        add(&format!("{}/{}", base, t.file_name));
+    }
+    add(&t.primary_url);
+    out
+}
+
+fn find_cached_file(
+    primary_dir: &str,
+    extra_dirs: &[String],
+    file_name: &str,
+    expected_size: i64,
+) -> Option<(String, i64)> {
+    let mut dirs: Vec<&str> = Vec::with_capacity(1 + extra_dirs.len());
+    dirs.push(primary_dir);
+    for d in extra_dirs {
+        dirs.push(d);
+    }
+    for dir in dirs {
+        if dir.is_empty() {
+            continue;
+        }
+        let p = join_paths(&[dir, file_name]);
+        if let Ok(meta) = fs::symlink_metadata(&p) {
+            if meta.is_file() {
+                let sz = meta.len() as i64;
+                if expected_size <= 0 || sz == expected_size {
+                    return Some((p, sz));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn file_exists_non_empty(path: &str) -> bool {
+    match fs::metadata(path) {
+        Ok(m) => !m.is_dir() && m.len() > 0,
+        Err(_) => false,
+    }
+}
+
+fn prioritize_candidate(cands: &[CandidatePair], first: &CandidatePair) -> Vec<CandidatePair> {
+    let mut out = Vec::with_capacity(cands.len());
+    if !first.full_url.is_empty() {
+        out.push(first.clone());
+    }
+    for c in cands {
+        if c.full_url != first.full_url {
+            out.push(c.clone());
+        }
+    }
+    out
+}
+
+struct ProgressTracker<'a> {
+    tracked: i64,
+    on_bytes: &'a dyn Fn(i64, i64),
+}
+
+impl<'a> ProgressTracker<'a> {
+    fn new(on_bytes: &'a dyn Fn(i64, i64)) -> Self {
+        ProgressTracker {
+            tracked: 0,
+            on_bytes,
+        }
+    }
+
+    fn add(&mut self, net_delta: i64, prog_delta: i64) {
+        self.tracked += prog_delta;
+        (self.on_bytes)(net_delta, prog_delta);
+    }
+
+    fn reset_partial(&mut self) {
+        if self.tracked > 0 {
+            let d = -self.tracked;
+            self.tracked = 0;
+            (self.on_bytes)(0, d);
+        }
+    }
+}
+
+fn open_safe_part_file(path: &str, append: bool, create_trunc: bool) -> Result<File, String> {
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    if append {
+        opts.append(true).create(false).truncate(false);
+    } else if create_trunc {
+        opts.create(true).truncate(true);
+    } else {
+        opts.write(true);
+    }
+    opts.custom_flags(libc::O_NOFOLLOW).mode(0o644);
+    let f = opts
+        .open(path)
+        .map_err(|e| format!("open partial {}: {}", path, io_err_string(&e)))?;
+    let meta = f.metadata().map_err(|e| io_err_string(&e))?;
+    if !meta.is_file() {
+        return Err(format!("refusing non-regular file {}", path));
+    }
+    if meta.uid() != euid() {
+        return Err(format!(
+            "refusing partial file {} not owned by current user",
+            path
+        ));
+    }
+    Ok(f)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_task(
+    cancel: &crate::util::Cancel,
+    client: &HttpClient,
+    pool: &MirrorPool,
+    pt: &PreparedTask,
+    dst: &str,
+    opts: &Options,
+    buf: &mut [u8],
+    on_bytes: &dyn Fn(i64, i64),
+) -> Result<CandidatePair, String> {
+    let t = &pt.task;
+    let candidates = &pt.candidates;
+    if candidates.is_empty() {
+        return Err(format!("no download URLs for {}", t.file_name));
+    }
+    let part_path = format!("{}.pacbolt.part", dst);
+    let mut tracker = ProgressTracker::new(on_bytes);
+    if let Ok(info) = fs::symlink_metadata(&part_path) {
+        if info.is_file() {
+            let sz = info.len() as i64;
+            if t.expected_size > 0 && sz > t.expected_size {
+                let _ = fs::remove_file(&part_path);
+            } else if sz > 0 {
+                tracker.add(0, sz);
+            }
+        } else {
+            return Err(format!("refusing non-regular partial file {}", part_path));
+        }
+    }
+
+    let max_attempts: i64 = if opts.max_retries > 0 {
+        opts.max_retries
+    } else {
+        let n = candidates.len() as i64;
+        n.clamp(3, 64)
+    };
+    let stall = Duration::from_nanos(opts.stall_timeout_ns.max(1) as u64);
+    let mut tried: HashSet<String> = HashSet::new();
+    let mut last_err: Option<String> = None;
+
+    for _attempt in 0..max_attempts {
+        if cancel.is_cancelled() {
+            let _ = fs::remove_file(&part_path);
+            return Err("context canceled".to_string());
+        }
+        let cp = match pool.pick(candidates, &tried) {
+            Some(cp) => cp,
+            None => {
+                tried.clear();
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_millis(400) {
+                    if cancel.is_cancelled() {
+                        let _ = fs::remove_file(&part_path);
+                        return Err("context canceled".to_string());
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                match pool.pick(candidates, &tried) {
+                    Some(cp) => cp,
+                    None => break,
+                }
+            }
+        };
+        tried.insert(cp.full_url.clone());
+        let attempt_start = Instant::now();
+        let result = download_file_with_resume(
+            cancel,
+            client,
+            &cp.full_url,
+            &part_path,
+            t.expected_size,
+            stall,
+            &opts.user_agent,
+            buf,
+            &mut tracker,
+        );
+        match result {
+            Ok(delta) => {
+                if t.download_sig {
+                    let _ = fs::remove_file(format!("{}.sig", dst));
+                }
+                if let Err(e) = fs::rename(&part_path, dst) {
+                    pool.record_failure(&cp.mirror_key);
+                    let _ = fs::remove_file(&part_path);
+                    return Err(format!("rename {}: {}", t.file_name, io_err_string(&e)));
+                }
+                pool.record_success(&cp.mirror_key, delta, attempt_start.elapsed());
+                return Ok(cp);
+            }
+            Err(e) => {
+                pool.record_failure(&cp.mirror_key);
+                last_err = Some(format!("{}: {}", cp.full_url, e));
+            }
+        }
+    }
+    let _ = fs::remove_file(&part_path);
+    Err(last_err.unwrap_or_else(|| format!("download failed for {}", t.file_name)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_file_with_resume(
+    cancel: &crate::util::Cancel,
+    client: &HttpClient,
+    raw_url: &str,
+    part_path: &str,
+    expected_size: i64,
+    stall: Duration,
+    user_agent: &str,
+    buf: &mut [u8],
+    tracker: &mut ProgressTracker,
+) -> Result<i64, String> {
+    let mut existing: i64 = 0;
+    if let Ok(info) = fs::symlink_metadata(part_path) {
+        if !info.is_file() {
+            return Err(format!("refusing non-regular file {}", part_path));
+        }
+        existing = info.len() as i64;
+        if expected_size > 0 && existing == expected_size {
+            return Ok(0);
+        }
+        if expected_size > 0 && existing > expected_size {
+            let _ = fs::remove_file(part_path);
+            tracker.reset_partial();
+            existing = 0;
+        }
+    }
+
+    let mut headers: Vec<(&str, &str)> = Vec::new();
+    let range_val;
+    if existing > 0 {
+        range_val = format!("bytes={}-", existing);
+        headers.push(("Range", &range_val));
+    }
+    if user_agent.is_empty() || user_agent == "pacbolt/0.3" {
+        // Agent config already carries the default User-Agent.
+    } else {
+        headers.push(("User-Agent", user_agent));
+    }
+    let req_opts = RequestOptions::stalled(stall);
+    let mut resp = match client.get(raw_url, &headers, &req_opts) {
+        Ok(r) => r,
+        Err(e) => {
+            if e.to_ascii_lowercase().contains("timed out")
+                || e.to_ascii_lowercase().contains("timeout")
+            {
+                return Err(format!(
+                    "timeout waiting for headers ({})",
+                    fix_duration_round_secs(stall)
+                ));
+            }
+            return Err(e);
+        }
+    };
+    let code = status_u16(&resp);
+    let mut reset_now = false;
+    let mut append = false;
+    let mut create_trunc = false;
+    match code {
+        206 => {
+            if existing > 0 {
+                let cr = header_str(&resp, "content-range").unwrap_or_default();
+                let want_prefix = format!("bytes {}-", existing);
+                if !cr.starts_with(&want_prefix) {
+                    let _ = fs::remove_file(part_path);
+                    tracker.reset_partial();
+                    return Err(format!(
+                        "invalid 206 Content-Range \"{}\" (expected \"{}\")",
+                        cr, want_prefix
+                    ));
+                }
+                append = true;
+            } else {
+                create_trunc = true;
+            }
+        }
+        200 => {
+            if existing > 0 {
+                reset_now = true;
+            }
+            create_trunc = true;
+        }
+        416 => {
+            if expected_size > 0 && existing == expected_size {
+                return Ok(0);
+            }
+            let _ = fs::remove_file(part_path);
+            tracker.reset_partial();
+            return Err("HTTP 416 (reset partial)".to_string());
+        }
+        _ => return Err(format!("HTTP {}", code)),
+    }
+    if reset_now {
+        let _ = fs::remove_file(part_path);
+        tracker.reset_partial();
+        existing = 0;
+    }
+    let mut f = open_safe_part_file(part_path, append, create_trunc)?;
+
+    let mut read_cap: i64 = MAX_UNBOUNDED_PKG_BYTES;
+    if expected_size > 0 {
+        read_cap = (expected_size - existing) + 1;
+    }
+    let reset_interval = (stall / 4).max(Duration::from_millis(250));
+    let mut last_reset = Instant::now();
+    let mut window_start = last_reset;
+    let mut window_bytes: i64 = 0;
+    let mut total_read: i64 = 0;
+    let mut written: i64 = 0;
+    let mut read_error: Option<String> = None;
+
+    {
+        let mut reader = resp.body_mut().as_reader();
+        loop {
+            if total_read >= read_cap {
+                break;
+            }
+            let want = (((read_cap - total_read) as usize).min(buf.len())).max(1);
+            match reader.read(&mut buf[..want]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Err(e) = f.write_all(&buf[..n]) {
+                        return Err(io_err_string(&e));
+                    }
+                    let n64 = n as i64;
+                    written += n64;
+                    total_read += n64;
+                    window_bytes += n64;
+                    tracker.add(n64, n64);
+                    let now = Instant::now();
+                    if now.duration_since(last_reset) >= reset_interval {
+                        if cancel.is_cancelled() {
+                            return Err("transfer stalled".to_string());
+                        }
+                        if now.duration_since(window_start) >= stall {
+                            let dur = now.duration_since(window_start).as_secs_f64();
+                            if dur > 0.0 {
+                                let rate = window_bytes as f64 / dur;
+                                if rate < MIN_DRIP_BYTES_PER_SEC {
+                                    return Err(format!(
+                                        "slow mirror ({:.1} KiB/s)",
+                                        rate / 1024.0
+                                    ));
+                                }
+                            }
+                            window_start = now;
+                            window_bytes = 0;
+                        }
+                        last_reset = now;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    if io_error_is_timeout(&e) {
+                        read_error = Some(format!(
+                            "read stalled for {}",
+                            fix_duration_round_secs(stall)
+                        ));
+                    } else {
+                        read_error = Some(e.to_string());
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    if let Err(e) = f.sync_data() {
+        return Err(io_err_string(&e));
+    }
+    drop(f);
+    if let Some(e) = read_error {
+        return Err(e);
+    }
+
+    let total = existing + written;
+    if expected_size > 0 && total != expected_size {
+        let _ = fs::remove_file(part_path);
+        tracker.reset_partial();
+        return Err(format!(
+            "size mismatch: got {}, expected {}",
+            total, expected_size
+        ));
+    }
+    Ok(written)
+}
+
+fn verify_root_cache_dir_safety(dir: &str) -> Result<(), String> {
+    let info = fs::symlink_metadata(dir).map_err(|e| io_err_string(&e))?;
+    if !info.is_dir() {
+        return Err(format!("cache dir {} is not a directory", dir));
+    }
+    if info.mode() & 0o002 != 0 {
+        return Err(format!(
+            "refusing world-writable cache directory {} when running as root",
+            dir
+        ));
+    }
+    if info.uid() != 0 {
+        return Err(format!(
+            "refusing non-root-owned cache directory {} when running as root",
+            dir
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct PreparedTask {
+    task: Task,
+    candidates: Vec<CandidatePair>,
+}
+
+#[derive(Clone)]
+struct SigJob {
+    dst: String,
+    candidates: Vec<CandidatePair>,
+}
+
+struct SigQueue {
+    inner: Mutex<(VecDeque<SigJob>, bool)>,
+    cv: Condvar,
+}
+
+impl SigQueue {
+    fn new() -> Self {
+        SigQueue {
+            inner: Mutex::new((VecDeque::new(), false)),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn push(&self, job: SigJob) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.0.push_back(job);
+        self.cv.notify_one();
+    }
+
+    fn close(&self) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.1 = true;
+        self.cv.notify_all();
+    }
+
+    fn pop(&self) -> Option<SigJob> {
+        let mut guard = self.inner.lock().unwrap();
+        loop {
+            if let Some(job) = guard.0.pop_front() {
+                return Some(job);
+            }
+            if guard.1 {
+                return None;
+            }
+            guard = self.cv.wait(guard).unwrap();
+        }
+    }
+}
+
+fn download_optional_sig_with_failover(
+    cancel: &crate::util::Cancel,
+    client: &HttpClient,
+    candidates: &[CandidatePair],
+    dst: &str,
+    stall: Duration,
+) -> Result<(), String> {
+    if file_exists_non_empty(dst) {
+        return Ok(());
+    }
+    let mut last_err: Option<String> = None;
+    for c in candidates.iter().take(3) {
+        if cancel.is_cancelled() {
+            return Err("context canceled".to_string());
+        }
+        let sig_url = format!("{}.sig", c.full_url);
+        match download_optional_sig(client, &sig_url, dst, stall) {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    match last_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+fn download_optional_sig(
+    client: &HttpClient,
+    sig_url: &str,
+    dst: &str,
+    stall: Duration,
+) -> Result<(), String> {
+    let opts = RequestOptions::total(stall);
+    let mut resp = client
+        .get(sig_url, &[], &opts)
+        .map_err(|e| format!("sig fetch: {}", e))?;
+    let code = status_u16(&resp);
+    if code != 200 {
+        return Err(format!("sig HTTP {}", code));
+    }
+    let (body, _) = {
+        let mut reader = resp.body_mut().as_reader();
+        read_limited(&mut reader, MAX_SIG_BYTES + 1).map_err(|e| e.to_string())?
+    };
+    if body.is_empty() || body.len() as u64 > MAX_SIG_BYTES {
+        return Err(format!("invalid sig size {}", body.len()));
+    }
+    let parent = path_dir(dst);
+    let (mut tmp, tmp_path) = create_temp_file(Path::new(&parent), ".pacbolt-sig-", 0o644)
+        .map_err(|e| io_err_string(&e))?;
+    if let Err(e) = tmp.write_all(&body) {
+        drop(tmp);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(io_err_string(&e));
+    }
+    if let Err(e) = tmp.sync_all() {
+        drop(tmp);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(io_err_string(&e));
+    }
+    drop(tmp);
+    if let Err(e) = fs::rename(&tmp_path, dst) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(io_err_string(&e));
+    }
+    fsync_dir(Path::new(&parent));
+    Ok(())
+}
+
+struct Stats {
+    progress_bytes: AtomicI64,
+    net_bytes: AtomicI64,
+    done_pkgs: AtomicUsize,
+    skipped: AtomicUsize,
+    downloaded: AtomicUsize,
+    failed_cnt: AtomicUsize,
+}
+
+pub fn run(
+    cancel: &crate::util::Cancel,
+    tasks: Vec<Task>,
+    mut opts: Options,
+) -> Result<BatchResult, String> {
+    let mut res = BatchResult::default();
+    if opts.cache_dir.is_empty() {
+        return Err("cache directory is required".to_string());
+    }
+    let clean_cache = clean_path(&opts.cache_dir);
+    if clean_cache == "/var/cache/pacman/pkg" {
+        create_dir_all_mode(Path::new(&clean_cache), 0o755)
+            .map_err(|e| format!("create cache dir {}: {}", opts.cache_dir, io_err_string(&e)))?;
+    } else {
+        crate::util::ensure_private_dir(&clean_cache, "cache dir")?;
+    }
+    if euid() == 0 {
+        verify_root_cache_dir_safety(&opts.cache_dir)?;
+    }
+    if opts.concurrency <= 0 {
+        opts.concurrency = 12;
+    }
+    if opts.stall_timeout_ns <= 0 {
+        opts.stall_timeout_ns = 8 * crate::util::NS_PER_SEC;
+    }
+    if opts.user_agent.is_empty() {
+        opts.user_agent = "pacbolt/0.3".to_string();
+    }
+    let concurrency = opts.concurrency as usize;
+    let stall = Duration::from_nanos(opts.stall_timeout_ns as u64);
+
+    let mut ordered: Vec<PreparedTask> = tasks
+        .iter()
+        .map(|t| PreparedTask {
+            task: t.clone(),
+            candidates: build_candidate_pairs(t),
+        })
+        .collect();
+    ordered.sort_by_key(|p| std::cmp::Reverse(p.task.expected_size));
+
+    let mut total_bytes: i64 = 0;
+    let pool = MirrorPool::new();
+    for pt in &ordered {
+        total_bytes += pt.task.expected_size;
+        pool.ensure(&pt.candidates);
+    }
+
+    let client = HttpClient::new();
+    let start = Instant::now();
+    let stats = Arc::new(Stats {
+        progress_bytes: AtomicI64::new(0),
+        net_bytes: AtomicI64::new(0),
+        done_pkgs: AtomicUsize::new(0),
+        skipped: AtomicUsize::new(0),
+        downloaded: AtomicUsize::new(0),
+        failed_cnt: AtomicUsize::new(0),
+    });
+
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let ticker_handle = if let Some(ref cb) = opts.on_progress {
+        let cb = cb.clone();
+        let stats = stats.clone();
+        let total_pkgs = ordered.len();
+        Some(std::thread::spawn(move || {
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                stop_rx.recv_timeout(Duration::from_millis(200))
+            {
+                let elapsed = start.elapsed();
+                let nb = stats.net_bytes.load(Ordering::SeqCst);
+                let spd = if !elapsed.is_zero() {
+                    (nb as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64()
+                } else {
+                    0.0
+                };
+                cb(Progress {
+                    done_packages: stats.done_pkgs.load(Ordering::SeqCst),
+                    total_packages: total_pkgs,
+                    skipped_cached: stats.skipped.load(Ordering::SeqCst),
+                    failed: stats.failed_cnt.load(Ordering::SeqCst),
+                    bytes_done: stats.progress_bytes.load(Ordering::SeqCst),
+                    bytes_total: total_bytes,
+                    speed_mbs: spd,
+                });
+            }
+        }))
+    } else {
+        None
+    };
+
+    let sig_queue = Arc::new(SigQueue::new());
+    let sig_workers = ordered.len().min(4);
+    let mut sig_handles = Vec::new();
+    for _ in 0..sig_workers {
+        let queue = sig_queue.clone();
+        let client = client.clone();
+        let cancel = cancel.clone();
+        sig_handles.push(std::thread::spawn(move || {
+            while let Some(job) = queue.pop() {
+                if cancel.is_cancelled() {
+                    continue;
+                }
+                let _ = download_optional_sig_with_failover(
+                    &cancel,
+                    &client,
+                    &job.candidates,
+                    &job.dst,
+                    stall,
+                );
+            }
+        }));
+    }
+
+    let failed_mutex: Mutex<Vec<TaskError>> = Mutex::new(Vec::new());
+    let next_idx = AtomicUsize::new(0);
+    let worker_count = concurrency.min(ordered.len());
+    let opts_ref = &opts;
+    let clean_cache_ref = &clean_cache;
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let stats = stats.clone();
+            let pool = &pool;
+            let client = &client;
+            let sig_queue = &sig_queue;
+            let failed_mutex = &failed_mutex;
+            let ordered = &ordered;
+            let next_idx = &next_idx;
+            let clean_cache = clean_cache_ref;
+            scope.spawn(move || {
+                let mut buf = vec![0u8; WORKER_BUF_SIZE];
+                loop {
+                    let idx = next_idx.fetch_add(1, Ordering::SeqCst);
+                    if idx >= ordered.len() || cancel.is_cancelled() {
+                        break;
+                    }
+                    let pt = &ordered[idx];
+                    let t = &pt.task;
+                    if let Err(e) = validate_file_name(&t.file_name) {
+                        stats.failed_cnt.fetch_add(1, Ordering::SeqCst);
+                        failed_mutex.lock().unwrap().push(TaskError {
+                            task: t.clone(),
+                            err: e,
+                        });
+                        stats.done_pkgs.fetch_add(1, Ordering::SeqCst);
+                        continue;
+                    }
+                    if let Some((cached_path, sz)) = find_cached_file(
+                        clean_cache,
+                        &opts_ref.extra_cache_dirs,
+                        &t.file_name,
+                        t.expected_size,
+                    ) {
+                        stats.skipped.fetch_add(1, Ordering::SeqCst);
+                        stats.progress_bytes.fetch_add(sz, Ordering::SeqCst);
+                        if t.download_sig
+                            && path_dir(&cached_path) == clean_cache.as_str()
+                            && !file_exists_non_empty(&format!("{}.sig", cached_path))
+                        {
+                            sig_queue.push(SigJob {
+                                dst: format!("{}.sig", cached_path),
+                                candidates: pt.candidates.clone(),
+                            });
+                        }
+                        stats.done_pkgs.fetch_add(1, Ordering::SeqCst);
+                        continue;
+                    }
+
+                    let dst = join_paths(&[clean_cache, &t.file_name]);
+                    let on_bytes = |net_delta: i64, prog_delta: i64| {
+                        if net_delta != 0 {
+                            stats.net_bytes.fetch_add(net_delta, Ordering::SeqCst);
+                        }
+                        if prog_delta != 0 {
+                            stats.progress_bytes.fetch_add(prog_delta, Ordering::SeqCst);
+                        }
+                    };
+                    match fetch_task(
+                        cancel, client, pool, pt, &dst, opts_ref, &mut buf, &on_bytes,
+                    ) {
+                        Ok(chosen) => {
+                            stats.downloaded.fetch_add(1, Ordering::SeqCst);
+                            if t.download_sig {
+                                let ordered_cands = prioritize_candidate(&pt.candidates, &chosen);
+                                sig_queue.push(SigJob {
+                                    dst: format!("{}.sig", dst),
+                                    candidates: ordered_cands,
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            stats.failed_cnt.fetch_add(1, Ordering::SeqCst);
+                            failed_mutex.lock().unwrap().push(TaskError {
+                                task: t.clone(),
+                                err: e,
+                            });
+                        }
+                    }
+                    stats.done_pkgs.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+    sig_queue.close();
+    for h in sig_handles {
+        let _ = h.join();
+    }
+    drop(stop_tx);
+    if let Some(h) = ticker_handle {
+        let _ = h.join();
+    }
+
+    res.downloaded = stats.downloaded.load(Ordering::SeqCst);
+    res.skipped = stats.skipped.load(Ordering::SeqCst);
+    res.failed = failed_mutex.into_inner().unwrap();
+    res.bytes = stats.net_bytes.load(Ordering::SeqCst);
+    res.elapsed_ns = start.elapsed().as_nanos() as i64;
+    res.mirrors = pool.stats();
+    if let Some(ref cb) = opts.on_progress {
+        let spd = if res.elapsed_ns > 0 {
+            (res.bytes as f64 / (1024.0 * 1024.0)) / (res.elapsed_ns as f64 / 1e9)
+        } else {
+            0.0
+        };
+        cb(Progress {
+            done_packages: stats.done_pkgs.load(Ordering::SeqCst),
+            total_packages: ordered.len(),
+            skipped_cached: res.skipped,
+            failed: res.failed.len(),
+            bytes_done: stats.progress_bytes.load(Ordering::SeqCst),
+            bytes_total: total_bytes,
+            speed_mbs: spd,
+        });
+    }
+    if cancel.is_cancelled() {
+        return Err("context canceled".to_string());
+    }
+    Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{temp_dir, TestResponse, TestServer};
+    use std::sync::atomic::AtomicUsize as StdAtomicUsize;
+
+    #[test]
+    fn mirror_pool_circuit_breaker_resume_and_race() {
+        let pkg_data = "ARCHPKGDATA".repeat(4096).into_bytes();
+        let sig_data = b"MOCKSIG".to_vec();
+        let bad_hits = Arc::new(StdAtomicUsize::new(0));
+        let bad_hits2 = bad_hits.clone();
+        let bad_mirror = TestServer::start(move |_p, _h, _| {
+            bad_hits2.fetch_add(1, Ordering::SeqCst);
+            TestResponse::text(503, "mirror busy")
+        });
+        let corrupt_mirror = TestServer::start(|_p, _h, _| {
+            TestResponse::new(200, "text/html", b"<html>oops</html>".to_vec())
+        });
+        let pkg_clone = pkg_data.clone();
+        let sig_clone = sig_data.clone();
+        let good_hits = Arc::new(StdAtomicUsize::new(0));
+        let good_hits2 = good_hits.clone();
+        let good_mirror = TestServer::start(move |path, headers, _| {
+            good_hits2.fetch_add(1, Ordering::SeqCst);
+            if path.ends_with(".sig") {
+                return TestResponse::new(200, "application/octet-stream", sig_clone.clone());
+            }
+            if let Some(range) = headers.get("range") {
+                if let Some(spec) = range.strip_prefix("bytes=") {
+                    if let Some(start_str) = spec.split('-').next() {
+                        if let Ok(start) = start_str.parse::<usize>() {
+                            if start <= pkg_clone.len() {
+                                let body = pkg_clone[start..].to_vec();
+                                let cr = format!(
+                                    "bytes {}-{}/{}",
+                                    start,
+                                    pkg_clone.len() - 1,
+                                    pkg_clone.len()
+                                );
+                                return TestResponse::new(206, "application/octet-stream", body)
+                                    .with_header("Content-Range", &cr);
+                            }
+                        }
+                    }
+                }
+            }
+            TestResponse::new(200, "application/octet-stream", pkg_clone.clone())
+        });
+
+        let cache_dir = temp_dir("dl-cache");
+        let extra_cache = temp_dir("dl-extra");
+        fs::write(
+            extra_cache.join("extra-cached-1.0-1-x86_64.pkg.tar.zst"),
+            &pkg_data,
+        )
+        .unwrap();
+        fs::write(
+            cache_dir.join("pkg-0-1.0-1-x86_64.pkg.tar.zst.pacbolt.part"),
+            &pkg_data[..1000],
+        )
+        .unwrap();
+
+        let mirrors = vec![
+            format!("{}/$repo/os/$arch", bad_mirror.url),
+            format!("{}/$repo/os/$arch", corrupt_mirror.url),
+            format!("{}/$repo/os/$arch", good_mirror.url),
+        ];
+        let mut tasks: Vec<Task> = Vec::new();
+        for i in 0..6 {
+            tasks.push(Task {
+                repo: "extra".to_string(),
+                arch: "x86_64".to_string(),
+                file_name: format!("pkg-{}-1.0-1-x86_64.pkg.tar.zst", i),
+                expected_size: pkg_data.len() as i64,
+                mirrors: mirrors.clone(),
+                download_sig: true,
+                ..Default::default()
+            });
+        }
+        tasks.push(Task {
+            repo: "extra".to_string(),
+            arch: "x86_64".to_string(),
+            file_name: "extra-cached-1.0-1-x86_64.pkg.tar.zst".to_string(),
+            expected_size: pkg_data.len() as i64,
+            mirrors: vec![format!("{}/$repo/os/$arch", good_mirror.url)],
+            ..Default::default()
+        });
+        tasks.push(Task {
+            repo: "extra".to_string(),
+            arch: "x86_64".to_string(),
+            file_name: "../escape.pkg.tar.zst".to_string(),
+            mirrors: vec![format!("{}/$repo/os/$arch", good_mirror.url)],
+            ..Default::default()
+        });
+
+        let neg_seen = Arc::new(StdAtomicUsize::new(0));
+        let neg_seen2 = neg_seen.clone();
+        let cancel = crate::util::Cancel::new();
+        let res = run(
+            &cancel,
+            tasks,
+            Options {
+                cache_dir: cache_dir.to_string_lossy().into_owned(),
+                extra_cache_dirs: vec![extra_cache.to_string_lossy().into_owned()],
+                concurrency: 1,
+                stall_timeout_ns: 2 * crate::util::NS_PER_SEC,
+                on_progress: Some(Arc::new(move |p: Progress| {
+                    if p.bytes_done < 0 {
+                        neg_seen2.fetch_add(1, Ordering::SeqCst);
+                    }
+                })),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(neg_seen.load(Ordering::SeqCst), 0);
+        assert_eq!(res.downloaded, 6, "res={:?}", res);
+        assert_eq!(res.skipped, 1);
+        assert_eq!(res.failed.len(), 1);
+        assert!(
+            bad_hits.load(Ordering::SeqCst) <= 2,
+            "bad hits={}",
+            bad_hits.load(Ordering::SeqCst)
+        );
+        for i in 0..6 {
+            let p = cache_dir.join(format!("pkg-{}-1.0-1-x86_64.pkg.tar.zst", i));
+            assert_eq!(fs::read(&p).unwrap(), pkg_data);
+            assert_eq!(
+                fs::read(format!("{}.sig", p.to_string_lossy())).unwrap(),
+                sig_data
+            );
+        }
+        assert!(res.mirrors.len() <= 3);
+        let meta = fs::metadata(&cache_dir).unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o700);
+        let _ = good_hits.load(Ordering::SeqCst);
+    }
+
+    #[test]
+    fn resume_against_range_ignoring_200_and_size_mismatch_reset() {
+        let data = b"ABCDEFGHIJ".to_vec();
+        let srv = TestServer::start(move |_p, _h, _| {
+            TestResponse::new(200, "application/octet-stream", data.clone())
+        });
+        let cache = temp_dir("dl-resume");
+        fs::write(cache.join("x.pacbolt.part"), b"ABCD").unwrap();
+        let mut tracker = ProgressTracker::new(&|_n, _p| {});
+        let cancel = crate::util::Cancel::new();
+        let client = HttpClient::new();
+        let mut buf = vec![0u8; WORKER_BUF_SIZE];
+        let url = format!("{}/x", srv.url);
+        let delta = download_file_with_resume(
+            &cancel,
+            &client,
+            &url,
+            &cache.join("y.pacbolt.part").to_string_lossy(),
+            11,
+            Duration::from_secs(2),
+            "pacbolt/0.3",
+            &mut buf,
+            &mut tracker,
+        );
+        // expected size mismatch -> error and partial is removed
+        assert!(delta.is_err());
+        assert!(!cache.join("y.pacbolt.part").exists());
+        // now test 200 reset with existing partial
+        let dst_part = cache.join("y.pacbolt.part");
+        fs::write(&dst_part, b"XXXX").unwrap();
+        let mut tracker = ProgressTracker::new(&|_n, _p| {});
+        let ok = download_file_with_resume(
+            &cancel,
+            &client,
+            &url,
+            &dst_part.to_string_lossy(),
+            10,
+            Duration::from_secs(2),
+            "pacbolt/0.3",
+            &mut buf,
+            &mut tracker,
+        );
+        assert_eq!(ok.unwrap(), 10);
+        assert_eq!(fs::read(&dst_part).unwrap(), b"ABCDEFGHIJ");
+    }
+
+    #[test]
+    fn cached_symlink_is_not_reused_and_root_safety_checks() {
+        let dir = temp_dir("dl-symlink-cache");
+        let outside = temp_dir("dl-outside");
+        let real = outside.join("pkg-1.0-1-x86_64.pkg.tar.zst");
+        fs::write(&real, b"data").unwrap();
+        std::os::unix::fs::symlink(&real, dir.join("pkg-1.0-1-x86_64.pkg.tar.zst")).unwrap();
+        let cached = find_cached_file(
+            dir.to_str().unwrap(),
+            &[],
+            "pkg-1.0-1-x86_64.pkg.tar.zst",
+            4,
+        );
+        assert!(
+            cached.is_none(),
+            "symlinked cache entry must not be trusted"
+        );
+
+        let world = temp_dir("dl-world");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&world, fs::Permissions::from_mode(0o777)).unwrap();
+        }
+        assert!(verify_root_cache_dir_safety(world.to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn bad_content_range_resets_partial() {
+        let srv = TestServer::start(|_p, _h, _| {
+            TestResponse::new(206, "application/octet-stream", b"TAIL".to_vec())
+                .with_header("Content-Range", "bytes 999-1002/1003")
+        });
+        let cache = temp_dir("dl-badrange");
+        let part = cache.join("z.pacbolt.part");
+        fs::write(&part, b"HEAD").unwrap();
+        let cancel = crate::util::Cancel::new();
+        let client = HttpClient::new();
+        let mut buf = vec![0u8; WORKER_BUF_SIZE];
+        let mut tracker = ProgressTracker::new(&|_n, _p| {});
+        let url = format!("{}/z", srv.url);
+        let res = download_file_with_resume(
+            &cancel,
+            &client,
+            &url,
+            &part.to_string_lossy(),
+            8,
+            Duration::from_secs(2),
+            "pacbolt/0.3",
+            &mut buf,
+            &mut tracker,
+        );
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("invalid 206 Content-Range"));
+        assert!(!part.exists());
+    }
+
+    #[test]
+    fn filename_and_candidate_pair_helpers() {
+        assert!(validate_file_name("").is_err());
+        assert!(validate_file_name(".").is_err());
+        assert!(validate_file_name("..").is_err());
+        assert!(validate_file_name("../x").is_err());
+        assert!(validate_file_name("a\\b").is_err());
+        assert!(validate_file_name("a\0b").is_err());
+        assert!(validate_file_name("pkg-1.0-1-x86_64.pkg.tar.zst").is_ok());
+
+        let task = Task {
+            repo: "extra".to_string(),
+            arch: "x86_64".to_string(),
+            file_name: "p.pkg.tar.zst".to_string(),
+            mirrors: vec![
+                "https://M.Example/$repo/os/$arch/".to_string(),
+                "https://M.Example/$repo/os/$arch/".to_string(),
+                "".to_string(),
+                "http://host:8080/x".to_string(),
+            ],
+            primary_url: "https://m.example/extra/os/x86_64/p.pkg.tar.zst".to_string(),
+            ..Default::default()
+        };
+        let pairs = build_candidate_pairs(&task);
+        // Go parity: an empty mirror template still yields "/<filename>".
+        assert_eq!(pairs.len(), 4, "{:?}", pairs);
+        assert_eq!(
+            pairs[0].full_url,
+            "https://M.Example/extra/os/x86_64/p.pkg.tar.zst"
+        );
+        assert_eq!(pairs[0].mirror_key, "https://m.example");
+        assert_eq!(pairs[1].full_url, "/p.pkg.tar.zst");
+        assert_eq!(pairs[2].mirror_key, "http://host:8080");
+        assert_eq!(
+            pairs[3].full_url,
+            "https://m.example/extra/os/x86_64/p.pkg.tar.zst"
+        );
+        assert_eq!(
+            mirror_origin("HTTPS://A.Example:443/x"),
+            "https://a.example:443"
+        );
+        assert_eq!(mirror_origin("not a url"), "not a url");
+
+        let a = CandidatePair {
+            mirror_key: "a".to_string(),
+            full_url: "a".to_string(),
+        };
+        let b = CandidatePair {
+            mirror_key: "b".to_string(),
+            full_url: "b".to_string(),
+        };
+        let c = CandidatePair {
+            mirror_key: "c".to_string(),
+            full_url: "c".to_string(),
+        };
+        let reordered = prioritize_candidate(&[a.clone(), b.clone(), c.clone()], &c);
+        assert_eq!(
+            reordered
+                .iter()
+                .map(|x| x.full_url.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c", "a", "b"]
+        );
+        let empty_pair = CandidatePair {
+            mirror_key: String::new(),
+            full_url: String::new(),
+        };
+        let unchanged = prioritize_candidate(&[a.clone(), b.clone()], &empty_pair);
+        assert_eq!(unchanged.len(), 2);
+        assert_eq!(unchanged[0].full_url, "a");
+    }
+
+    #[test]
+    fn progress_tracker_reset_events_are_balanced() {
+        let events: std::sync::Mutex<Vec<(i64, i64)>> = std::sync::Mutex::new(Vec::new());
+        {
+            let cb = |n: i64, p: i64| {
+                events.lock().unwrap().push((n, p));
+            };
+            let mut tracker = ProgressTracker::new(&cb);
+            tracker.add(100, 100);
+            tracker.add(20, 20);
+            tracker.reset_partial();
+            tracker.reset_partial(); // second reset emits nothing
+            tracker.add(5, 5);
+            assert_eq!(tracker.tracked, 5);
+        }
+        let ev = events.into_inner().unwrap();
+        assert_eq!(ev, vec![(100, 100), (20, 20), (0, -120), (5, 5)]);
+    }
+
+    #[test]
+    fn partial_symlink_is_refused_and_target_untouched() {
+        let cache = temp_dir("dl-part-link");
+        let outside = temp_dir("dl-part-target");
+        let target = outside.join("victim");
+        fs::write(&target, b"precious").unwrap();
+        let name = "x-1.0-1-x86_64.pkg.tar.zst";
+        std::os::unix::fs::symlink(&target, cache.join(format!("{}.pacbolt.part", name))).unwrap();
+        let srv = TestServer::start(|_p, _h, _| {
+            TestResponse::new(200, "application/octet-stream", b"DATA".to_vec())
+        });
+        let tasks = vec![Task {
+            repo: "extra".to_string(),
+            arch: "x86_64".to_string(),
+            file_name: name.to_string(),
+            expected_size: 4,
+            primary_url: format!("{}/{}", srv.url, name),
+            ..Default::default()
+        }];
+        let cancel = crate::util::Cancel::new();
+        let res = run(
+            &cancel,
+            tasks,
+            Options {
+                cache_dir: cache.to_string_lossy().into_owned(),
+                concurrency: 1,
+                stall_timeout_ns: 2 * crate::util::NS_PER_SEC,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.downloaded, 0);
+        assert_eq!(res.failed.len(), 1);
+        assert!(res.failed[0]
+            .err
+            .contains("refusing non-regular partial file"));
+        assert_eq!(fs::read(&target).unwrap(), b"precious");
+        assert!(!cache.join(name).exists());
+    }
+
+    #[test]
+    fn downloader_tries_all_candidates_beyond_eight() {
+        let data = b"ARCHPKGDATA".to_vec();
+        let payload = data.clone();
+        let srv = TestServer::start(move |path, _h, _| {
+            if path.starts_with("/bad") {
+                TestResponse::text(503, "mirror busy")
+            } else {
+                TestResponse::new(200, "application/octet-stream", payload.clone())
+            }
+        });
+        let cache = temp_dir("dl-all-mirrors");
+        let mut mirrors: Vec<String> = Vec::new();
+        for i in 0..9 {
+            mirrors.push(format!("{}/bad{}", srv.url, i));
+        }
+        mirrors.push(format!("{}/good", srv.url));
+        let tasks = vec![Task {
+            repo: "extra".to_string(),
+            arch: "x86_64".to_string(),
+            file_name: "pkg-1.0-1-x86_64.pkg.tar.zst".to_string(),
+            expected_size: data.len() as i64,
+            primary_url: String::new(),
+            mirrors,
+            download_sig: false,
+        }];
+        let cancel = crate::util::Cancel::new();
+        let res = run(
+            &cancel,
+            tasks,
+            Options {
+                cache_dir: cache.to_string_lossy().into_owned(),
+                concurrency: 1,
+                stall_timeout_ns: 2 * crate::util::NS_PER_SEC,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.downloaded, 1, "res={:?}", res);
+        assert!(res.failed.is_empty(), "failed={:?}", res.failed);
+        assert_eq!(
+            fs::read(cache.join("pkg-1.0-1-x86_64.pkg.tar.zst")).unwrap(),
+            data
+        );
+    }
+}

@@ -3,6 +3,34 @@ namespace pacbolt
 pub const AUR_RPC_URL: str = "https://aur.archlinux.org/rpc/v5/info"
 pub const AUR_GIT_BASE_URL: str = "https://aur.archlinux.org"
 
+pub fn aur_rpc_url() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("PACBOLT_AUR_RPC_URL") {
+        .Some(v) => {
+            let t = v.trim().clone()
+            if t != "" {
+                t
+            } else {
+                AUR_RPC_URL.clone()
+            }
+        },
+        .None => AUR_RPC_URL.clone(),
+    }
+}
+
+pub fn aur_git_base_url() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("PACBOLT_AUR_GIT_BASE") {
+        .Some(v) => {
+            let t = v.trim().clone()
+            if t != "" {
+                t
+            } else {
+                AUR_GIT_BASE_URL.clone()
+            }
+        },
+        .None => AUR_GIT_BASE_URL.clone(),
+    }
+}
+
 @derive(std.Json)
 pub struct AurPackage {
     @std.Json(rename: "Name")
@@ -328,7 +356,7 @@ pub fn parse_foreign_list(output: str) -> Vec<ForeignPkg> {
 pub fn run_prog_status(program: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { AppError } {
     let c = std.sys.command(program)
     for a in args {
-        std.sys.arg(mut c, a.clone())
+        std.sys.arg(mut c, a)
     }
     try {
         std.sys.Process.run_status(c)?
@@ -348,7 +376,7 @@ pub fn run_cmd_status(cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Pr
 pub fn run_inherit(program: str, args: Vec<str>) -> () needs { std.sys.Process } fails { AppError } {
     let c = std.sys.command(program)
     for a in args {
-        std.sys.arg(mut c, a.clone())
+        std.sys.arg(mut c, a)
     }
     let child = std.sys.spawn_io(c, std.sys.SpawnOptions {
         stdin: .Inherit, stdout: .Inherit, stderr: .Inherit,
@@ -390,6 +418,10 @@ fn aur_query_escape(s: str) -> str {
 }
 
 pub fn fetch_aur_info(rpc_url: str, names: Vec<str>) -> Map<str, AurPackage> needs { http.Client } fails { AppError } {
+    fetch_aur_info_timed(rpc_url, names, 12000)?
+}
+
+pub fn fetch_aur_info_timed(rpc_url: str, names: Vec<str>, timeout_ms: u64) -> Map<str, AurPackage> needs { http.Client } fails { AppError } {
     let url = if rpc_url == "" { AUR_RPC_URL.clone() } else { rpc_url.clone() }
     let res: Map<str, AurPackage> = Map.new()
     if names.len() == 0 {
@@ -410,7 +442,7 @@ pub fn fetch_aur_info(rpc_url: str, names: Vec<str>) -> Map<str, AurPackage> nee
             std.text.push(mut q, aur_query_escape(names[k].clone()))
             k += 1
         }
-        let resp = http_get(q, [], 12000, 16 * 1024 * 1024)?
+        let resp = http_get(q, [], timeout_ms, 16 * 1024 * 1024)?
         if resp.status != 200 {
             fail AppError { msg: "AUR RPC returned HTTP ${resp.status}" }
         }
@@ -429,11 +461,11 @@ pub fn fetch_aur_info(rpc_url: str, names: Vec<str>) -> Map<str, AurPackage> nee
             }
         }
         for p in move parsed.results {
-            if validate_pkg_name(p.name.clone()) is .Err(_) {
+            if validate_pkg_name(p.name) is .Err(_) {
                 continue
             }
             if p.package_base is .Some(pb) {
-                if pb != "" && validate_pkg_name(pb.clone()) is .Err(_) {
+                if pb != "" && validate_pkg_name(pb) is .Err(_) {
                     continue
                 }
             }
@@ -457,18 +489,17 @@ pub fn check_outdated(foreign: Vec<ForeignPkg>, rpc_url: str) -> (Vec<OutdatedPk
         if f.name.ends_with("-debug") {
             continue
         }
-        let pkg_opt = info.lookup(f.name.clone())
-        if pkg_opt is .Some(pkg) {
+        if info.get_view(f.name) is .Some(pkg) {
             let ver_raw = pkg.version.clone()
             if ver_raw.trim() == "" || ver_raw.starts_with("-") {
                 continue
             }
-            if compare_versions(ver_raw.clone(), f.version.clone()) > 0 {
+            if compare_versions(ver_raw, f.version) > 0 {
                 let base = match pkg.package_base {
                     .Some(b) => if b != "" { b.clone() } else { f.name.clone() },
                     .None => f.name.clone(),
                 }
-                if validate_pkg_name(base.clone()) is .Err(_) {
+                if validate_pkg_name(base) is .Err(_) {
                     continue
                 }
                 outdated.push(OutdatedPkg {
@@ -479,8 +510,8 @@ pub fn check_outdated(foreign: Vec<ForeignPkg>, rpc_url: str) -> (Vec<OutdatedPk
                     depends: pkg.depends.clone(),
                     make_depends: pkg.make_depends.clone(),
                     check_depends: pkg.check_depends.clone(),
-                    is_vcs: is_vcs_package(f.name.clone()),
-                    is_bin: is_bin_package(f.name.clone()),
+                    is_vcs: is_vcs_package(f.name),
+                    is_bin: is_bin_package(f.name),
                 })
             }
         }
@@ -492,6 +523,10 @@ pub fn check_outdated(foreign: Vec<ForeignPkg>, rpc_url: str) -> (Vec<OutdatedPk
 }
 
 pub fn find_bin_alternatives(foreign: Vec<ForeignPkg>, rpc_url: str) -> Vec<BinAlternative> needs { http.Client } fails { AppError } {
+    find_bin_alternatives_timed(foreign, rpc_url, 12000)?
+}
+
+pub fn find_bin_alternatives_timed(foreign: Vec<ForeignPkg>, rpc_url: str, timeout_ms: u64) -> Vec<BinAlternative> needs { http.Client } fails { AppError } {
     let installed: Set<str> = Set.new()
     for f in foreign {
         installed.insert(f.name.clone())
@@ -499,10 +534,10 @@ pub fn find_bin_alternatives(foreign: Vec<ForeignPkg>, rpc_url: str) -> Vec<BinA
     let candidates: Vec<str> = []
     let mapping: Map<str, str> = Map.new()
     for f in foreign {
-        if is_bin_package(f.name.clone()) || f.name.ends_with("-debug") || f.name.ends_with("-dkms") {
+        if is_bin_package(f.name) || f.name.ends_with("-debug") || f.name.ends_with("-dkms") {
             continue
         }
-        let base = strip_vcs_suffix(f.name.clone())
+        let base = strip_vcs_suffix(f.name)
         if base == "" {
             continue
         }
@@ -519,10 +554,10 @@ pub fn find_bin_alternatives(foreign: Vec<ForeignPkg>, rpc_url: str) -> Vec<BinA
     if candidates.len() == 0 {
         return []
     }
-    let info = fetch_aur_info(rpc_url, candidates.clone())?
+    let info = fetch_aur_info_timed(rpc_url, candidates, timeout_ms)?
     let alts: Vec<BinAlternative> = []
     for bin_name in candidates {
-        if info.lookup(bin_name.clone()) is .Some(pkg) {
+        if info.get_view(bin_name) is .Some(pkg) {
             if pkg.num_votes < 5 {
                 continue
             }
@@ -550,7 +585,7 @@ pub fn find_bin_alternatives(foreign: Vec<ForeignPkg>, rpc_url: str) -> Vec<BinA
 
 fn pkg_has_remaining_dep(p: OutdatedPkg, idx: u64, by_name: Map<str, u64>, remaining: Vec<bool>) -> bool {
     for dep in p.depends {
-        let dn = strip_version_constraint(dep.clone())
+        let dn = strip_version_constraint(dep)
         if by_name.lookup(dn) is .Some(di) {
             if di != idx && remaining[di] {
                 return true
@@ -558,7 +593,7 @@ fn pkg_has_remaining_dep(p: OutdatedPkg, idx: u64, by_name: Map<str, u64>, remai
         }
     }
     for dep in p.make_depends {
-        let dn = strip_version_constraint(dep.clone())
+        let dn = strip_version_constraint(dep)
         if by_name.lookup(dn) is .Some(di) {
             if di != idx && remaining[di] {
                 return true
@@ -566,7 +601,7 @@ fn pkg_has_remaining_dep(p: OutdatedPkg, idx: u64, by_name: Map<str, u64>, remai
         }
     }
     for dep in p.check_depends {
-        let dn = strip_version_constraint(dep.clone())
+        let dn = strip_version_constraint(dep)
         if by_name.lookup(dn) is .Some(di) {
             if di != idx && remaining[di] {
                 return true
@@ -622,7 +657,7 @@ pub fn group_by_layers(pkgs: Vec<OutdatedPkg>) -> Vec<Vec<OutdatedPkg>> {
 
 pub fn sync_one_repo(flags: Vec<str>, repo_url: str, dir: str) -> (str, str) needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
     let prev_commit = ""
-    if fs_lstat_opt(path_join(dir.clone(), ".git")) is .Some(_) {
+    if fs_lstat_opt(path_join(dir, ".git")) is .Some(_) {
         let rp_args: Vec<str> = ["-C", dir.clone(), "rev-parse", "HEAD"]
         let rp: Result<std.sys.Output, AppError> = try run_prog_status("git", rp_args)
         if rp is .Ok(o) {
@@ -667,11 +702,11 @@ pub fn sync_one_repo(flags: Vec<str>, repo_url: str, dir: str) -> (str, str) nee
                 return (prev_commit, "")
             }
         }
-        let rm: Result<(), std.os.Errno> = try std.os.remove_all(dir.clone())
+        let rm: Result<(), std.os.Errno> = try std.os.remove_all(dir)
         let _ = rm
         prev_commit = ""
     } else {
-        let rm: Result<(), std.os.Errno> = try std.os.remove_all(dir.clone())
+        let rm: Result<(), std.os.Errno> = try std.os.remove_all(dir)
         let _ = rm
     }
     let mut_clone: Vec<str> = []
@@ -704,12 +739,12 @@ pub struct SyncOneOutcome {
 }
 
 fn sync_base_worker(base: str, clean_cache: str, git_base_url: str, flags: Vec<str>) -> SyncOneOutcome needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
-    if validate_pkg_name(base.clone()) is .Err(e) {
+    if validate_pkg_name(base) is .Err(e) {
         return SyncOneOutcome { base: base.clone(), dir: "", prev: "", err: e.msg }
     }
-    let dir = path_join(clean_cache.clone(), base.clone())
+    let dir = path_join(clean_cache, base)
     let repo_url = "${trim_right_slash(git_base_url)}/${base}.git"
-    let pair = sync_one_repo(flags, repo_url, dir.clone())
+    let pair = sync_one_repo(flags, repo_url, dir)
     SyncOneOutcome { base: base.clone(), dir, prev: pair.0, err: pair.1 }
 }
 
@@ -717,15 +752,15 @@ pub fn sync_repos(pkgs: Vec<OutdatedPkg>, cache_dir: str, git_base_url_in: str, 
     let sync = AurSyncResult { paths: Map.new(), prev_commits: Map.new(), errors: Map.new() }
     let git_base = if git_base_url_in == "" { AUR_GIT_BASE_URL.clone() } else { git_base_url_in.clone() }
     let concurrency = if concurrency_in == 0 { 8 } else { concurrency_in }
-    let clean_cache = std.path.normalize(cache_dir.clone())
-    let cache_existed = fs_lstat_opt(clean_cache.clone()) is .Some(_)
-    let mk: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(clean_cache.clone())
+    let clean_cache = std.path.normalize(cache_dir)
+    let cache_existed = fs_lstat_opt(clean_cache) is .Some(_)
+    let mk: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(clean_cache)
     if mk is .Err(_) {
         sync.errors.insert("_cache", "create AUR cache dir $clean_cache failed".clone())
         return sync
     }
     if !cache_existed {
-        let cr: Result<(), AppError> = try chmod_path_700(clean_cache.clone())
+        let cr: Result<(), AppError> = try chmod_path_700(clean_cache)
         let _ = cr
     }
     let bases: Set<str> = Set.new()
@@ -801,29 +836,29 @@ fn tail_limit(s: str, max_len: u64) -> str {
 fn env_makepkg_cmd(dir: str, env_list: Vec<str>, mk_args: Vec<str>) -> std.sys.Command {
     let c = std.sys.command("env")
     for e in env_list {
-        std.sys.arg(mut c, e.clone())
+        std.sys.arg(mut c, e)
     }
     std.sys.arg(mut c, "makepkg")
     for a in mk_args {
-        std.sys.arg(mut c, a.clone())
+        std.sys.arg(mut c, a)
     }
-    std.sys.in_dir(mut c, dir.clone())
+    std.sys.in_dir(mut c, dir)
     c
 }
 
 fn has_failed_dep(p: OutdatedPkg, failed: Set<str>) -> bool {
     for dep in p.depends {
-        if failed.contains(strip_version_constraint(dep.clone())) {
+        if failed.contains(strip_version_constraint(dep)) {
             return true
         }
     }
     for dep in p.make_depends {
-        if failed.contains(strip_version_constraint(dep.clone())) {
+        if failed.contains(strip_version_constraint(dep)) {
             return true
         }
     }
     for dep in p.check_depends {
-        if failed.contains(strip_version_constraint(dep.clone())) {
+        if failed.contains(strip_version_constraint(dep)) {
             return true
         }
     }
@@ -860,10 +895,10 @@ pub fn filter_built_package_files(packagelist_output: str, clean_dest: str, want
     let files: Vec<str> = []
     for line in split_lines(packagelist_output) {
         let p = std.path.normalize(line.trim())
-        if p == "" || path_dir(p.clone()) != clean_dest {
+        if p == "" || path_dir(p) != clean_dest {
             continue
         }
-        let base = path_base(p.clone())
+        let base = path_base(p)
         if !base.contains(".pkg.tar") {
             continue
         }
@@ -874,7 +909,7 @@ pub fn filter_built_package_files(packagelist_output: str, clean_dest: str, want
         if wanted.len() > 0 && !wanted.contains(pkg_name.clone()) {
             continue
         }
-        if fs_stat_opt(p.clone()) is .Some(info) {
+        if fs_stat_opt(p) is .Some(info) {
             if info.kind == std.sys.FileKind.File {
                 files.push(p)
             }
@@ -892,7 +927,110 @@ fn list_built_matching_packages(dir: str, clean_dest: str, wanted: Vec<str>, env
     filter_built_package_files(o.stdout, clean_dest, wanted)
 }
 
-fn build_one(
+fn dir_has_regular_file(dir: str) -> bool needs { std.sys.Fs } {
+    let r: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
+    match r {
+        .Ok(entries) => {
+            for e in entries {
+                if e.kind != std.sys.FileKind.Dir {
+                    return true
+                }
+            }
+            false
+        },
+        .Err(_) => true,
+    }
+}
+
+fn is_safe_pkgbuild_var(s: str, a: u64, b: u64) -> bool {
+    let name = s[a..b].clone()
+    for allowed in ["pkgdir", "srcdir", "startdir", "pkgname", "pkgver", "pkgrel", "pkgdesc", "CARCH"] {
+        if name == allowed {
+            return true
+        }
+    }
+    false
+}
+
+fn line_has_unsafe_dollar(s: str) -> bool {
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        if s.byte(i) == '$' {
+            if i + 1 >= n {
+                return true
+            }
+            let next = s.byte(i + 1)
+            if next == '(' || next == '{' {
+                return true
+            }
+            if !((next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z') || next == '_') {
+                return true
+            }
+            let mut_scan = i + 2
+            while mut_scan < n {
+                let c = s.byte(mut_scan)
+                if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+                    mut_scan += 1
+                } else {
+                    break
+                }
+            }
+            if !is_safe_pkgbuild_var(s, i + 1, mut_scan) {
+                return true
+            }
+            i = mut_scan
+            continue
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn pkgbuild_text_needs_verifysource(content: str) -> bool {
+    let dynamic_tokens: Vec<str> = [
+        "eval", "declare", "typeset", "local ", "mapfile", "readarray", "read ",
+        "printf", "compgen", "alias", "shopt", "`", ". ", "set ",
+        "exec ", "bash", "sh ", "zsh", "python", "perl", "ruby", "node", "awk",
+        "sed", "env ", "xargs", "command ", "builtin ", "trap ", "export",
+        "readonly", "getopts", "let ", "coproc", "unset ",
+    ]
+    for raw in split_lines(content) {
+        let line = raw.trim()
+        if line == "" || line.starts_with("#") {
+            continue
+        }
+        if line.contains("source") || line_has_unsafe_dollar(line) {
+            return true
+        }
+        for tok in dynamic_tokens {
+            if line.contains(tok) {
+                return true
+            }
+        }
+        if line == "." || line.starts_with("./") || line.starts_with("/") || line.starts_with("\"") || line.starts_with("'") {
+            return true
+        }
+    }
+    false
+}
+
+fn pkgbuild_has_sources(dir: str) -> bool needs { std.sys.Fs } {
+    let p = path_join(dir, "PKGBUILD")
+    let rr: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(p)
+    let bytes = match rr {
+        .Ok(v) => v,
+        .Err(_) => return true,
+    }
+    let tr: Result<str, std.Malformed> = try std.text.from_utf8_slice(bytes.view_of())
+    let content = match tr {
+        .Ok(v) => v,
+        .Err(_) => return true,
+    }
+    pkgbuild_text_needs_verifysource(content)
+}
+
+priv fn build_one(
     dir: str,
     pkg_dest: str,
     wanted: Vec<str>,
@@ -900,21 +1038,21 @@ fn build_one(
     make_jobs: u64,
     stream_output: bool,
 ) -> Vec<str> needs { std.sys.Process, std.sys.Fs } fails { AppError } {
-    let clean_dest = std.path.normalize(pkg_dest.clone())
+    let clean_dest = std.path.normalize(pkg_dest)
     let env_list: Vec<str> = [
         "PKGDEST=${clean_dest}".clone(),
         "PKGEXT=.pkg.tar",
         "MAKEFLAGS=-j${make_jobs}".clone(),
     ]
-    if !is_vcs {
-        let lr: Result<Vec<str>, AppError> = try list_built_matching_packages(dir.clone(), clean_dest.clone(), wanted.clone(), env_list.clone())
+    if !is_vcs && dir_has_regular_file(clean_dest) {
+        let lr: Result<Vec<str>, AppError> = try list_built_matching_packages(dir, clean_dest, wanted, env_list)
         if lr is .Ok(existing) {
             if existing.len() >= wanted.len() && existing.len() > 0 {
                 return existing
             }
         }
     }
-    let c = env_makepkg_cmd(dir.clone(), env_list.clone(), ["--noconfirm"])
+    let c = env_makepkg_cmd(dir, env_list, ["--noconfirm"])
     if stream_output {
         let child = std.sys.spawn_io(c, std.sys.SpawnOptions {
             stdin: .Null, stdout: .Inherit, stderr: .Inherit,
@@ -950,7 +1088,7 @@ fn build_one(
             fail AppError { msg: "makepkg failed" }
         }
     }
-    let files = list_built_matching_packages(dir, clean_dest.clone(), wanted, env_list)?
+    let files = list_built_matching_packages(dir, clean_dest, wanted, env_list)?
     if files.len() == 0 {
         fail AppError { msg: "makepkg succeeded but produced 0 matching packages in $clean_dest" }
     }
@@ -972,16 +1110,20 @@ pub struct BuildJobOutcome {
     pub err: str,
 }
 
-pub fn prefetch_sources(pkgs: Vec<OutdatedPkg>, repo_paths: Map<str, str>, pkg_dest: str, concurrency: u64) needs { std.sys.Process, std.tasks.Tasks } {
+pub fn prefetch_sources(pkgs: Vec<OutdatedPkg>, repo_paths: Map<str, str>, pkg_dest: str, concurrency: u64) needs { std.sys.Process, std.tasks.Tasks, std.sys.Fs } {
     if pkgs.len() == 0 {
         return
     }
     let conc = if concurrency == 0 { 4 } else { concurrency }
     let dirs: Vec<str> = []
+    let seen_dirs: Set<str> = Set.new()
     for p in pkgs {
         let base = if p.package_base == "" { p.name.clone() } else { p.package_base.clone() }
         if repo_paths.lookup(base) is .Some(d) {
-            dirs.push(d.clone())
+            if !seen_dirs.contains(d) {
+                seen_dirs.insert(d.clone())
+                dirs.push(d.clone())
+            }
         }
     }
     if dirs.len() == 0 {
@@ -991,11 +1133,15 @@ pub fn prefetch_sources(pkgs: Vec<OutdatedPkg>, repo_paths: Map<str, str>, pkg_d
     let dirs_copy = dirs.clone()
     let dest_copy = pkg_dest.clone()
     let outcomes: Vec<u64> = std.tasks.for_n_bounded(dirs.len(), workers, { i =>
-        let env_list: Vec<str> = ["PKGDEST=${dest_copy}".clone(), "PKGEXT=.pkg.tar"]
-        let c = env_makepkg_cmd(dirs_copy[i].clone(), env_list, ["--verifysource", "--nodeps", "--noconfirm"])
-        let r: Result<std.sys.Output, AppError> = try run_cmd_status(c)
-        let _ = r
-        0
+        let d = dirs_copy[i].clone()
+        let done: u64 = 0
+        if pkgbuild_has_sources(d) {
+            let env_list: Vec<str> = ["PKGDEST=${dest_copy}".clone(), "PKGEXT=.pkg.tar"]
+            let c = env_makepkg_cmd(d, env_list, ["--verifysource", "--nodeps", "--noconfirm"])
+            let r: Result<std.sys.Output, AppError> = try run_cmd_status(c)
+            let _ = r
+        }
+        done
     })
     let _ = outcomes
 }
@@ -1028,7 +1174,7 @@ pub fn build_layer_parallel(to_build: Vec<OutdatedPkg>, repo_paths: Map<str, str
     let dest_copy = pkg_dest.clone()
     let outcomes: Vec<BuildJobOutcome> = std.tasks.for_n_bounded(jobs.len(), workers, { i =>
         let j = jobs_copy[i].clone()
-        let res: Result<Vec<str>, AppError> = try build_one(j.dir.clone(), dest_copy.clone(), j.wanted.clone(), j.is_vcs, j.make_jobs, j.stream_output)
+        let res: Result<Vec<str>, AppError> = try build_one(j.dir, dest_copy.clone(), j.wanted, j.is_vcs, j.make_jobs, j.stream_output)
         match res {
             .Ok(files) => BuildJobOutcome { name: j.name.clone(), files, err: "" },
             .Err(e) => BuildJobOutcome { name: j.name.clone(), files: [], err: e.msg.clone() },
@@ -1062,7 +1208,7 @@ fn install_missing_repo_deps(layer: Vec<OutdatedPkg>, all_aur: Vec<OutdatedPkg>)
             if dt == "" || dt.starts_with("-") {
                 continue
             }
-            let name = strip_version_constraint(dt.clone())
+            let name = strip_version_constraint(dt)
             if aur_set.contains(name.clone()) || seen.contains(dt.clone()) {
                 continue
             }
@@ -1074,7 +1220,7 @@ fn install_missing_repo_deps(layer: Vec<OutdatedPkg>, all_aur: Vec<OutdatedPkg>)
             if dt == "" || dt.starts_with("-") {
                 continue
             }
-            let name = strip_version_constraint(dt.clone())
+            let name = strip_version_constraint(dt)
             if aur_set.contains(name.clone()) || seen.contains(dt.clone()) {
                 continue
             }
@@ -1086,7 +1232,7 @@ fn install_missing_repo_deps(layer: Vec<OutdatedPkg>, all_aur: Vec<OutdatedPkg>)
             if dt == "" || dt.starts_with("-") {
                 continue
             }
-            let name = strip_version_constraint(dt.clone())
+            let name = strip_version_constraint(dt)
             if aur_set.contains(name.clone()) || seen.contains(dt.clone()) {
                 continue
             }
@@ -1107,7 +1253,7 @@ fn install_missing_repo_deps(layer: Vec<OutdatedPkg>, all_aur: Vec<OutdatedPkg>)
         .Err(_) => "",
     }
     let missing: Vec<str> = []
-    for line in split_lines(out_text.clone()) {
+    for line in split_lines(out_text) {
         let tok = strip_version_constraint(line.trim())
         if tok != "" && !tok.starts_with("-") && !aur_set.contains(tok.clone()) {
             missing.push(tok.clone())
@@ -1117,7 +1263,7 @@ fn install_missing_repo_deps(layer: Vec<OutdatedPkg>, all_aur: Vec<OutdatedPkg>)
     if missing.len() == 0 {
         return
     }
-    write_line("==> [AUR] Installing ${missing.len()} missing official-repo dependency(ies): ${std.text.join(missing.clone(), " ")}")
+    write_line("==> [AUR] Installing ${missing.len()} missing official-repo dependency(ies): ${std.text.join(missing, " ")}")
     let sargs: Vec<str> = ["pacman", "-S", "--asdeps", "--needed", "--"]
     for m in missing {
         sargs.push(m.clone())
@@ -1126,20 +1272,29 @@ fn install_missing_repo_deps(layer: Vec<OutdatedPkg>, all_aur: Vec<OutdatedPkg>)
 }
 
 pub fn write_line(s: str) needs { std.sys.Stdio } {
-    std.sys.Stdio.write_out("${s}\n") catch { _ => () }
+    let line = "${s}\n".clone()
+    let r: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(line)
+    match r {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
 }
 
 pub fn write_prompt(s: str) needs { std.sys.Stdio } {
-    std.sys.Stdio.write_out(s) catch { _ => () }
+    let r: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(s)
+    match r {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
 }
 
 fn read_stdin_line() -> Option<str> needs { std.sys.Stdio } {
     let buf = std.bytes.Bytes.new()
     loop {
-        let got: u64 = try {
-            std.sys.Stdio.read_in_max(mut buf, 1)?
-        } catch {
-            _ => return .None,
+        let got_r: Result<u64, std.sys.IoError> = try std.sys.Stdio.read_in_max(mut buf, 1)
+        let got: u64 = match got_r {
+            .Ok(v) => v,
+            .Err(_) => return .None,
         }
         if got == 0 {
             break
@@ -1157,7 +1312,7 @@ fn read_stdin_line() -> Option<str> needs { std.sys.Stdio } {
 }
 
 fn print_truncated(s: str, max_lines: u64) needs { std.sys.Stdio } {
-    let lines = s.clone().split("\n")
+    let lines = s.split("\n")
     if lines.len() <= max_lines {
         write_line(s)
         return
@@ -1193,7 +1348,7 @@ fn review_pkgbuilds(outdated: Vec<OutdatedPkg>, synced: AurSyncResult) -> Set<st
                 let sr: Result<std.sys.Output, AppError> = try run_prog_status("git", stat_args)
                 if sr is .Ok(o) {
                     if exit_is_success(o.status) && o.stdout.trim() != "" {
-                        std.sys.Stdio.write_out(o.stdout.clone()) catch { _ => () }
+                        write_prompt(o.stdout.clone())
                     }
                 }
                 let full_args: Vec<str> = ["-C", dir.clone(), "diff", diff_range.clone(), "--", "PKGBUILD"]
@@ -1250,6 +1405,12 @@ pub fn aur_run(opts_in: AurBuildOptions) -> AurBuildResult needs { http.Client, 
         fail AppError { msg: "do not run AUR builds as root; makepkg refuses root (pacbolt calls sudo only for pacman)" }
     }
     let opts = opts_in
+    if opts.rpc_url == "" {
+        opts.rpc_url = aur_rpc_url()
+    }
+    if opts.git_base_url == "" {
+        opts.git_base_url = aur_git_base_url()
+    }
     if opts.cache_dir == "" || opts.pkg_dest == "" {
         let defs = default_cache_dirs()?
         if opts.cache_dir == "" {
@@ -1273,7 +1434,7 @@ pub fn aur_run(opts_in: AurBuildOptions) -> AurBuildResult needs { http.Client, 
             return res
         }
         write_line("==> [AUR] Checking ${foreign.len()} foreign packages via batched RPC v5...")
-        let co = check_outdated(foreign, opts.rpc_url.clone())?
+        let co = check_outdated(foreign, opts.rpc_url)?
         outdated = co.0
     }
     res.outdated = outdated.clone()
@@ -1285,7 +1446,7 @@ pub fn aur_run(opts_in: AurBuildOptions) -> AurBuildResult needs { http.Client, 
     write_line("==> [AUR] ${outdated.len()} outdated package(s):")
     for p in outdated {
         let tag = if p.is_bin { "bin" } else if p.is_vcs { "vcs" } else { "src" }
-        write_line("    ${pad_right(p.name.clone(), 28)} ${pad_right(p.installed_version.clone(), 18)} -> ${pad_right(p.aur_version.clone(), 18)} [${tag}]")
+        write_line("    ${pad_right(p.name, 28)} ${pad_right(p.installed_version, 18)} -> ${pad_right(p.aur_version, 18)} [${tag}]")
     }
     if opts.dry_run {
         res.elapsed_ns = timer.elapsed_ns().to_i64()
@@ -1296,7 +1457,7 @@ pub fn aur_run(opts_in: AurBuildOptions) -> AurBuildResult needs { http.Client, 
         .None => {
             write_line("==> [AUR] Syncing PKGBUILDs concurrently (shallow clones -> ${opts.cache_dir})...")
             let conc = if opts.concurrency > 6 { opts.concurrency } else { 6 }
-            sync_repos(outdated.clone(), opts.cache_dir.clone(), opts.git_base_url.clone(), conc)
+            sync_repos(outdated, opts.cache_dir, opts.git_base_url, conc)
         },
     }
     res.cloned_repos = synced.paths.len()
@@ -1310,7 +1471,7 @@ pub fn aur_run(opts_in: AurBuildOptions) -> AurBuildResult needs { http.Client, 
             approved.insert(base.clone())
         }
     } else {
-        let app = review_pkgbuilds(outdated.clone(), synced.clone())?
+        let app = review_pkgbuilds(outdated, synced)?
         for b in app.items_view() {
             approved.insert(b.clone())
         }
@@ -1320,13 +1481,13 @@ pub fn aur_run(opts_in: AurBuildOptions) -> AurBuildResult needs { http.Client, 
         res.elapsed_ns = timer.elapsed_ns().to_i64()
         return res
     }
-    let pkgdest_existed = fs_lstat_opt(opts.pkg_dest.clone()) is .Some(_)
-    let pmk: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(opts.pkg_dest.clone())
+    let pkgdest_existed = fs_lstat_opt(opts.pkg_dest) is .Some(_)
+    let pmk: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(opts.pkg_dest)
     if pmk is .Err(_) {
         fail AppError { msg: "create PKGDEST ${opts.pkg_dest} failed" }
     }
     if !pkgdest_existed {
-        chmod_path_700(opts.pkg_dest.clone())?
+        chmod_path_700(opts.pkg_dest)?
     }
     // drop a hot sudo ticket before running untrusted PKGBUILDs
     let mutk: Vec<str> = ["-k"]
@@ -1361,14 +1522,14 @@ pub fn aur_run(opts_in: AurBuildOptions) -> AurBuildResult needs { http.Client, 
         wi += 1
     }
 
-    let layers = group_by_layers(outdated.clone())
+    let layers = group_by_layers(outdated)
     let built_bases: Set<str> = Set.new()
     let failed_pkgs: Set<str> = Set.new()
     let li: u64 = 0
     for layer in layers {
         let to_build: Vec<OutdatedPkg> = []
         for p in layer {
-            if has_failed_dep(p.clone(), failed_pkgs.clone()) {
+            if has_failed_dep(p, failed_pkgs) {
                 res.failed.push(AurBuildFailure { name: p.name.clone(), err: "skipped due to failed AUR dependency" })
                 failed_pkgs.insert(p.name.clone())
                 continue
@@ -1388,7 +1549,7 @@ pub fn aur_run(opts_in: AurBuildOptions) -> AurBuildResult needs { http.Client, 
             continue
         }
         if !opts.no_install {
-            let dr: Result<(), AppError> = try install_missing_repo_deps(to_build.clone(), outdated.clone())
+            let dr: Result<(), AppError> = try install_missing_repo_deps(to_build, outdated)
             if dr is .Err(e) {
                 write_line("==> [AUR] Warning: batched repo dep install failed (${e.msg}); falling back to per-package syncdeps")
             }
@@ -1396,13 +1557,13 @@ pub fn aur_run(opts_in: AurBuildOptions) -> AurBuildResult needs { http.Client, 
         let build_workers = if opts.concurrency > to_build.len() { to_build.len() } else if opts.concurrency < 1 { 1 } else { opts.concurrency }
         write_line("==> [AUR] Layer ${li + 1}/${layers.len()}: prefetching sources & building ${to_build.len()} package base(s) (workers=${build_workers})...")
         let pconc = if opts.concurrency > 4 { opts.concurrency } else { 4 }
-        prefetch_sources(to_build.clone(), synced.paths.clone(), opts.pkg_dest.clone(), pconc)
+        prefetch_sources(to_build, synced.paths, opts.pkg_dest, pconc)
         let mutk2: Vec<str> = ["-k"]
         let kr2: Result<std.sys.Output, AppError> = try run_prog_status("sudo", mutk2)
         let _ = kr2
         let cpus = std.os.cpu_count()
         let per_worker_jobs = std.num.max(cpus / build_workers, 1)
-        let built_res = build_layer_parallel(to_build.clone(), synced.paths.clone(), wanted_by_base.clone(), opts.pkg_dest.clone(), build_workers, per_worker_jobs)
+        let built_res = build_layer_parallel(to_build, synced.paths, wanted_by_base, opts.pkg_dest, build_workers, per_worker_jobs)
         let layer_files = built_res.0
         let layer_fails = built_res.1
         for bf in move layer_fails {

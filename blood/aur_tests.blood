@@ -71,7 +71,7 @@ test "aur split package filter" {
         }
         let listOut = "${pkgDest}/foo-1.0-1-x86_64.pkg.tar\n${pkgDest}/foo-extra-1.0-1-x86_64.pkg.tar\n${pkgDest}/foo-debug-1.0-1-x86_64.pkg.tar\n${pkgDest}/foo-debug-tools-1.0-1-x86_64.pkg.tar\n/tmp/outside-1.0-1-x86_64.pkg.tar\n"
         let wanted: Vec<str> = ["foo", "foo-debug-tools"]
-        let kept = filter_built_package_files(listOut, pkgDest.clone(), wanted)
+        let kept = filter_built_package_files(listOut, pkgDest, wanted)
         assert kept.len() == 2
         assert path_base(kept[0].clone()) == "foo-1.0-1-x86_64.pkg.tar"
         assert path_base(kept[1].clone()) == "foo-debug-tools-1.0-1-x86_64.pkg.tar"
@@ -91,9 +91,9 @@ fn run_git_test(dir: str, args: Vec<str>) -> () needs { std.sys.Process } fails 
     std.sys.arg(mut c, "-c")
     std.sys.arg(mut c, "gpg.format=openpgp")
     for a in args {
-        std.sys.arg(mut c, a.clone())
+        std.sys.arg(mut c, a)
     }
-    std.sys.in_dir(mut c, dir.clone())
+    std.sys.in_dir(mut c, dir)
     let o = run_cmd_status(c)?
     if !exit_is_success(o.status) {
         fail AppError { msg: "git failed: ${o.stderr.trim()}" }
@@ -108,27 +108,153 @@ test "aur sync repos dirty and update" {
         let bare = t.join("demo.git")?
         let work = t.join("work")?
         let cache = t.join("cache")?
-        run_git_test(remoteRoot.clone(), ["init", "--bare", bare.clone()])?
-        run_git_test(remoteRoot.clone(), ["clone", bare.clone(), work.clone()])?
+        run_git_test(remoteRoot, ["init", "--bare", bare.clone()])?
+        run_git_test(remoteRoot, ["clone", bare.clone(), work.clone()])?
         std.sys.write_text("${work}/PKGBUILD", "pkgver=1.0\n")?
-        run_git_test(work.clone(), ["add", "PKGBUILD"])?
-        run_git_test(work.clone(), ["commit", "-m", "v1"])?
-        run_git_test(work.clone(), ["push", "origin", "HEAD"])?
+        run_git_test(work, ["add", "PKGBUILD"])?
+        run_git_test(work, ["commit", "-m", "v1"])?
+        run_git_test(work, ["push", "origin", "HEAD"])?
         let pkgs: Vec<OutdatedPkg> = [make_outdated_simple("demo", "demo")]
-        let sr1 = sync_repos(pkgs.clone(), cache.clone(), remoteRoot.clone(), 2)
+        let sr1 = sync_repos(pkgs, cache, remoteRoot, 2)
         assert sr1.errors.len() == 0
         let p1 = sr1.paths.lookup("demo")
         assert p1 is .Some(_)
         let dir1 = p1 ?? ""
         std.sys.write_text("${dir1}/PKGBUILD", "dirty\n")?
         std.sys.write_text("${work}/PKGBUILD", "pkgver=2.0\n")?
-        run_git_test(work.clone(), ["commit", "-am", "v2"])?
-        run_git_test(work.clone(), ["push", "origin", "HEAD"])?
+        run_git_test(work, ["commit", "-am", "v2"])?
+        run_git_test(work, ["push", "origin", "HEAD"])?
         let sr2 = sync_repos(pkgs, cache, remoteRoot, 2)
         assert sr2.errors.len() == 0
         assert sr2.prev_commits.lookup("demo") is .Some(_)
         let dir2 = sr2.paths.lookup("demo") ?? ""
         let got = fs_read_text("${dir2}/PKGBUILD")?
         assert got.trim() == "pkgver=2.0"
+    }
+}
+
+test "aur vercmp filename and layer fallback" {
+    let cases: Vec<(str, str, i64)> = [
+        ("1.0a-1", "1.0-1", -1),
+        ("1.0.1-1", "1.0-1", 1),
+        ("1.01-1", "1.1-1", 0),
+        ("2:1.0-1", "1:9.9-9", 1),
+        ("1.0-1", "1.0-2", -1),
+        ("1.0-1", "1.0", 0),
+        ("1.0-1", "1.0-10", -1),
+    ]
+    for c in cases {
+        assert compare_versions(c.0.clone(), c.1.clone()) == c.2
+    }
+    assert parse_pkg_name_from_filename("my-pkg-2.3.4-1-any.pkg.tar.zst") == "my-pkg"
+    assert parse_pkg_name_from_filename("foo-1.0-1-x86_64.pkg.tar") == "foo"
+    assert parse_pkg_name_from_filename("broken.pkg.tar") == ""
+    assert parse_pkg_name_from_filename("-1.0-1-x86_64.pkg.tar") == ""
+    assert strip_version_constraint("foo>=1.2:3") == "foo"
+    assert is_bin_package("app-appimage") && is_bin_package("app-bin") && !is_bin_package("bin")
+    assert is_vcs_package("x-git") && is_vcs_package("x-svn") && !is_vcs_package("x")
+    assert strip_vcs_suffix("x-git") == "x"
+    let a = OutdatedPkg {
+        name: "a", installed_version: "1.0-1", aur_version: "1.0-1", package_base: "a",
+        depends: ["b"], make_depends: [], check_depends: [], is_vcs: false, is_bin: false,
+    }
+    let b = OutdatedPkg {
+        name: "b", installed_version: "1.0-1", aur_version: "1.0-1", package_base: "b",
+        depends: ["a"], make_depends: [], check_depends: [], is_vcs: false, is_bin: false,
+    }
+    let layers = group_by_layers([a, b])
+    assert layers.len() == 1 && layers[0].len() == 2
+    assert layers[0][0].name == "a" && layers[0][1].name == "b"
+    let foreign = parse_foreign_list("alpha 1.2-1\nbeta 2.0-1\n\nbadline\n")
+    assert foreign.len() == 2 && foreign[1].name == "beta"
+}
+
+test "aur rpc filtering and error paths" {
+    let body = r#"{"version":5,"type":"multiinfo","resultcount":3,"results":[{"Name":"good-pkg","PackageBase":"good-pkg","Version":"1.0-1","NumVotes":10},{"Name":"../evil","Version":"1.0-1","NumVotes":10},{"Name":"also_good","PackageBase":"../bad","Version":"1.0-1","NumVotes":10}]}"#
+    let bodyv: Vec<u8> = std.bytes.of_str(body)
+    let cfg = http.ClientStubConfig.empty().with_route(http.StubRoute {
+        method: .Some(.Get),
+        matcher: .Any,
+        reply: .Ok { status: 200, headers: http.ClientHeaders.new(), body: bodyv },
+    })
+    provide { http.Client.Stub(cfg) } {
+        let info = fetch_aur_info_timed("https://aur.test/rpc", ["good-pkg"], 1000)?
+        assert info.len() == 1 && info.contains("good-pkg")
+    }
+    let err_body: Vec<u8> = std.bytes.of_str("err")
+    let cfg2 = http.ClientStubConfig.empty().with_route(http.StubRoute {
+        method: .Some(.Get),
+        matcher: .Any,
+        reply: .Ok { status: 500, headers: http.ClientHeaders.new(), body: err_body },
+    })
+    provide { http.Client.Stub(cfg2) } {
+        let r: Result<Map<str, AurPackage>, AppError> = try fetch_aur_info_timed("https://aur.test/rpc", ["x"], 1000)
+        assert r is .Err(_)
+    }
+    let rpc_err: Vec<u8> = std.bytes.of_str(r#"{"version":5,"type":"error","error":"boom","resultcount":0,"results":[]}"#)
+    let cfg3 = http.ClientStubConfig.empty().with_route(http.StubRoute {
+        method: .Some(.Get),
+        matcher: .Any,
+        reply: .Ok { status: 200, headers: http.ClientHeaders.new(), body: rpc_err },
+    })
+    provide { http.Client.Stub(cfg3) } {
+        let r2: Result<Map<str, AurPackage>, AppError> = try fetch_aur_info_timed("https://aur.test/rpc", ["x"], 1000)
+        assert r2 is .Err(_)
+    }
+}
+
+test "aur sync rejects unsafe package base" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let t = std.test.TempDir.with_prefix("aursafe")?
+        defer std.test.TempDir.close_quiet(move t)
+        let cache = t.join("cache")?
+        let pkgs: Vec<OutdatedPkg> = [make_outdated_simple("x", "../evil")]
+        let sr = sync_repos(pkgs, cache, "file:///nonexistent", 1)
+        assert sr.errors.len() == 1 && sr.paths.len() == 0
+    }
+}
+
+test "aur pkgbuild verifysource static proof is conservative" {
+    let simple = "pkgname=demo\npkgver=1\npkgdesc='mock'\npackage() {\n  mkdir -p \"$$pkgdir/usr/share/demo\"\n  echo mock > \"$$pkgdir/usr/share/demo/marker\"\n}\n"
+    assert !pkgbuild_text_needs_verifysource(simple)
+    let uncertain: Vec<str> = [
+        "source=('x')\n",
+        "source+=('x')\n",
+        "source_x=(a)\n",
+        "source[0]=a\n",
+        "source = (a)\n",
+        "source=(a')\n",
+        "# keep-me\nsource=(a)\n",
+        "eval 'source=(a)'\n",
+        "eval \"$(echo hi)\"\n",
+        "declare -a source\n",
+        "typeset -a source\n",
+        "read source\n",
+        "mapfile -t source\n",
+        "printf -v source x\n",
+        "x=source; $$x\n",
+        "a=$$(printf source)\n",
+        "a=`echo hi`\n",
+        "x=$${y}\n",
+        ". ./helper\n",
+        "source ./helper\n",
+        "shopt -s expand_aliases\n",
+        "alias s=source\n",
+        "trap 'echo hi' DEBUG\n",
+        "cd \"$$srcdir\" && bash build.sh\n",
+        "\"$$pkgdir/evil\"\n",
+        "a=sou\nb=rce\nexport \"$$a$$b=url\"\n",
+        "a=sou\nb=rce\nv=$$a$$b\n$$v ./evil\n",
+        "getopts ab v\n",
+        "getopts ab source\n",
+        "readonly x=1\n",
+        "let x=1\n",
+        "coproc echo hi\n",
+        "unset x\n",
+        "pkgdir=/tmp\necho $$HOME/no\n",
+        "x=$$other\n",
+    ]
+    for u in uncertain {
+        assert pkgbuild_text_needs_verifysource(u)
     }
 }

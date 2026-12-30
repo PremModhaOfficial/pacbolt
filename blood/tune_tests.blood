@@ -1,7 +1,7 @@
 namespace pacbolt
 
 test "tune patchers safety and unified diff" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, PboltSys } {
         let raw = "[options]\n# ParallelDownloads controls how many streams pacman opens\n#ParallelDownloads = 3\nParallelDownloads = 5\n\n[core]\nInclude = /etc/pacman.d/mirrorlist\n"
         let patched = patch_pacman_conf(raw, 12)?
         let summary = patched.1
@@ -49,24 +49,24 @@ test "tune patchers safety and unified diff" {
         defer std.test.TempDir.close_quiet(move t)
         let target = t.join("reflector.conf")?
         let bodyRf = "# Custom header\n--ipv4\n--age 12\n--latest 5\n--sort age\n"
-        std.sys.write_text(target, bodyRf.clone())?
+        std.sys.write_text(target, bodyRf)?
         let fd = std.sys.Fs.open(target, .ReadWrite)?
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.set_file_mode(fd, 0o640)?
         let ch = TuneChange { path: target.clone(), summary: [], old_body: bodyRf.clone(), new_body: rfNext.0.clone(), diff: "", changed: true, validator: "" }
         let backups = tune_apply([ch])?
         assert backups.len() == 1
-        let st_opt = fs_lstat_opt(target.clone())
+        let st_opt = fs_lstat_opt(target)
         match st_opt {
             .Some(st2) => assert (st2.mode & 0o777) == 0o640,
             .None => assert false,
         }
         let linkPath = t.join("symlink.conf")?
-        std.sys.Fs.symlink(target.clone(), linkPath)?
+        std.sys.Fs.symlink(target, linkPath)?
         let ch2 = TuneChange { path: linkPath.clone(), summary: [], old_body: "a", new_body: "b", diff: "", changed: true, validator: "" }
         let ar: Result<Vec<str>, AppError> = try tune_apply([ch2])
         assert ar is .Err(_)
-        let ch3 = TuneChange { path: target.clone(), summary: [], old_body: bodyRf.clone(), new_body: "if then (\n".clone(), diff: "", changed: true, validator: "bash-n" }
+        let ch3 = TuneChange { path: target.clone(), summary: [], old_body: bodyRf.clone(), new_body: "if then (\n", diff: "", changed: true, validator: "bash-n" }
         let br: Result<Vec<str>, AppError> = try tune_apply([ch3])
         assert br is .Err(_)
         let entries = fs_list(t.path())?
@@ -74,4 +74,63 @@ test "tune patchers safety and unified diff" {
             assert !e.name.starts_with(".pacbolt-tune")
         }
     }
+}
+
+test "tune insertion bounds backups and idempotence" {
+    provide { std.sys.Host, std.os.Libc, PboltSys } {
+        let raw = "[options]\n# ParallelDownloads controls concurrency\n\n[core]\nServer = x\n"
+        let patched = patch_pacman_conf(raw, 12)?
+        let body = patched.0
+        assert body.contains("# ParallelDownloads controls concurrency")
+        assert body.contains("\nParallelDownloads = 12\n")
+        assert std.text.count(body, "ParallelDownloads =") == 1
+        let r0: Result<(str, Vec<str>), AppError> = try patch_pacman_conf(raw, 0)
+        assert r0 is .Err(_)
+        let r33: Result<(str, Vec<str>), AppError> = try patch_pacman_conf(raw, 33)
+        assert r33 is .Err(_)
+
+        let rfRaw = "--sort age\n--ipv4 # keep\n--exclude foo\n"
+        let rf1 = patch_reflector_conf(rfRaw, "India")
+        assert rf1.0.contains("--ipv4 # keep") && rf1.0.contains("--exclude foo")
+        assert rf1.0.contains("--sort rate") && rf1.0.contains("--country India")
+        assert rf1.1.len() > 0
+        let rf2 = patch_reflector_conf(rf1.0, "India")
+        assert rf2.1.len() == 0 && rf2.0 == rf1.0
+
+        assert unified_diff("a\nb\n", "a\nb\n", 2) == ""
+        let drop = render_makepkg_drop_in(4, false, false, false, false)
+        assert drop.0.contains("MAKEFLAGS=\"-j4\"")
+        assert !drop.0.contains("BUILDDIR") && !drop.0.contains("OPTIONS") && !drop.0.contains("BUILDENV")
+        assert drop.1.len() == 2
+
+        let t = std.test.TempDir.with_prefix("tune2")?
+        defer std.test.TempDir.close_quiet(move t)
+        let target = t.join("reflector.conf")?
+        std.sys.write_text(target, "old-body\n")?
+        let fd = std.sys.Fs.open(target, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0o640)?
+        let ch = TuneChange { path: target.clone(), summary: [], old_body: "old-body\n", new_body: "new-body\n", diff: "", changed: true, validator: "" }
+        let backups = tune_apply([ch])?
+        assert backups.len() == 1
+        assert fs_read_text(backups[0])? == "old-body\n"
+        assert fs_read_text(target)? == "new-body\n"
+        match fs_lstat_opt(backups[0]) {
+            .Some(st) => assert (st.mode & 0o777) == 0o640,
+            .None => assert false,
+        }
+    }
+}
+
+test "reflector preserves sibling flags and inline comments" {
+    let base = "--sort age --ipv4 # keep-me\n--save /etc/pacman.d/mirrorlist\n--protocol https\n--latest 30\n--number 15\n"
+    let p = patch_reflector_conf(base, "")
+    assert p.0 == "--sort rate --ipv4 # keep-me\n--save /etc/pacman.d/mirrorlist\n--protocol https\n--latest 30\n--number 15\n"
+    assert p.1.len() == 1 && p.1[0] == "Set --sort rate"
+    let p2 = patch_reflector_conf(p.0, "")
+    assert p2.1.len() == 0 && p2.0 == p.0
+    let base2 = "--country 'United States' --ipv4 # c\n--sort age\n"
+    let p3 = patch_reflector_conf(base2, "India")
+    assert p3.0.starts_with("--country India --ipv4 # c\n")
+    assert p3.0.contains("\n--sort rate\n")
 }

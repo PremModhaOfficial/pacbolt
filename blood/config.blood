@@ -209,7 +209,8 @@ fn parse_pacman_file(
                             let n = std.num.parse_u64(val)?
                             .Some(n)
                         } catch {
-                            _ => .None,
+                            std.Malformed { .. } => .None,
+                            std.Overflow { .. } => .None,
                         }
                         if parsed is .Some(n) {
                             if n > 0 {

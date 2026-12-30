@@ -241,41 +241,49 @@ fn probe_ttfb(
     let tpl = "${root}/$$repo/os/$$arch"
     let target = "${root}/${probe_path}"
     let timer = std.time.Timer.start()
-    let resp = http_get(target, [("Range", "bytes=0-0")], timeout_ms, 4096) catch {
+    let resp = http_open_stream(
+        target,
+        [("Range", "bytes=0-0")],
+        timeout_ms,
+        timeout_ms,
+        timeout_ms,
+        timeout_ms,
+        4096,
+        USER_AGENT.clone(),
+    ) catch {
         e => {
             let elapsed = timer.elapsed_ns().to_i64()
-            if http_error_is_body_too_large(e.msg.clone()) {
-                return MirrorResult {
-                    candidate: c.clone(),
-                    server_template: tpl.clone(),
-                    ttfb_ns: elapsed,
-                    total_ns: elapsed,
-                    bytes: 0,
-                    speed_mbs: 0.0,
-                    rank_score: 0.0,
-                    err: "",
-                }
-            }
             return mirror_err_result(c, tpl, elapsed, 0, e.msg)
         },
     }
-    let elapsed = timer.elapsed_ns().to_i64()
     let st = resp.status
-    if st != 200 && st != 206 {
-        return mirror_err_result(c, tpl, elapsed, elapsed, "HTTP ${st}")
-    }
-    let ct = match resp.header("content-type") {
+    let ct = match http.OpenedResponse.header(resp, "content-type") {
         .Some(v) => ascii_lower(v),
         .None => "",
     }
+    let (_, _, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move resp)
+    if st != 200 && st != 206 {
+        let elapsed = timer.elapsed_ns().to_i64()
+        http.Client.close_body_quiet(move body)
+        return mirror_err_result(c, tpl, elapsed, elapsed, "HTTP ${st}")
+    }
     if ct.contains("text/html") {
+        let elapsed = timer.elapsed_ns().to_i64()
+        http.Client.close_body_quiet(move body)
         return mirror_err_result(c, tpl, elapsed, elapsed, "unexpected text/html response (captive portal or error page)")
     }
+    let ttfb = timer.elapsed_ns().to_i64()
+    if st == 206 {
+        let _ = http_drain_body(move body, 4096)
+    } else {
+        http.Client.close_body_quiet(move body)
+    }
+    let total = timer.elapsed_ns().to_i64()
     MirrorResult {
         candidate: c.clone(),
         server_template: tpl.clone(),
-        ttfb_ns: elapsed,
-        total_ns: elapsed,
+        ttfb_ns: ttfb,
+        total_ns: total,
         bytes: 0,
         speed_mbs: 0.0,
         rank_score: 0.0,
@@ -288,71 +296,96 @@ fn probe_throughput(
     probe_path: str,
     max_bytes: u64,
     timeout_ms: u64,
-    known_ttfb_ns: i64,
 ) -> MirrorResult needs { http.Client, std.sys.Clock } {
     let root = trim_right_slash(c.url)
     let tpl = "${root}/$$repo/os/$$arch"
     let target = "${root}/${probe_path}"
     let timer = std.time.Timer.start()
     let range = if max_bytes > 0 { "bytes=0-${max_bytes - 1}" } else { "bytes=0-0" }
-    let io_timeout = timeout_ms * 2
-    let first: Result<http.ClientResponse, AppError> = try {
-        let r = http_get(target.clone(), [("Range", range.clone())], io_timeout, max_bytes)?
-        .Ok(r)
-    } catch {
-        e => .Err(e),
-    }
-    let got_pair: (http.ClientResponse, i64) = match first {
-        .Ok(r) => (r, timer.elapsed_ns().to_i64()),
-        .Err(e) => {
-            if http_error_is_body_too_large(e.msg.clone()) {
-                let timer2 = std.time.Timer.start()
-                let big_cap: u64 = 64 * 1024 * 1024
-                let cap2 = if max_bytes < big_cap { big_cap } else { max_bytes }
-                let r2 = http_get(target.clone(), [("Range", range.clone())], io_timeout, cap2) catch {
-                    e2 => {
-                        let el2 = timer2.elapsed_ns().to_i64()
-                        return mirror_err_result(c, tpl, el2, known_ttfb_ns, e2.msg)
-                    },
-                }
-                (r2, timer2.elapsed_ns().to_i64())
-            } else {
-                let elapsed = timer.elapsed_ns().to_i64()
-                return mirror_err_result(c, tpl, elapsed, known_ttfb_ns, e.msg)
-            }
+    let resp = http_open_stream(
+        target,
+        [("Range", range)],
+        timeout_ms,
+        timeout_ms,
+        timeout_ms,
+        timeout_ms,
+        max_bytes,
+        USER_AGENT.clone(),
+    ) catch {
+        e => {
+            let elapsed = timer.elapsed_ns().to_i64()
+            return mirror_err_result(c, tpl, elapsed, 0, e.msg)
         },
     }
-    let resp = got_pair.0
-    let total_ns = got_pair.1
     let st = resp.status
-    if st != 200 && st != 206 {
-        return mirror_err_result(c, tpl, total_ns, known_ttfb_ns, "HTTP ${st}")
-    }
-    let ct = match resp.header("content-type") {
+    let ct = match http.OpenedResponse.header(resp, "content-type") {
         .Some(v) => ascii_lower(v),
         .None => "",
     }
+    let (_, _, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move resp)
+    if st != 200 && st != 206 {
+        let elapsed = timer.elapsed_ns().to_i64()
+        http.Client.close_body_quiet(move body)
+        return mirror_err_result(c, tpl, elapsed, elapsed, "HTTP ${st}")
+    }
     if ct.contains("text/html") {
-        return mirror_err_result(c, tpl, total_ns, known_ttfb_ns, "unexpected text/html response (captive portal or error page)")
+        let elapsed = timer.elapsed_ns().to_i64()
+        http.Client.close_body_quiet(move body)
+        return mirror_err_result(c, tpl, elapsed, elapsed, "unexpected text/html response (captive portal or error page)")
     }
-    let bytes = resp.body.len()
-    if bytes == 0 {
-        return mirror_err_result(c, tpl, total_ns, known_ttfb_ns, "empty response")
+    let ttfb = timer.elapsed_ns().to_i64()
+    let dl_timer = std.time.Timer.start()
+    let n: u64 = 0
+    let read_err = ""
+    loop {
+        if max_bytes > 0 && n >= max_bytes {
+            break
+        }
+        let remaining: u64 = if max_bytes > n { max_bytes - n } else { 65536 }
+        let ask: u64 = if remaining > 65536 { 65536 } else { remaining }
+        let chunk_res: Result<http.ClientBodyChunk, http.ClientError> = try {
+            let ch = http.Client.read_body(mut body, ask)?
+            .Ok(ch)
+        } catch {
+            e => .Err(e),
+        }
+        match chunk_res {
+            .Ok(chunk) => {
+                n += chunk.data.len()
+                if chunk.done {
+                    break
+                }
+            },
+            .Err(e) => {
+                read_err = http.ClientError.describe(e)
+                break
+            },
+        }
     }
-    let ttfb = if known_ttfb_ns > 0 { known_ttfb_ns } else { total_ns }
-    let transfer_ns = total_ns - ttfb
-    let eff_ns = if transfer_ns < 5_000_000 { total_ns } else { transfer_ns }
+    let total_ns = timer.elapsed_ns().to_i64()
+    let dl_ns = dl_timer.elapsed_ns().to_i64()
+    http.Client.close_body_quiet(move body)
+    if n == 0 {
+        if read_err != "" {
+            return mirror_err_result(c, tpl, total_ns, ttfb, read_err)
+        }
+        return mirror_err_result(c, tpl, total_ns, ttfb, "empty response")
+    }
+    if read_err != "" && n < 65536 {
+        return mirror_err_result(c, tpl, total_ns, ttfb, read_err)
+    }
+    let eff_ns = if dl_ns < 5_000_000 { total_ns } else { dl_ns }
     if eff_ns <= 0 {
         return mirror_err_result(c, tpl, total_ns, ttfb, "invalid timing")
     }
-    let speed = (bytes.to_f64() / 1048576.0) / (eff_ns.to_f64() / 1_000_000_000.0)
+    let speed = (n.to_f64() / 1048576.0) / (eff_ns.to_f64() / 1_000_000_000.0)
     let latency_penalty = 1.0 + (ttfb.to_f64() / 1_000_000_000.0) * 0.8
     MirrorResult {
         candidate: c.clone(),
         server_template: tpl.clone(),
         ttfb_ns: ttfb,
         total_ns,
-        bytes,
+        bytes: n,
         speed_mbs: speed,
         rank_score: speed / latency_penalty,
         err: "",
@@ -362,7 +395,7 @@ fn probe_throughput(
 pub fn mirrors_benchmark(
     candidates: Vec<MirrorCandidate>,
     opts: MirrorOptions,
-) -> Vec<MirrorResult> needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+) -> Vec<MirrorResult> needs { http.Client, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio } {
     if candidates.len() == 0 {
         return []
     }
@@ -375,39 +408,54 @@ pub fn mirrors_benchmark(
     let stage1_conc = if opts.concurrency > 0 { opts.concurrency } else { 30 }
     let stage2_limit: u64 = std.num.max(opts.top + 5, 20)
     let failed_results: Vec<MirrorResult> = []
+    let throughput_targets: Vec<MirrorCandidate> = []
 
-    let conc = if stage1_conc > candidates.len() { candidates.len() } else { stage1_conc }
-    let ttfb_timeout = if candidates.len() > stage2_limit {
-        if timeout_ms > 2500 { 2500 } else { timeout_ms }
+    if candidates.len() > stage2_limit {
+        let conc = if stage1_conc > candidates.len() { candidates.len() } else { stage1_conc }
+        let ttfb_timeout = if timeout_ms > 2500 { 2500 } else { timeout_ms }
+        let source = candidates.clone()
+        let screened: Vec<MirrorResult> = std.tasks.for_n_bounded(source.len(), conc, { i =>
+            probe_ttfb(source[i], probe_path.clone(), ttfb_timeout)
+        })
+        let live: Vec<MirrorResult> = []
+        for r in move screened {
+            if r.err == "" {
+                live.push(move r)
+            } else {
+                failed_results.push(move r)
+            }
+        }
+        live.sort_by { a, b =>
+            if a.ttfb_ns < b.ttfb_ns { .Less } else if a.ttfb_ns > b.ttfb_ns { .Greater } else { .Equal }
+        }
+        if live.len() > stage2_limit {
+            live.truncate(stage2_limit)
+        }
+        for r in live {
+            throughput_targets.push(r.candidate.clone())
+        }
     } else {
-        timeout_ms
-    }
-    let source = candidates.clone()
-    let screened: Vec<MirrorResult> = std.tasks.for_n_bounded(source.len(), conc, { i =>
-        probe_ttfb(source[i], probe_path.clone(), ttfb_timeout)
-    })
-    let live: Vec<MirrorResult> = []
-    for r in move screened {
-        if r.err == "" {
-            live.push(move r)
-        } else {
-            failed_results.push(move r)
+        for c in candidates {
+            throughput_targets.push(c.clone())
         }
     }
-    live.sort_by { a, b =>
-        if a.ttfb_ns < b.ttfb_ns { .Less } else if a.ttfb_ns > b.ttfb_ns { .Greater } else { .Equal }
-    }
-    if live.len() > stage2_limit {
-        live.truncate(stage2_limit)
-    }
 
-    let stage2_conc = if live.len() < 3 { live.len() } else { 3 }
-    let tsource = live.clone()
-    let results: Vec<MirrorResult> = if live.len() == 0 {
+    let stage2_conc = if throughput_targets.len() < 3 { throughput_targets.len() } else { 3 }
+    let total_targets = throughput_targets.len()
+    let progress = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move progress)
+    let tsource = throughput_targets.clone()
+    let results: Vec<MirrorResult> = if total_targets == 0 {
         []
     } else {
-        std.tasks.for_n_bounded(live.len(), stage2_conc, { i =>
-            probe_throughput(tsource[i].candidate, probe_path.clone(), max_bytes, timeout_ms, tsource[i].ttfb_ns)
+        std.tasks.for_n_bounded(total_targets, stage2_conc, { i =>
+            let r = probe_throughput(tsource[i].clone(), probe_path.clone(), max_bytes, timeout_ms)
+            std.sync.Shared.with_mutex(progress, { mut count =>
+                count += 1
+                let line = "\r    Throughput tested ${count}/${total_targets} finalists..."
+                out_str(line)
+            })
+            r
         })
     }
     for f in move failed_results {
@@ -471,15 +519,28 @@ pub fn write_mirrorlist_atomically(
     path: str,
     content: str,
     backup: bool,
-) -> str needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { AppError } {
+) -> str needs { std.sys.Fs, std.os.Libc, std.sys.Clock, PboltSys } fails { AppError } {
     let mode: u32 = 0o644
+    let owner_uid: i32 = -1
+    let owner_gid: i32 = -1
     let backup_path = ""
-    let st_opt = fs_lstat_checked(path.clone())?
+    let st_opt = fs_lstat_checked(path)?
     if st_opt is .Some(st) {
         if st.kind == std.sys.FileKind.Symlink {
             fail AppError { msg: "refusing to replace symlink $path" }
         }
         mode = (st.mode & 0o777).to_u32()
+        let euid: u32 = std.os.current_euid() ?? 0xFFFFFFFF
+        if euid == 0 {
+            let lr: Result<std.sys.CStat, std.os.Errno> = try std.os.lstat(path)
+            match lr {
+                .Ok(cst) => {
+                    owner_uid = std.sys.stat_uid(cst).to_i32()
+                    owner_gid = std.sys.stat_gid(cst).to_i32()
+                },
+                .Err(_) => (),
+            }
+        }
         if backup {
             let orig: Vec<u8> = try {
                 std.sys.Fs.read(path)?
@@ -487,9 +548,9 @@ pub fn write_mirrorlist_atomically(
                 std.sys.IoError { kind, .. } => fail AppError { msg: "backup read $path: ${std.sys.IoKind.message(kind)}" },
             }
             backup_path = "${path}.pacbolt-${backup_stamp()}.bak"
-            write_exclusive_durable(backup_path, orig, mode)?
+            write_exclusive_durable_owned(backup_path, orig, mode, owner_uid, owner_gid)?
         }
     }
-    atomic_write_durable(path, content, mode)?
+    atomic_write_durable_owned(path, content, mode, owner_uid, owner_gid)?
     backup_path
 }

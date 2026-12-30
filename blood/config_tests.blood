@@ -64,3 +64,51 @@ test "url validation helpers" {
     assert url_basename("https://x.example/p/foo-1.2-1-x86_64.pkg.tar.zst?sig=abc") == "foo-1.2-1-x86_64.pkg.tar.zst"
     assert url_basename("https://m1.example/..") == ".."
 }
+
+test "config includes mirrorlist and makepkg edge parsing" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("cfg2")?
+        defer std.test.TempDir.close_quiet(move t)
+        let drop = t.join("drop")?
+        std.sys.Fs.make_dir_all(drop)?
+        std.sys.write_text("${drop}/a.conf", "ParallelDownloads = 7\nCacheDir = /tmp/c1 /tmp/c2\n")?
+        std.sys.write_text("${drop}/b.conf", "ParallelDownloads = 9\n")?
+        let mlPath = t.join("mirrorlist")?
+        std.sys.write_text(mlPath, "# With: reflector --sort rate\n# When: 2026-12-30 00:00:00 UTC\nServer = https://m1.example/$$repo/os/$$arch # primary\n#Server = https://old.example/$$repo/os/$$arch\nServer = https://m2.example/$$repo/os/$$arch\n")?
+        let pcPath = t.join("pacman.conf")?
+        std.sys.write_text(pcPath, "[options]\nInclude = ${drop}/*.conf\n[core]\nInclude = ${mlPath}\n[extra]\nServer = https://e.example/$$repo/os/$$arch\n")?
+        let pc = parse_pacman_conf(pcPath)?
+        assert pc.parallel_downloads == 9 && pc.has_parallel_downloads
+        assert pc.cache_dirs.len() == 2 && pc.cache_dir == "/tmp/c1"
+        assert pc.repos.len() == 2
+        assert pc.repos[0].name == "core" && pc.repos[0].includes.len() == 1
+        assert pc.repos[1].name == "extra" && pc.repos[1].servers.len() == 1
+        let ml = parse_mirrorlist(mlPath)?
+        assert ml.reflector_cmd == "reflector --sort rate"
+        assert ml.generated_at == "2026-12-30 00:00:00 UTC"
+        assert ml.servers.len() == 2
+        assert ml.servers[0] == "https://m1.example/$$repo/os/$$arch"
+
+        let mkPath = t.join("makepkg.conf")?
+        std.sys.write_text(mkPath, "MAKEFLAGS=\"-j8\"\nBUILDDIR=\"$$HOME/build\"\nPKGEXT='.pkg.tar.zst'\nCOMPRESSZST=(-z -c -T0 --auto-threads=logical)\nOPTIONS=(strip debug\n !lto)\nBUILDENV=(!ccache)\n")?
+        let mk = parse_makepkg_conf(mkPath)?
+        assert mk.makeflags == "-j8" && mk.has_makeflags
+        assert mk.build_dir == "$$HOME/build" && mk.has_build_dir
+        assert mk.pkg_ext == ".pkg.tar.zst"
+        assert mk.compress_zst == "(-z -c -T0 --auto-threads=logical)"
+        assert mk.debug_enabled && !mk.lto_enabled
+        assert mk.ccache_disabled && !mk.ccache_enabled
+
+        let presetDir = t.join("mkinitcpio.d")?
+        std.sys.Fs.make_dir_all(presetDir)?
+        std.sys.write_text("${presetDir}/b.preset", "")?
+        std.sys.write_text("${presetDir}/a.preset", "")?
+        std.sys.Fs.make_dir_all("${presetDir}/sub.preset")?
+        let mkiCfg = t.join("mkinitcpio.conf")?
+        std.sys.write_text(mkiCfg, "COMPRESSION=\"zstd\"\nHOOKS=(base systemd\n autodetect filesystems)\n")?
+        let mki = parse_mkinitcpio_conf(mkiCfg, presetDir)?
+        assert mki.compression == "zstd" && mki.hooks.len() == 4
+        assert mki.hooks[0] == "base" && mki.hooks[3] == "filesystems"
+        assert mki.presets.len() == 2 && mki.presets[0] == "a.preset" && mki.presets[1] == "b.preset"
+    }
+}

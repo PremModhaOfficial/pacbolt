@@ -281,8 +281,8 @@ pub fn find_cached_file(primary_dir: str, extra_dirs: Vec<str>, file_name: str, 
         if dir == "" {
             continue
         }
-        let p = path_join(dir, file_name.clone())
-        if fs_stat_opt(p.clone()) is .Some(info) {
+        let p = path_join(dir, file_name)
+        if fs_stat_opt(p) is .Some(info) {
             if info.kind == std.sys.FileKind.File {
                 let sz = info.len.to_i64()
                 if expected_size <= 0 || sz == expected_size {
@@ -348,18 +348,6 @@ fn verify_root_cache_dir_safety(dir: str) -> () needs { std.os.Libc } fails { Ap
     }
 }
 
-fn write_fd_and_close(move fd: std.os.Fd, bytes: [u8]) -> Result<(), AppError> needs { std.os.Libc } {
-    let wr: Result<(), std.os.Errno> = try std.os.write_all(fd, bytes)
-    let cl: Result<(), std.os.Errno> = try std.os.close(move fd)
-    match wr {
-        .Err(e) => .Err(AppError { msg: "write failed: ${std.os.Errno.message(e)}" }),
-        .Ok(_) => match cl {
-            .Err(e) => .Err(AppError { msg: "close failed: ${std.os.Errno.message(e)}" }),
-            .Ok(_) => .Ok(()),
-        },
-    }
-}
-
 pub struct DownloadAttempt {
     pub ok: bool,
     pub bytes: u64,
@@ -372,7 +360,7 @@ fn download_file_with_resume(
     expected_size: i64,
     timeout_ms: u64,
     user_agent: str,
-) -> DownloadAttempt needs { http.Client, std.sys.Fs, std.os.Libc } {
+) -> DownloadAttempt needs { http.Client, std.sys.Fs, std.os.Libc, std.sys.Clock } {
     let existing: i64 = 0
     if fs_lstat_opt(part_path) is .Some(info) {
         if info.kind != std.sys.FileKind.File {
@@ -397,20 +385,21 @@ fn download_file_with_resume(
     } else {
         MAX_UNBOUNDED_PKG_BYTES
     }
-    let resp = http_get_timed_ua(raw_url, headers, timeout_ms, timeout_ms, timeout_ms, 0, max_bytes, user_agent.clone()) catch {
-        e => return DownloadAttempt { ok: false, bytes: 0, err: e.msg }
+    let opened = http_open_stream(raw_url, headers, timeout_ms, timeout_ms, timeout_ms, 0, max_bytes, user_agent) catch {
+        e => return DownloadAttempt { ok: false, bytes: 0, err: e.msg },
     }
-    let st = resp.status
+    let (st, resp_headers, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
     let part_flags: i32 = 0
     let cur_existing = existing
     if st == 206 {
         if existing > 0 {
             let want = "bytes ${existing}-"
-            let cr = match resp.header("content-range") {
+            let cr = match resp_headers.get("content-range") {
                 .Some(v) => v.clone(),
                 .None => "",
             }
             if !cr.starts_with(want) {
+                http.Client.close_body_quiet(move body)
                 std.os.unlink_quiet(part_path)
                 return DownloadAttempt { ok: false, bytes: 0, err: "invalid 206 Content-Range \"$cr\" (expected \"$want\")" }
             }
@@ -425,24 +414,93 @@ fn download_file_with_resume(
         }
         part_flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC
     } else if st == 416 {
+        http.Client.close_body_quiet(move body)
         if expected_size > 0 && existing == expected_size {
             return DownloadAttempt { ok: true, bytes: 0, err: "" }
         }
         std.os.unlink_quiet(part_path)
         return DownloadAttempt { ok: false, bytes: 0, err: "HTTP 416 (reset partial)" }
     } else {
+        http.Client.close_body_quiet(move body)
         return DownloadAttempt { ok: false, bytes: 0, err: "HTTP ${st}" }
     }
     let fd = open_safe_part_file(part_path, part_flags, 0o644) catch {
-        e => return DownloadAttempt { ok: false, bytes: 0, err: e.msg }
+        e => {
+            http.Client.close_body_quiet(move body)
+            return DownloadAttempt { ok: false, bytes: 0, err: e.msg }
+        },
     }
-    let body = resp.body
-    let wr_res: Result<(), AppError> = write_fd_and_close(move fd, body)
-    match wr_res {
-        .Err(e) => return DownloadAttempt { ok: false, bytes: 0, err: e.msg },
+    let read_cap: u64 = if expected_size > 0 {
+        (expected_size - cur_existing + 1).to_u64()
+    } else {
+        MAX_UNBOUNDED_PKG_BYTES
+    }
+    let written: u64 = 0
+    let read_err = ""
+    let window_start_ns = now_ns()
+    let window_bytes: u64 = 0
+    let window_ns = timeout_ms * 1_000_000
+    loop {
+        if written >= read_cap {
+            break
+        }
+        let remaining = read_cap - written
+        let ask: u64 = if remaining > 131072 { 131072 } else { remaining }
+        let chunk_res: Result<http.ClientBodyChunk, http.ClientError> = try {
+            let c = http.Client.read_body(mut body, ask)?
+            .Ok(c)
+        } catch {
+            e => .Err(e),
+        }
+        match chunk_res {
+            .Ok(chunk) => {
+                let n = chunk.data.len()
+                if n > 0 {
+                    let wr: Result<(), std.os.Errno> = try std.os.write_all(fd, chunk.data.view_of())
+                    match wr {
+                        .Err(e) => {
+                            read_err = "write partial $part_path failed: ${std.os.Errno.message(e)}"
+                            break
+                        },
+                        .Ok(_) => (),
+                    }
+                    written += n
+                    window_bytes += n
+                }
+                if chunk.done {
+                    break
+                }
+                let now = now_ns()
+                if window_ns > 0 && now >= window_start_ns + window_ns.to_i64() {
+                    let elapsed = now - window_start_ns
+                    let rate = window_bytes.to_f64() / (elapsed.to_f64() / 1_000_000_000.0)
+                    if rate < 32768.0 {
+                        read_err = "slow mirror (${fmt_fixed(rate / 1024.0, 1)} KiB/s)"
+                        break
+                    }
+                    window_start_ns = now
+                    window_bytes = 0
+                }
+            },
+            .Err(e) => {
+                read_err = http.ClientError.describe(e)
+                break
+            },
+        }
+    }
+    http.Client.close_body_quiet(move body)
+    let cl_res: Result<(), std.os.Errno> = try std.os.close(move fd)
+    match cl_res {
+        .Err(e) => {
+            if read_err == "" {
+                read_err = "close partial $part_path failed: ${std.os.Errno.message(e)}"
+            }
+        },
         .Ok(_) => (),
     }
-    let written = body.len()
+    if read_err != "" {
+        return DownloadAttempt { ok: false, bytes: written, err: read_err }
+    }
     let total = cur_existing + written.to_i64()
     if expected_size > 0 && total != expected_size {
         std.os.unlink_quiet(part_path)
@@ -461,10 +519,6 @@ pub enum OutcomeKind {
 pub struct TaskOutcome {
     pub kind: OutcomeKind,
     pub bytes: i64,
-    pub chosen_url: str,
-    pub chosen_key: str,
-    pub cached_path: str,
-    pub need_sig: bool,
     pub err: str,
 }
 
@@ -472,30 +526,33 @@ fn download_one_task(
     task: DownloadTask,
     opts: DownloadOptions,
     pool: std.sync.Shared<std.sync.Mutex<MirrorPool>>,
-) -> TaskOutcome needs { http.Client, std.sys.Fs, std.os.Libc, std.sys.Clock } {
+) -> TaskOutcome needs { http.Client, std.sys.Fs, std.os.Libc, std.sys.Clock, PboltSys } {
     match validate_file_name(task.file_name) {
-        .Err(e) => return TaskOutcome { kind: .Failed, bytes: 0, chosen_url: "", chosen_key: "", cached_path: "", need_sig: false, err: e.msg },
+        .Err(e) => return TaskOutcome { kind: .Failed, bytes: 0, err: e.msg },
         .Ok(_) => (),
     }
+    let candidates = build_candidate_pairs(task)
     match find_cached_file(opts.cache_dir, opts.extra_cache_dirs, task.file_name, task.expected_size) {
         .Some(found) => {
             let cached_path = found.0
             let sz = found.1
-            let in_primary = path_dir(cached_path.clone()) == std.path.normalize(opts.cache_dir)
-            let need_sig = task.download_sig && in_primary && !file_exists_non_empty("${cached_path}.sig")
-            return TaskOutcome { kind: .Skipped, bytes: sz, chosen_url: "", chosen_key: "", cached_path, need_sig, err: "" }
+            let in_primary = path_dir(cached_path) == std.path.normalize(opts.cache_dir)
+            if task.download_sig && in_primary && !file_exists_non_empty("${cached_path}.sig") {
+                let sig_dst = "${cached_path}.sig"
+                download_optional_sig_with_failover(candidates, sig_dst, opts.stall_timeout_ms, opts.user_agent)
+            }
+            return TaskOutcome { kind: .Skipped, bytes: sz, err: "" }
         },
         .None => (),
     }
     let dst = path_join(opts.cache_dir, task.file_name)
     let part_path = "${dst}.pacbolt.part"
-    let candidates = build_candidate_pairs(task)
     if candidates.len() == 0 {
-        return TaskOutcome { kind: .Failed, bytes: 0, chosen_url: "", chosen_key: "", cached_path: "", need_sig: false, err: "no download URLs for ${task.file_name}" }
+        return TaskOutcome { kind: .Failed, bytes: 0, err: "no download URLs for ${task.file_name}" }
     }
     if fs_lstat_opt(part_path) is .Some(info) {
         if info.kind != std.sys.FileKind.File {
-            return TaskOutcome { kind: .Failed, bytes: 0, chosen_url: "", chosen_key: "", cached_path: "", need_sig: false, err: "refusing non-regular partial file $part_path" }
+            return TaskOutcome { kind: .Failed, bytes: 0, err: "refusing non-regular partial file $part_path" }
         }
         if task.expected_size > 0 && info.len.to_i64() > task.expected_size {
             std.os.unlink_quiet(part_path)
@@ -527,33 +584,38 @@ fn download_one_task(
         }
         tried.insert(cp.full_url.clone())
         let attempt_timer = std.time.Timer.start()
-        let res = download_file_with_resume(cp.full_url.clone(), part_path.clone(), task.expected_size, opts.stall_timeout_ms, opts.user_agent.clone())
+        let res = download_file_with_resume(cp.full_url.clone(), part_path, task.expected_size, opts.stall_timeout_ms, opts.user_agent)
         let dur_ns = attempt_timer.elapsed_ns().to_i64()
         if res.ok {
             if task.download_sig {
                 std.os.unlink_quiet("${dst}.sig")
             }
-            let rr: Result<(), std.sys.IoError> = try std.sys.Fs.rename(part_path.clone(), dst.clone())
+            let rr: Result<(), std.sys.IoError> = try std.sys.Fs.rename(part_path, dst)
             match rr {
                 .Err(_) => {
                     std.sync.Shared.with_mutex(pool, { mut p => mirror_pool_record_failure(mut p, cp.mirror_key.clone()) })
                     std.os.unlink_quiet(part_path)
-                    return TaskOutcome { kind: .Failed, bytes: 0, chosen_url: cp.full_url.clone(), chosen_key: cp.mirror_key.clone(), cached_path: "", need_sig: false, err: "rename ${task.file_name} failed" }
+                    return TaskOutcome { kind: .Failed, bytes: 0, err: "rename ${task.file_name} failed" }
                 },
                 .Ok(_) => (),
             }
             std.sync.Shared.with_mutex(pool, { mut p => mirror_pool_record_success(mut p, cp.mirror_key.clone(), res.bytes.to_i64(), dur_ns) })
-            return TaskOutcome { kind: .Downloaded, bytes: res.bytes.to_i64(), chosen_url: cp.full_url.clone(), chosen_key: cp.mirror_key.clone(), cached_path: "", need_sig: task.download_sig, err: "" }
+            if task.download_sig {
+                let ordered_cands = prioritize_candidate(candidates, cp)
+                let sig_dst = "${dst}.sig"
+                download_optional_sig_with_failover(ordered_cands, sig_dst, opts.stall_timeout_ms, opts.user_agent)
+            }
+            return TaskOutcome { kind: .Downloaded, bytes: res.bytes.to_i64(), err: "" }
         }
         std.sync.Shared.with_mutex(pool, { mut p => mirror_pool_record_failure(mut p, cp.mirror_key.clone()) })
         last_err = "${cp.full_url}: ${res.err}"
     }
     std.os.unlink_quiet(part_path)
-    TaskOutcome { kind: .Failed, bytes: 0, chosen_url: "", chosen_key: "", cached_path: "", need_sig: false, err: last_err }
+    TaskOutcome { kind: .Failed, bytes: 0, err: last_err }
 }
 
-pub fn download_optional_sig(sig_url: str, dst: str, timeout_ms: u64, user_agent: str) -> () needs { http.Client, std.sys.Fs, std.os.Libc } fails { AppError } {
-    let resp = http_get_timed_ua(sig_url, [], timeout_ms, timeout_ms, timeout_ms, 0, MAX_SIG_BYTES + 1, user_agent.clone())?
+pub fn download_optional_sig(sig_url: str, dst: str, timeout_ms: u64, user_agent: str) -> () needs { http.Client, std.sys.Fs, std.os.Libc, PboltSys } fails { AppError } {
+    let resp = http_get_timed_ua(sig_url, [], timeout_ms, timeout_ms, timeout_ms, 0, MAX_SIG_BYTES + 1, user_agent)?
     if resp.status != 200 {
         fail AppError { msg: "sig HTTP ${resp.status}" }
     }
@@ -563,7 +625,7 @@ pub fn download_optional_sig(sig_url: str, dst: str, timeout_ms: u64, user_agent
     atomic_write_durable(dst, resp.body, 0o644)?
 }
 
-pub fn download_optional_sig_with_failover(candidates: Vec<CandidatePair>, dst: str, timeout_ms: u64, user_agent: str) -> () needs { http.Client, std.sys.Fs, std.os.Libc } {
+pub fn download_optional_sig_with_failover(candidates: Vec<CandidatePair>, dst: str, timeout_ms: u64, user_agent: str) -> () needs { http.Client, std.sys.Fs, std.os.Libc, PboltSys } {
     if file_exists_non_empty(dst) {
         return
     }
@@ -572,7 +634,7 @@ pub fn download_optional_sig_with_failover(candidates: Vec<CandidatePair>, dst: 
     while i < limit {
         i += 1
         let sig_url = "${candidates[i - 1].full_url}.sig"
-        let r: Result<(), AppError> = try download_optional_sig(sig_url, dst.clone(), timeout_ms, user_agent.clone())
+        let r: Result<(), AppError> = try download_optional_sig(sig_url, dst, timeout_ms, user_agent)
         if r is .Ok(_) {
             return
         }
@@ -585,12 +647,38 @@ pub struct PreparedTask {
     pub orig_index: u64,
 }
 
-pub struct SigJob {
-    pub dst: str,
-    pub candidates: Vec<CandidatePair>,
+fn format_download_progress(
+    done: u64,
+    total: u64,
+    total_bytes: i64,
+    bytes_done: i64,
+    net_bytes: i64,
+    skipped: u64,
+    failed: u64,
+    elapsed_ns: i64,
+) -> str {
+    let pct: f64 = 0.0
+    if total_bytes > 0 {
+        pct = bytes_done.to_f64() / total_bytes.to_f64() * 100.0
+        if pct > 100.0 {
+            pct = 100.0
+        }
+        if pct < 0.0 {
+            pct = 0.0
+        }
+    }
+    let speed: f64 = 0.0
+    if elapsed_ns > 0 {
+        speed = (net_bytes.to_f64() / 1048576.0) / (elapsed_ns.to_f64() / 1_000_000_000.0)
+    }
+    let pct_s = pad_left(fmt_fixed(pct, 1), 5)
+    let bd = fmt_fixed(bytes_done.to_f64() / 1048576.0, 1)
+    let bt = fmt_fixed(total_bytes.to_f64() / 1048576.0, 1)
+    let sp = fmt_fixed(speed, 2)
+    "\r    [${done}/${total} pkgs] ${pct_s}% | ${bd}/${bt} MiB | ${sp} MiB/s | cached=${skipped} fail=${failed}   "
 }
 
-pub fn downloader_run(tasks: Vec<DownloadTask>, opts: DownloadOptions) -> BatchResult needs { http.Client, std.sys.Clock, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { AppError } {
+pub fn downloader_run(tasks: Vec<DownloadTask>, opts: DownloadOptions) -> BatchResult needs { http.Client, std.sys.Clock, std.sys.Fs, std.os.Libc, std.tasks.Tasks, PboltSys, std.sys.Stdio } fails { AppError } {
     if opts.cache_dir == "" {
         fail AppError { msg: "cache directory is required" }
     }
@@ -656,21 +744,74 @@ pub fn downloader_run(tasks: Vec<DownloadTask>, opts: DownloadOptions) -> BatchR
         }
     })
 
+    let total_expected: i64 = 0
+    for pt in ordered {
+        total_expected += pt.task.expected_size
+    }
+    let total_pkgs = ordered.len()
     let start_timer = std.time.Timer.start()
+    let start_ns = now_ns()
+    let pg_done = std.sync.Shared.new_atomic<u64>(0)
+    let pg_bytes = std.sync.Shared.new_atomic<i64>(0)
+    let pg_net = std.sync.Shared.new_atomic<i64>(0)
+    let pg_skipped = std.sync.Shared.new_atomic<u64>(0)
+    let pg_failed = std.sync.Shared.new_atomic<u64>(0)
+    let pg_stop = std.sync.Shared.new_atomic<u64>(0)
     let workers = if mutopts.concurrency > ordered.len() { ordered.len() } else { mutopts.concurrency }
     let outcomes: Vec<TaskOutcome> = if ordered.len() == 0 {
         []
     } else {
-        std.tasks.for_n_bounded(ordered.len(), workers, { i =>
-            download_one_task(ordered[i].task.clone(), run_opts.clone(), pool)
-        })
+        scope {
+            let reporter = fork {
+                while std.sync.Shared.with(pg_stop, |a| a.load(std.sync.Ordering.SeqCst)) == 0u64 {
+                    let slept: Result<(), std.tasks.Cancelled> = try std.tasks.sleep(std.time.millis(50))
+                    match slept {
+                        .Ok(_) => (),
+                        .Err(_) => break,
+                    }
+                    if std.sync.Shared.with(pg_stop, |a| a.load(std.sync.Ordering.SeqCst)) != 0u64 {
+                        break
+                    }
+                    let done = std.sync.Shared.with(pg_done, |a| a.load(std.sync.Ordering.SeqCst))
+                    if done < total_pkgs {
+                        let bd = std.sync.Shared.with(pg_bytes, |a| a.load(std.sync.Ordering.SeqCst))
+                        let nb = std.sync.Shared.with(pg_net, |a| a.load(std.sync.Ordering.SeqCst))
+                        let sk = std.sync.Shared.with(pg_skipped, |a| a.load(std.sync.Ordering.SeqCst))
+                        let fl = std.sync.Shared.with(pg_failed, |a| a.load(std.sync.Ordering.SeqCst))
+                        let el = now_ns() - start_ns
+                        let line = format_download_progress(done, total_pkgs, total_expected, bd, nb, sk, fl, el)
+                        out_str(line)
+                    }
+                }
+            }
+            let res: Vec<TaskOutcome> = std.tasks.for_n_bounded(ordered.len(), workers, { i =>
+                let outcome = download_one_task(ordered[i].task.clone(), run_opts.clone(), pool)
+                match outcome.kind {
+                    .Downloaded => {
+                        std.sync.Shared.with(pg_bytes, |a| a.fetch_add(outcome.bytes, std.sync.Ordering.SeqCst))
+                        std.sync.Shared.with(pg_net, |a| a.fetch_add(outcome.bytes, std.sync.Ordering.SeqCst))
+                    },
+                    .Skipped => {
+                        std.sync.Shared.with(pg_bytes, |a| a.fetch_add(outcome.bytes, std.sync.Ordering.SeqCst))
+                        std.sync.Shared.with(pg_skipped, |a| a.fetch_add(1u64, std.sync.Ordering.SeqCst))
+                    },
+                    .Failed => {
+                        std.sync.Shared.with(pg_failed, |a| a.fetch_add(1u64, std.sync.Ordering.SeqCst))
+                    },
+                }
+                std.sync.Shared.with(pg_done, |a| a.fetch_add(1u64, std.sync.Ordering.SeqCst))
+                outcome
+            })
+            std.sync.Shared.with(pg_stop, |a| a.store(1u64, std.sync.Ordering.SeqCst))
+            let _ = std.tasks.Task.join_ok(move reporter)
+            res
+        }
     }
 
     let downloaded: u64 = 0
     let skipped: u64 = 0
     let failed: Vec<TaskError> = []
     let bytes_total: i64 = 0
-    let sig_jobs: Vec<SigJob> = []
     let idx: u64 = 0
     for o in outcomes {
         let pt = ordered[idx]
@@ -679,22 +820,9 @@ pub fn downloader_run(tasks: Vec<DownloadTask>, opts: DownloadOptions) -> BatchR
             .Downloaded => {
                 downloaded += 1
                 bytes_total += o.bytes
-                if o.need_sig {
-                    let all_cands = pt.candidates.clone()
-                    let chosen = CandidatePair { mirror_key: o.chosen_key.clone(), full_url: o.chosen_url.clone() }
-                    let ordered_cands = prioritize_candidate(all_cands, chosen)
-                    let fname = pt.task.file_name.clone()
-                    sig_jobs.push(SigJob { dst: "${run_opts.cache_dir}/${fname}.sig", candidates: ordered_cands })
-                }
             },
             .Skipped => {
                 skipped += 1
-                if o.need_sig {
-                    let all_cands = pt.candidates.clone()
-                    let empty = CandidatePair { mirror_key: "", full_url: "" }
-                    let ordered_cands = prioritize_candidate(all_cands, empty)
-                    sig_jobs.push(SigJob { dst: "${o.cached_path}.sig", candidates: ordered_cands })
-                }
             },
             .Failed => {
                 failed.push(TaskError { file_name: pt.task.file_name.clone(), pkg_name: pt.task.pkg_name.clone(), err: o.err.clone() })
@@ -702,15 +830,19 @@ pub fn downloader_run(tasks: Vec<DownloadTask>, opts: DownloadOptions) -> BatchR
         }
     }
 
-    if sig_jobs.len() > 0 {
-        let sig_workers = if sig_jobs.len() < 4 { sig_jobs.len() } else { 4 }
-        let sig_source = sig_jobs.clone()
-        let _: Vec<()> = std.tasks.for_n_bounded(sig_jobs.len(), sig_workers, { i =>
-            download_optional_sig_with_failover(sig_source[i].candidates.clone(), sig_source[i].dst.clone(), run_opts.stall_timeout_ms, run_opts.user_agent.clone())
-        })
-    }
-
     let elapsed_ns = start_timer.elapsed_ns().to_i64()
+    let bytes_done_prog = std.sync.Shared.with(pg_bytes, |a| a.load(std.sync.Ordering.SeqCst))
+    std.sync.Shared.release_atomic(move pg_done)
+    std.sync.Shared.release_atomic(move pg_bytes)
+    std.sync.Shared.release_atomic(move pg_net)
+    std.sync.Shared.release_atomic(move pg_skipped)
+    std.sync.Shared.release_atomic(move pg_failed)
+    std.sync.Shared.release_atomic(move pg_stop)
+    if total_pkgs > 0 {
+        let line = format_download_progress(total_pkgs, total_pkgs, total_expected, bytes_done_prog, bytes_total, skipped, failed.len(), elapsed_ns)
+        out_str(line)
+        out_str("\n")
+    }
     let mirrors = std.sync.Shared.with_mutex(pool, { p => mirror_pool_stats(p) })
     BatchResult {
         downloaded,

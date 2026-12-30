@@ -1,0 +1,1063 @@
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use crate::aur;
+use crate::config::{self, PacmanConfig};
+use crate::downloader::{self, BatchResult, Task};
+use crate::util::{
+    clean_path, create_dir_all_mode, create_temp_file, detect_arch, euid, exit_status_message,
+    glob_expand, io_err_string, join_paths, mkdir_temp, round_100ms_string, user_cache_dir, which,
+    Cancel, NS_PER_SEC,
+};
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub sync: bool,
+    pub dry_run: bool,
+    pub no_install: bool,
+    pub pacman_only: bool,
+    pub aur_only: bool,
+    pub aur_helper: bool,
+    pub no_confirm_aur: bool,
+    pub download_sig: bool,
+    pub concurrency: i64,
+    pub aur_jobs: i64,
+    pub max_mirrors: i64,
+    pub cache_dir: String,
+    pub stall_sec: i64,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            sync: true,
+            dry_run: false,
+            no_install: false,
+            pacman_only: false,
+            aur_only: false,
+            aur_helper: false,
+            no_confirm_aur: false,
+            download_sig: true,
+            concurrency: 12,
+            aur_jobs: 4,
+            max_mirrors: 10,
+            cache_dir: String::new(),
+            stall_sec: 8,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Plan {
+    pub tasks: Vec<Task>,
+    pub cached_count: usize,
+}
+
+fn parse_i64_or_zero(s: &str) -> i64 {
+    let t = s.trim();
+    if t.is_empty() {
+        return 0;
+    }
+    let (neg, digits) = if let Some(r) = t.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = t.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, t)
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return 0;
+    }
+    match digits.parse::<u64>() {
+        Ok(mag) => {
+            if neg {
+                if mag == (i64::MAX as u64) + 1 {
+                    i64::MIN
+                } else if mag <= i64::MAX as u64 {
+                    -(mag as i64)
+                } else {
+                    0
+                }
+            } else if mag <= i64::MAX as u64 {
+                mag as i64
+            } else {
+                0
+            }
+        }
+        Err(_) => 0,
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn go_path_base_str(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        if path.is_empty() {
+            ".".to_string()
+        } else {
+            "/".to_string()
+        }
+    } else {
+        match trimmed.rfind('/') {
+            Some(i) => trimmed[i + 1..].to_string(),
+            None => trimmed.to_string(),
+        }
+    }
+}
+
+pub fn extract_safe_url_file_name(raw: &str) -> Option<String> {
+    let u = crate::net::parse_url(raw).ok()?;
+    let scheme = u.scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    if u.host.is_empty() {
+        return None;
+    }
+    let decoded = percent_decode(&u.path);
+    let fname = go_path_base_str(&decoded);
+    if downloader::validate_file_name(&fname).is_err() {
+        return None;
+    }
+    Some(fname)
+}
+
+pub fn parse_upgrade_plan(
+    output: &str,
+    pc: &PacmanConfig,
+    default_mirrors: &[String],
+    arch: &str,
+    max_mirrors: i64,
+    download_sig: bool,
+) -> Plan {
+    let mut parsed_inc: HashMap<String, Vec<String>> = HashMap::new();
+    let mut load_include = |pattern: &str| -> Vec<String> {
+        let mut matches = glob_expand(pattern);
+        if matches.is_empty() {
+            matches = vec![pattern.to_string()];
+        }
+        matches.sort();
+        let mut out: Vec<String> = Vec::new();
+        for m in matches {
+            let clean = clean_path(&m);
+            if clean == "/etc/pacman.d/mirrorlist" {
+                out.extend(default_mirrors.iter().cloned());
+                continue;
+            }
+            if let Some(cached) = parsed_inc.get(&clean) {
+                out.extend(cached.iter().cloned());
+                continue;
+            }
+            match config::parse_mirrorlist(&clean) {
+                Ok(ml) => {
+                    parsed_inc.insert(clean, ml.servers.clone());
+                    out.extend(ml.servers);
+                }
+                Err(_) => {
+                    parsed_inc.insert(clean, Vec::new());
+                }
+            }
+        }
+        out
+    };
+
+    let mut repo_mirrors: HashMap<String, Vec<String>> = HashMap::new();
+    for r in &pc.repos {
+        let mut list: Vec<String> = r.servers.clone();
+        for inc in &r.includes {
+            list.extend(load_include(inc));
+        }
+        if max_mirrors > 0 && list.len() as i64 > max_mirrors {
+            list.truncate(max_mirrors as usize);
+        }
+        repo_mirrors.insert(r.name.clone(), list);
+    }
+
+    let mut plan = Plan::default();
+    for raw_line in output.split('\n') {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with("::") || line.starts_with("warning:") {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('|').collect();
+        if parts.len() >= 5 {
+            let repo = parts[0].trim().to_string();
+            let size = parse_i64_or_zero(parts[3].trim());
+            let primary = parts[4].trim().to_string();
+            if primary.starts_with("file://") {
+                plan.cached_count += 1;
+                continue;
+            }
+            if let Some(fname) = extract_safe_url_file_name(&primary) {
+                plan.tasks.push(Task {
+                    repo: repo.clone(),
+                    arch: arch.to_string(),
+                    file_name: fname,
+                    expected_size: size,
+                    primary_url: primary,
+                    mirrors: repo_mirrors.get(&repo).cloned().unwrap_or_default(),
+                    download_sig,
+                });
+            }
+            continue;
+        }
+        if line.starts_with("file://") {
+            plan.cached_count += 1;
+            continue;
+        }
+        if let Some(fname) = extract_safe_url_file_name(line) {
+            plan.tasks.push(Task {
+                repo: String::new(),
+                arch: arch.to_string(),
+                file_name: fname,
+                expected_size: 0,
+                primary_url: line.to_string(),
+                mirrors: Vec::new(),
+                download_sig,
+            });
+        }
+    }
+    plan
+}
+
+#[derive(Default)]
+struct AurPrefetch {
+    outdated: Vec<aur::OutdatedPkg>,
+    foreign: usize,
+    synced: Option<aur::SyncResult>,
+    err: Option<String>,
+}
+
+impl Clone for AurPrefetch {
+    fn clone(&self) -> Self {
+        AurPrefetch {
+            outdated: self.outdated.clone(),
+            foreign: self.foreign,
+            synced: self.synced.clone(),
+            err: self.err.clone(),
+        }
+    }
+}
+
+struct IsolatedDb {
+    path: std::path::PathBuf,
+}
+
+impl Drop for IsolatedDb {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn copy_file(src: &str, dst: &str) -> std::io::Result<()> {
+    let mut input = fs::File::open(src)?;
+    let meta = input.metadata()?;
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(dst)?;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        output.write_all(&buf[..n])?;
+    }
+    let times = fs::FileTimes::new()
+        .set_accessed(meta.accessed()?)
+        .set_modified(meta.modified()?);
+    output.set_times(times)?;
+    Ok(())
+}
+
+fn is_transient_retrieval_error(line: &str) -> bool {
+    let trimmed = line.trim();
+    let rest = trimmed
+        .strip_prefix("error:")
+        .or_else(|| trimmed.strip_prefix("warning:"))
+        .map(|s| s.trim_start());
+    match rest {
+        Some(r) => {
+            r.starts_with("failed retrieving file '") || r.starts_with("failed to retrieve file '")
+        }
+        None => false,
+    }
+}
+
+fn non_transient_sync_errors(stderr: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in stderr.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || is_transient_retrieval_error(trimmed) {
+            continue;
+        }
+        if trimmed.starts_with("error:") {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn isolated_sync_error_from_stderr(stderr: &str) -> Option<String> {
+    let errors = non_transient_sync_errors(stderr);
+    if errors.is_empty() {
+        None
+    } else {
+        Some(errors.join("\n"))
+    }
+}
+
+fn create_isolated_sync_db(cancel: &Cancel) -> Result<(String, IsolatedDb), String> {
+    if which("fakeroot").is_none() {
+        return Err("fakeroot not found".to_string());
+    }
+    let tmp_path = mkdir_temp("pacbolt-db-").map_err(|e| io_err_string(&e))?;
+    let guard = IsolatedDb {
+        path: tmp_path.clone(),
+    };
+    let tmp_str = tmp_path.to_string_lossy().into_owned();
+    crate::util::chmod_path(&tmp_path, 0o700).map_err(|e| io_err_string(&e))?;
+    std::os::unix::fs::symlink("/var/lib/pacman/local", tmp_path.join("local"))
+        .map_err(|e| io_err_string(&e))?;
+    let sync_dir = tmp_path.join("sync");
+    create_dir_all_mode(&sync_dir, 0o700).map_err(|e| io_err_string(&e))?;
+    if let Ok(entries) = fs::read_dir("/var/lib/pacman/sync") {
+        for entry in entries.flatten() {
+            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !is_dir && (name.ends_with(".db") || name.ends_with(".db.sig")) {
+                let _ = copy_file(
+                    &entry.path().to_string_lossy(),
+                    &sync_dir.join(&name).to_string_lossy(),
+                );
+            }
+        }
+    }
+    if cancel.is_cancelled() {
+        return Err("context canceled".to_string());
+    }
+    println!("==> [pacman] Syncing isolated database (safe checkupdates mode)...");
+    let output = Command::new("fakeroot")
+        .arg("--")
+        .arg("pacman")
+        .arg("-Sy")
+        .arg("--dbpath")
+        .arg(&tmp_str)
+        .arg("--logfile")
+        .arg("/dev/null")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| e.to_string())?;
+    let stderr_text = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        if let Some(msg) = isolated_sync_error_from_stderr(&stderr_text) {
+            return Err(format!("isolated sync failed: {}", msg));
+        }
+        return Err(format!(
+            "isolated sync failed: {}",
+            exit_status_message(output.status)
+        ));
+    }
+    if let Some(msg) = isolated_sync_error_from_stderr(&stderr_text) {
+        return Err(format!("isolated sync failed: {}", msg));
+    }
+    Ok((tmp_str, guard))
+}
+
+pub fn resolve_pkg_cache_dir(
+    override_dir: &str,
+    pc: &PacmanConfig,
+) -> Result<(String, bool), String> {
+    if !override_dir.is_empty() {
+        let clean = clean_path(override_dir);
+        return Ok((clean.clone(), clean != clean_path(&pc.cache_dir)));
+    }
+    if euid() == 0 && is_dir_writable(&pc.cache_dir) {
+        return Ok((pc.cache_dir.clone(), false));
+    }
+    let base = user_cache_dir().map_err(|e| format!("resolve user cache dir: {}", e))?;
+    if base.trim().is_empty() {
+        return Err("resolve user cache dir: empty cache dir".to_string());
+    }
+    Ok((join_paths(&[&base, "pacbolt", "pkg"]), true))
+}
+
+pub fn is_dir_writable(dir: &str) -> bool {
+    match create_temp_file(std::path::Path::new(dir), ".pacbolt-writecheck-", 0o600) {
+        Ok((file, path)) => {
+            drop(file);
+            let _ = fs::remove_file(path);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn run_pacman_install(
+    cancel: &Cancel,
+    pc: &PacmanConfig,
+    staging_cache: &str,
+    using_custom_cache: bool,
+) -> Result<(), String> {
+    if cancel.is_cancelled() {
+        return Err("context canceled".to_string());
+    }
+    println!("==> [pacman] Handing off to pacman for atomic GPG verification and installation...");
+    // Always -Syu: live DB sync and upgrade happen atomically inside pacman (no partial upgrades).
+    let mut args: Vec<String> = vec!["-Syu".to_string(), "--needed".to_string()];
+    if using_custom_cache && !staging_cache.is_empty() {
+        for d in &pc.cache_dirs {
+            args.push("--cachedir".to_string());
+            args.push(d.clone());
+        }
+        args.push("--cachedir".to_string());
+        args.push(staging_cache.to_string());
+    }
+    let status = if euid() == 0 {
+        Command::new("pacman")
+            .args(&args)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+            .map_err(|e| format!("pacman install failed: {}", e))?
+    } else {
+        Command::new("sudo")
+            .arg("pacman")
+            .args(&args)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+            .map_err(|e| format!("pacman install failed: {}", e))?
+    };
+    if !status.success() {
+        return Err(format!(
+            "pacman install failed: {}",
+            exit_status_message(status)
+        ));
+    }
+    Ok(())
+}
+
+fn run_aur_helper(cancel: &Cancel) -> Result<(), String> {
+    let _ = cancel;
+    for helper in ["paru", "yay"] {
+        if let Some(path) = which(helper) {
+            println!("==> [AUR] Running upgrade with {}...", helper);
+            let status = Command::new(&path)
+                .arg("-Sua")
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .status()
+                .map_err(|e| e.to_string())?;
+            if !status.success() {
+                return Err(exit_status_message(status));
+            }
+            return Ok(());
+        }
+    }
+    println!("==> [AUR] No AUR helper (paru/yay) found.");
+    Ok(())
+}
+
+fn run_aur_phase(
+    cancel: &Cancel,
+    opts: &Options,
+    prefetched: Option<&AurPrefetch>,
+) -> Result<(), String> {
+    if opts.aur_helper {
+        return run_aur_helper(cancel);
+    }
+    let mut build_opts = aur::BuildOptions {
+        concurrency: opts.aur_jobs,
+        dry_run: opts.dry_run,
+        no_install: opts.no_install,
+        no_confirm_aur: opts.no_confirm_aur,
+        ..Default::default()
+    };
+    if let Some(ap) = prefetched {
+        build_opts.has_prechecked = true;
+        build_opts.prechecked_outdated = ap.outdated.clone();
+        build_opts.pre_synced = ap.synced.clone();
+    }
+    let res = aur::run(cancel, build_opts)?;
+    if !res.failed.is_empty() {
+        println!("==> [AUR] {} failure(s):", res.failed.len());
+        for f in &res.failed {
+            println!("    - {}: {}", f.name, f.err);
+        }
+        return Err(format!("{} AUR package(s) failed", res.failed.len()));
+    }
+    if !res.outdated.is_empty() && !opts.dry_run {
+        println!(
+            "==> [AUR] Finished in {} ({} built)",
+            round_100ms_string(res.elapsed_ns),
+            res.built_pkgs.len()
+        );
+    }
+    Ok(())
+}
+
+fn short_host(raw: &str) -> String {
+    let mut s = raw.strip_prefix("https://").unwrap_or(raw);
+    s = s.strip_prefix("http://").unwrap_or(s);
+    if let Some(idx) = s.find('/') {
+        s = &s[..idx];
+    }
+    s.to_string()
+}
+
+pub fn run(cancel: &Cancel, opts: Options) -> Result<(), String> {
+    let mut opts = opts;
+    if opts.concurrency <= 0 {
+        opts.concurrency = 12;
+    }
+    if opts.aur_jobs <= 0 {
+        opts.aur_jobs = 6;
+    }
+    if opts.max_mirrors <= 0 {
+        opts.max_mirrors = 10;
+    }
+    if opts.stall_sec <= 0 {
+        opts.stall_sec = 8;
+    }
+
+    let aur_cancel = cancel.child();
+    let handle_slot: Mutex<Option<JoinHandle<AurPrefetch>>> = Mutex::new(None);
+    let result = run_inner(cancel, &aur_cancel, &opts, &handle_slot);
+    if result.is_err() {
+        aur_cancel.cancel();
+        // Drop the prefetch handle so an error path never blocks on in-flight HTTP.
+    } else if let Some(h) = handle_slot.into_inner().unwrap() {
+        let _ = h.join();
+    }
+    result
+}
+
+fn run_inner(
+    cancel: &Cancel,
+    aur_cancel: &Cancel,
+    opts: &Options,
+    handle_slot: &Mutex<Option<JoinHandle<AurPrefetch>>>,
+) -> Result<(), String> {
+    let run_aur = !opts.pacman_only;
+    if (opts.aur_only || run_aur) && euid() == 0 && !opts.dry_run {
+        return Err("do not run pacbolt update (with AUR) as root; use a normal user (pacbolt invokes sudo only for pacman) or pass --pacman-only".to_string());
+    }
+
+    if opts.aur_only {
+        return run_aur_phase(cancel, opts, None);
+    }
+
+    let pc = config::parse_pacman_conf("/etc/pacman.conf")
+        .map_err(|e| format!("read /etc/pacman.conf: {}", e))?;
+    let ml = config::parse_mirrorlist("/etc/pacman.d/mirrorlist").unwrap_or_default();
+
+    if run_aur && !opts.aur_helper {
+        if let Ok((aur_cache_dir, _)) = aur::default_cache_dirs() {
+            let child = aur_cancel.clone();
+            let dry_run = opts.dry_run;
+            let aur_jobs = opts.aur_jobs;
+            let handle = std::thread::spawn(move || {
+                let mut ap = AurPrefetch::default();
+                let foreign = match aur::list_foreign(&child) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        ap.err = Some(e);
+                        return ap;
+                    }
+                };
+                ap.foreign = foreign.len();
+                if foreign.is_empty() {
+                    return ap;
+                }
+                let rpc_url = aur::default_rpc_url();
+                let (outdated, _info) = match aur::check_outdated(&child, &foreign, &rpc_url) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        ap.err = Some(e);
+                        return ap;
+                    }
+                };
+                ap.outdated = outdated;
+                if !ap.outdated.is_empty() && !dry_run {
+                    let git_base = aur::default_git_base_url();
+                    let sr =
+                        aur::sync_repos(&child, &ap.outdated, &aur_cache_dir, &git_base, aur_jobs);
+                    ap.synced = Some(sr);
+                }
+                ap
+            });
+            *handle_slot.lock().unwrap() = Some(handle);
+        }
+    }
+
+    let mut db_guard: Option<IsolatedDb> = None;
+    let mut db_path = String::new();
+    if opts.sync {
+        match create_isolated_sync_db(cancel) {
+            Ok((path, guard)) => {
+                db_path = path;
+                db_guard = Some(guard);
+            }
+            Err(e) => {
+                println!(
+                    "==> [pacman] Note: isolated DB sync unavailable ({}); planning against current local sync DB",
+                    e
+                );
+            }
+        }
+    }
+
+    println!("==> [pacman] Computing upgrade plan...");
+    let mut plan_args: Vec<String> = vec![
+        "-Sup".to_string(),
+        "--print-format".to_string(),
+        "%r|%n|%v|%s|%l".to_string(),
+    ];
+    if !db_path.is_empty() {
+        plan_args.push("--dbpath".to_string());
+        plan_args.push(db_path.clone());
+    }
+    let plan_out = Command::new("pacman")
+        .args(&plan_args)
+        .output()
+        .map_err(|e| format!("pacman -Sup failed: {}", e))?;
+    if !plan_out.status.success() {
+        let msg = String::from_utf8_lossy(&plan_out.stderr).trim().to_string();
+        if !msg.is_empty() {
+            return Err(format!("pacman -Sup failed: {}", msg));
+        }
+        return Err(format!(
+            "pacman -Sup failed: {}",
+            exit_status_message(plan_out.status)
+        ));
+    }
+
+    let arch = detect_arch();
+    let plan = parse_upgrade_plan(
+        &String::from_utf8_lossy(&plan_out.stdout),
+        &pc,
+        &ml.servers,
+        &arch,
+        opts.max_mirrors,
+        opts.download_sig,
+    );
+    let has_official_upgrades = !plan.tasks.is_empty() || plan.cached_count > 0;
+
+    if !has_official_upgrades {
+        println!("==> [pacman] Official repo packages are up to date.");
+    } else if plan.tasks.is_empty() && plan.cached_count > 0 {
+        println!(
+            "==> [pacman] {} official package(s) already cached; skipping download.",
+            plan.cached_count
+        );
+        if !opts.dry_run && !opts.no_install {
+            run_pacman_install(cancel, &pc, "", false)?;
+        }
+    } else {
+        let total_size: i64 = plan.tasks.iter().map(|t| t.expected_size).sum();
+        println!(
+            "==> [pacman] {} package(s) to fetch ({:.1} MiB total, {} already cached) across up to {} mirrors (concurrency={})",
+            plan.tasks.len(),
+            total_size as f64 / (1024.0 * 1024.0),
+            plan.cached_count,
+            opts.max_mirrors,
+            opts.concurrency
+        );
+        if opts.dry_run {
+            for t in &plan.tasks {
+                println!(
+                    "  [{}] {} ({:.2} MiB, {} mirrors)",
+                    t.repo,
+                    t.file_name,
+                    t.expected_size as f64 / (1024.0 * 1024.0),
+                    t.mirrors.len()
+                );
+            }
+        } else {
+            let (cache_dir, using_custom_cache) = resolve_pkg_cache_dir(&opts.cache_dir, &pc)?;
+            let extra_caches = if using_custom_cache {
+                pc.cache_dirs.clone()
+            } else {
+                Vec::new()
+            };
+            println!("==> [pacman] Downloading into {}", cache_dir);
+            let print_mu = Arc::new(Mutex::new(None::<Instant>));
+            let print_mu2 = print_mu.clone();
+            let progress_cb: Arc<dyn Fn(downloader::Progress) + Send + Sync> = Arc::new(
+                move |p: downloader::Progress| {
+                    let mut last_guard = print_mu2.lock().unwrap();
+                    let now = Instant::now();
+                    if p.done_packages < p.total_packages {
+                        if let Some(last) = *last_guard {
+                            if now.duration_since(last) < Duration::from_millis(250) {
+                                return;
+                            }
+                        }
+                    }
+                    *last_guard = Some(now);
+                    let pct = if p.bytes_total > 0 {
+                        ((p.bytes_done as f64 / p.bytes_total as f64) * 100.0).min(100.0)
+                    } else {
+                        0.0
+                    };
+                    print!(
+                        "\r    [{}/{} pkgs] {:5.1}% | {:.1}/{:.1} MiB | {:.2} MiB/s | cached={} fail={}   ",
+                        p.done_packages,
+                        p.total_packages,
+                        pct,
+                        p.bytes_done as f64 / (1024.0 * 1024.0),
+                        p.bytes_total as f64 / (1024.0 * 1024.0),
+                        p.speed_mbs,
+                        p.skipped_cached,
+                        p.failed
+                    );
+                    let _ = std::io::stdout().flush();
+                },
+            );
+            let dl_res: Result<BatchResult, String> = downloader::run(
+                cancel,
+                plan.tasks.clone(),
+                downloader::Options {
+                    cache_dir: cache_dir.clone(),
+                    extra_cache_dirs: extra_caches,
+                    concurrency: opts.concurrency,
+                    max_retries: 0,
+                    stall_timeout_ns: opts.stall_sec.saturating_mul(NS_PER_SEC),
+                    user_agent: String::new(),
+                    on_progress: Some(progress_cb),
+                },
+            );
+            println!();
+            let dl_res = dl_res?;
+            println!(
+                "==> [pacman] Done in {}: {} downloaded, {} cached, {} failed ({:.1} MiB)",
+                round_100ms_string(dl_res.elapsed_ns),
+                dl_res.downloaded,
+                dl_res.skipped,
+                dl_res.failed.len(),
+                dl_res.bytes as f64 / (1024.0 * 1024.0)
+            );
+            if !dl_res.mirrors.is_empty() {
+                println!("==> [pacman] Mirror performance:");
+                for m in dl_res.mirrors.iter().take(5) {
+                    let state = if m.cooldown { " [cooldown]" } else { "" };
+                    println!(
+                        "    {:<42} {} ok / {} fail | {:.2} MiB/s{}",
+                        short_host(&m.url),
+                        m.downloads,
+                        m.failures,
+                        m.ewma_speed / (1024.0 * 1024.0),
+                        state
+                    );
+                }
+            }
+            if !dl_res.failed.is_empty() {
+                println!(
+                    "==> [pacman] {} package(s) failed via pacbolt; pacman will fetch remaining files directly:",
+                    dl_res.failed.len()
+                );
+                for fe in &dl_res.failed {
+                    println!("    - {}: {}", fe.task.file_name, fe.err);
+                }
+            }
+            if !opts.no_install {
+                run_pacman_install(cancel, &pc, &cache_dir, using_custom_cache)?;
+            } else {
+                println!(
+                    "==> [pacman] Prefetch complete (--no-install). Live sync DB untouched; packages ready in {}",
+                    cache_dir
+                );
+            }
+        }
+    }
+    drop(db_guard);
+
+    if !run_aur {
+        return Ok(());
+    }
+    if opts.aur_helper {
+        if opts.dry_run {
+            return Ok(());
+        }
+        return run_aur_helper(cancel);
+    }
+
+    let handle = handle_slot.lock().unwrap().take();
+    let ap = match handle {
+        Some(h) => h.join().unwrap_or_else(|_| AurPrefetch {
+            err: Some("AUR prefetch thread panicked".to_string()),
+            ..Default::default()
+        }),
+        None => AurPrefetch::default(),
+    };
+    if let Some(e) = ap.err {
+        return Err(format!("AUR check failed: {}", e));
+    }
+    if opts.dry_run {
+        println!(
+            "==> [AUR] Checked {} foreign packages: {} outdated",
+            ap.foreign,
+            ap.outdated.len()
+        );
+        for p in &ap.outdated {
+            let tag = if p.is_bin {
+                "bin"
+            } else if p.is_vcs {
+                "vcs"
+            } else {
+                "src"
+            };
+            println!(
+                "  {:<28} {:<18} -> {:<18} [{}]",
+                p.name, p.installed_version, p.aur_version, tag
+            );
+        }
+        return Ok(());
+    }
+    if ap.outdated.is_empty() {
+        println!(
+            "==> [AUR] All {} foreign packages are up to date.",
+            ap.foreign
+        );
+        return Ok(());
+    }
+    run_aur_phase(cancel, opts, Some(&ap))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Repo;
+
+    #[test]
+    fn upgrade_plan_file_urls_and_sanitization() {
+        let pc = PacmanConfig {
+            repos: vec![
+                Repo {
+                    name: "core".to_string(),
+                    includes: vec!["/etc/pacman.d/mirrorlist".to_string()],
+                    ..Default::default()
+                },
+                Repo {
+                    name: "whiteboard".to_string(),
+                    servers: vec!["https://install.dev.fast/repos/arch/$arch".to_string()],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let default_mirrors = vec!["https://m1.example/$repo/os/$arch".to_string()];
+        let out = [
+            ":: Some header",
+            "core|linux|6.12.1-1|0|file:///var/cache/pacman/pkg/linux-6.12.1-1-x86_64.pkg.tar.zst",
+            "whiteboard|wb-app|1.2.3-1|5000000|https://install.dev.fast/repos/arch/x86_64/wb-app-1.2.3-1-x86_64.pkg.tar.zst?sig=abc",
+            "core|evil|1.0-1|10|https://m1.example/..",
+        ]
+        .join("\n");
+        let plan = parse_upgrade_plan(&out, &pc, &default_mirrors, "x86_64", 10, true);
+        assert_eq!(plan.cached_count, 1);
+        assert_eq!(plan.tasks.len(), 1);
+        assert_eq!(plan.tasks[0].file_name, "wb-app-1.2.3-1-x86_64.pkg.tar.zst");
+        assert_eq!(plan.tasks[0].mirrors.len(), 1);
+        assert_eq!(
+            plan.tasks[0].mirrors[0],
+            "https://install.dev.fast/repos/arch/$arch"
+        );
+    }
+
+    #[test]
+    fn url_filename_extraction() {
+        assert_eq!(
+            extract_safe_url_file_name("https://host/a/b/pkg-1.0-1-x86_64.pkg.tar.zst?x=1"),
+            Some("pkg-1.0-1-x86_64.pkg.tar.zst".to_string())
+        );
+        assert_eq!(extract_safe_url_file_name("https://host/.."), None);
+        assert_eq!(extract_safe_url_file_name("ftp://host/x.pkg.tar"), None);
+        assert_eq!(
+            extract_safe_url_file_name("https://host/dir/my%20pkg.pkg.tar"),
+            Some("my pkg.pkg.tar".to_string())
+        );
+    }
+
+    #[test]
+    fn cache_dir_resolution_override() {
+        let pc = PacmanConfig {
+            cache_dir: "/var/cache/pacman/pkg".to_string(),
+            cache_dirs: vec!["/var/cache/pacman/pkg".to_string()],
+            ..Default::default()
+        };
+        let (dir, custom) = resolve_pkg_cache_dir("/tmp/mycache/", &pc).unwrap();
+        assert_eq!(dir, "/tmp/mycache");
+        assert!(custom);
+        let (dir, custom) = resolve_pkg_cache_dir("/var/cache/pacman/pkg", &pc).unwrap();
+        assert_eq!(dir, "/var/cache/pacman/pkg");
+        assert!(!custom);
+    }
+
+    #[test]
+    fn upgrade_plan_multiple_lines_and_warnings() {
+        let pc = PacmanConfig {
+            repos: vec![Repo {
+                name: "core".to_string(),
+                includes: vec!["/etc/pacman.d/mirrorlist".to_string()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let default_mirrors = vec![
+            "https://m1.example/$repo/os/$arch".to_string(),
+            "https://m2.example/$repo/os/$arch".to_string(),
+        ];
+        let out = [
+            "warning: something",
+            ":: Starting full system upgrade...",
+            "core|alpha|1.0-1|1048576|https://m1.example/core/os/x86_64/alpha-1.0-1-x86_64.pkg.tar.zst",
+            "core|beta|2.0-1|0|file:///var/cache/pacman/pkg/beta-2.0-1-x86_64.pkg.tar.zst",
+            "https://direct.example/gamma-3.0-1-x86_64.pkg.tar.zst",
+        ]
+        .join("\n");
+        let plan = parse_upgrade_plan(&out, &pc, &default_mirrors, "x86_64", 1, true);
+        assert_eq!(plan.cached_count, 1);
+        assert_eq!(plan.tasks.len(), 2);
+        assert_eq!(plan.tasks[0].file_name, "alpha-1.0-1-x86_64.pkg.tar.zst");
+        assert_eq!(
+            plan.tasks[0].mirrors,
+            vec!["https://m1.example/$repo/os/$arch"]
+        );
+        assert_eq!(plan.tasks[1].file_name, "gamma-3.0-1-x86_64.pkg.tar.zst");
+        assert!(plan.tasks[1].mirrors.is_empty());
+        assert!(plan.tasks[0].download_sig);
+    }
+
+    #[test]
+    fn percent_decode_base_and_plan_edge_lines() {
+        assert_eq!(percent_decode("%20a%2Fb"), " a/b");
+        assert_eq!(percent_decode("a%zz%2"), "a%zz%2");
+        assert_eq!(go_path_base_str(""), ".");
+        assert_eq!(go_path_base_str("/"), "/");
+        assert_eq!(go_path_base_str("a/b/"), "b");
+        assert_eq!(go_path_base_str("abc"), "abc");
+
+        let pc = PacmanConfig::default();
+        let out = [
+            ":: header",
+            "warning: skip me",
+            "unknownrepo|pkg|1|notanumber|https://x.example/dir/pkg-1-1-x86_64.pkg.tar.zst?tok=1",
+            "core|neg|1|-5|ftp://x.example/pkg.tar.zst",
+        ]
+        .join("\n");
+        let plan = parse_upgrade_plan(&out, &pc, &[], "x86_64", 10, false);
+        assert_eq!(plan.tasks.len(), 1);
+        assert_eq!(plan.tasks[0].repo, "unknownrepo");
+        assert_eq!(plan.tasks[0].expected_size, 0);
+        assert!(plan.tasks[0].mirrors.is_empty());
+        assert_eq!(plan.tasks[0].file_name, "pkg-1-1-x86_64.pkg.tar.zst");
+        assert!(!plan.tasks[0].download_sig);
+        assert_eq!(plan.cached_count, 0);
+    }
+
+    #[test]
+    fn writable_probe_and_short_host() {
+        let dir = crate::testutil::temp_dir("update-writable");
+        assert!(is_dir_writable(dir.to_str().unwrap()));
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("writecheck"))
+            .collect();
+        assert!(leftovers.is_empty());
+        assert!(!is_dir_writable(
+            dir.join("does-not-exist").to_str().unwrap()
+        ));
+        assert_eq!(short_host("https://a.example/x/y"), "a.example");
+        assert_eq!(short_host("http://b.example"), "b.example");
+        assert_eq!(short_host("plain.example/path"), "plain.example");
+    }
+
+    #[test]
+    fn copy_file_preserves_exact_mtime_for_db_and_sig() {
+        use std::os::unix::fs::MetadataExt;
+        use std::time::{Duration, SystemTime};
+        let dir = crate::testutil::temp_dir("copy-mtime");
+        let src_db = dir.join("extra.db");
+        let src_sig = dir.join("extra.db.sig");
+        fs::write(&src_db, b"dbdata").unwrap();
+        fs::write(&src_sig, b"sigdata").unwrap();
+        let target = SystemTime::UNIX_EPOCH + Duration::from_secs(1_735_689_600);
+        for p in [&src_db, &src_sig] {
+            let f = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(p)
+                .unwrap();
+            f.set_times(
+                fs::FileTimes::new()
+                    .set_modified(target)
+                    .set_accessed(target),
+            )
+            .unwrap();
+        }
+        for (src, dst_name) in [(&src_db, "copy.db"), (&src_sig, "copy.db.sig")] {
+            let dst = dir.join(dst_name);
+            copy_file(src.to_str().unwrap(), dst.to_str().unwrap()).unwrap();
+            let sm = fs::metadata(src).unwrap();
+            let dm = fs::metadata(&dst).unwrap();
+            assert_eq!(sm.mtime(), 1_735_689_600);
+            assert_eq!(dm.mtime(), sm.mtime());
+            assert_eq!(dm.mtime_nsec(), sm.mtime_nsec());
+            assert_eq!(fs::read(&dst).unwrap(), fs::read(src).unwrap());
+        }
+    }
+
+    #[test]
+    fn isolated_sync_transient_mirror_errors_ignored_real_errors_fail_closed() {
+        let transient = "error: failed retrieving file 'extra.db' from 127.0.0.1:18083 : The requested URL returned error: 503\nwarning: failed retrieving file 'extra.db.sig' from 127.0.0.1:18083 : 503\n";
+        assert!(isolated_sync_error_from_stderr(transient).is_none());
+
+        let mixed = "error: failed retrieving file 'extra.db' from 127.0.0.1:18083 : The requested URL returned error: 503\nerror: GPGME error: No data\n";
+        assert_eq!(
+            isolated_sync_error_from_stderr(mixed).as_deref(),
+            Some("error: GPGME error: No data")
+        );
+
+        let dberr = "error: failed retrieving file 'extra.db' from m1 : 503\nerror: failed to synchronize all databases (invalid or corrupted database)\n";
+        assert_eq!(
+            isolated_sync_error_from_stderr(dberr).as_deref(),
+            Some("error: failed to synchronize all databases (invalid or corrupted database)")
+        );
+    }
+}

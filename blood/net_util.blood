@@ -6,6 +6,7 @@ pub layer BaseHost = {
     http.DnsLookup,
     tls.Unaudited,
     std.os.Libc,
+    PboltSys,
 }
 
 pub const USER_AGENT: str = "pacbolt/0.3"
@@ -31,7 +32,7 @@ fn build_client_request(
     let req = http.ClientRequest.get(url)
         .with_timeout(http.ClientTimeout { total_ms: total_ms, connect_ms: connect_ms, headers_ms: headers_ms, idle_ms: idle_ms })
         .with_max_response_bytes(max_bytes)
-    req = add_req_header(move req, "User-Agent", user_agent.clone())?
+    req = add_req_header(move req, "User-Agent", user_agent)?
     for h in headers {
         let k = h.0.clone()
         let v = h.1.clone()
@@ -50,18 +51,108 @@ pub fn http_get_timed_ua(
     max_bytes: u64,
     user_agent: str,
 ) -> http.ClientResponse needs { http.Client } fails { AppError } {
+    let send_headers: Vec<(str, str)> = []
+    let has_ae = false
+    let has_range = false
+    for h in headers {
+        let lower = ascii_lower(h.0)
+        if lower == "accept-encoding" {
+            has_ae = true
+        }
+        if lower == "range" {
+            has_range = true
+        }
+        send_headers.push((h.0.clone(), h.1.clone()))
+    }
+    if !has_ae && !has_range {
+        send_headers.push(("Accept-Encoding", "gzip"))
+    }
+    let opened = http_open_stream(url, send_headers, connect_ms, headers_ms, idle_ms, total_ms, max_bytes, user_agent)?
+    let (status, resp_headers, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+    let out: Vec<u8> = []
+    let read_err = ""
+    loop {
+        let have = out.len()
+        if max_bytes > 0 && have > max_bytes {
+            break
+        }
+        let remaining: u64 = if max_bytes > have { max_bytes - have } else { 0 }
+        let ask: u64 = if max_bytes == 0 {
+            65536
+        } else if remaining >= 65536 {
+            65536
+        } else {
+            remaining + 1
+        }
+        let chunk_res: Result<http.ClientBodyChunk, http.ClientError> = try {
+            let c = http.Client.read_body(mut body, ask)?
+            .Ok(c)
+        } catch {
+            e => .Err(e),
+        }
+        match chunk_res {
+            .Ok(chunk) => {
+                let done = chunk.done
+                let data = chunk.data
+                let n = data.len()
+                if max_bytes > 0 && n > remaining {
+                    read_err = "response body exceeds max of ${max_bytes} bytes"
+                    break
+                }
+                out.push_bytes(data.view_of())
+                if done {
+                    break
+                }
+            },
+            .Err(e) => {
+                read_err = http.ClientError.describe(e)
+                break
+            },
+        }
+    }
+    http.Client.close_body_quiet(move body)
+    if read_err != "" {
+        fail AppError { msg: "HTTP ${url} failed: ${read_err}" }
+    }
+    let ce = match resp_headers.get("content-encoding") {
+        .Some(v) => ascii_lower(v),
+        .None => "",
+    }
+    let final_body: Vec<u8> = if ce.contains("gzip") {
+        let cap_dec: u64 = if max_bytes > 0 { max_bytes } else { 16 * 1024 * 1024 }
+        let dec: Result<Vec<u8>, std.compress.gzip.Error> = try std.compress.gzip.decompress(out.view_of(), cap_dec)
+        match dec {
+            .Ok(v) => v,
+            .Err(_) => fail AppError { msg: "HTTP ${url} failed: gzip decode error" },
+        }
+    } else {
+        out
+    }
+    http.ClientResponse { status, headers: resp_headers, body: final_body, method: .Get, url: url.clone() }
+}
+
+pub fn http_open_stream(
+    url: str,
+    headers: Vec<(str, str)>,
+    connect_ms: u64,
+    headers_ms: u64,
+    idle_ms: u64,
+    total_ms: u64,
+    max_bytes: u64,
+    user_agent: str,
+) -> http.OpenedResponse needs { http.Client } fails { AppError } {
     let current = url.clone()
     let hops: u64 = 0
     loop {
-        let req = build_client_request(current.clone(), headers.clone(), connect_ms, headers_ms, idle_ms, total_ms, max_bytes, user_agent.clone())?
-        let resp: http.ClientResponse = try {
-            http.Client.execute(req)?
+        let req = build_client_request(current, headers, connect_ms, headers_ms, idle_ms, total_ms, max_bytes, user_agent)?
+        let resp: http.OpenedResponse = try {
+            http.Client.open(req)?
         } catch {
             e => fail AppError { msg: "HTTP $current failed: ${http.ClientError.describe(e)}" },
         }
         let st = resp.status
         if st == 301 || st == 302 || st == 303 || st == 307 || st == 308 {
-            let loc = match resp.header("location") {
+            let loc = match http.OpenedResponse.header(resp, "location") {
                 .Some(v) => v.clone(),
                 .None => "",
             }
@@ -69,6 +160,8 @@ pub fn http_get_timed_ua(
                 return resp
             }
             if hops >= 4 {
+                let (_, _, body) = http.OpenedResponse.into_parts(move resp)
+                http.Client.close_body_quiet(move body)
                 fail AppError { msg: "stopped after 5 redirects" }
             }
             let next = resolve_redirect(current, loc)
@@ -78,17 +171,54 @@ pub fn http_get_timed_ua(
                 if a.scheme == "https" {
                     if p2 is .Some(b) {
                         if b.scheme != "https" {
+                            let (_, _, body) = http.OpenedResponse.into_parts(move resp)
+                            http.Client.close_body_quiet(move body)
                             fail AppError { msg: "refused HTTPS->${b.scheme} redirect to ${b.authority}" }
                         }
                     }
                 }
             }
+            let (_, _, body) = http.OpenedResponse.into_parts(move resp)
+            http.Client.close_body_quiet(move body)
             current = next
             hops += 1
             continue
         }
         return resp
     }
+}
+
+pub fn http_drain_body(move body: http.BodyHandle, max_bytes: u64) -> (u64, str) needs { http.Client } {
+    let total: u64 = 0
+    let err = ""
+    loop {
+        if max_bytes > 0 && total >= max_bytes {
+            break
+        }
+        let remaining: u64 = if max_bytes > total { max_bytes - total } else { 131072 }
+        let ask: u64 = if remaining > 131072 { 131072 } else { remaining }
+        let chunk_res: Result<http.ClientBodyChunk, http.ClientError> = try {
+            let c = http.Client.read_body(mut body, ask)?
+            .Ok(c)
+        } catch {
+            e => .Err(e),
+        }
+        match chunk_res {
+            .Ok(chunk) => {
+                let data = chunk.data
+                total += data.len()
+                if chunk.done {
+                    break
+                }
+            },
+            .Err(e) => {
+                err = http.ClientError.describe(e)
+                break
+            },
+        }
+    }
+    http.Client.close_body_quiet(move body)
+    (total, err)
 }
 
 pub fn http_get_timed(
@@ -105,8 +235,4 @@ pub fn http_get_timed(
 
 pub fn http_get(url: str, headers: Vec<(str, str)>, timeout_ms: u64, max_bytes: u64) -> http.ClientResponse needs { http.Client } fails { AppError } {
     http_get_timed(url, headers, timeout_ms, timeout_ms, timeout_ms, timeout_ms, max_bytes)?
-}
-
-pub fn http_error_is_body_too_large(msg: str) -> bool {
-    msg.contains("body of ") && msg.contains(" over ")
 }

@@ -4,6 +4,58 @@ pub struct AppError {
     pub msg: str
 }
 
+@repr(C)
+pub struct StatfsBuf {
+    pub f_type: i64,
+    pub f_bsize: i64,
+    pub f_blocks: u64,
+    pub f_bfree: u64,
+    pub f_bavail: u64,
+    pub f_files: u64,
+    pub f_ffree: u64,
+    pub f_fsid: u64,
+    pub f_namelen: i64,
+    pub f_frsize: i64,
+    pub f_flags: i64,
+    pub f_spare0: i64,
+    pub f_spare1: i64,
+    pub f_spare2: i64,
+    pub f_spare3: i64,
+}
+
+pub fn statfs_buf_zero() -> StatfsBuf {
+    StatfsBuf {
+        f_type: 0, f_bsize: 0, f_blocks: 0, f_bfree: 0, f_bavail: 0,
+        f_files: 0, f_ffree: 0, f_fsid: 0, f_namelen: 0, f_frsize: 0,
+        f_flags: 0, f_spare0: 0, f_spare1: 0, f_spare2: 0, f_spare3: 0,
+    }
+}
+
+@repr(C)
+pub struct UtsBuf {
+    pub sysname: [u8; 65],
+    pub nodename: [u8; 65],
+    pub release: [u8; 65],
+    pub version: [u8; 65],
+    pub machine: [u8; 65],
+    pub domainname: [u8; 65],
+}
+
+pub fn uts_buf_zero() -> UtsBuf {
+    UtsBuf {
+        sysname: [0u8; 65], nodename: [0u8; 65], release: [0u8; 65],
+        version: [0u8; 65], machine: [0u8; 65], domainname: [0u8; 65],
+    }
+}
+
+shareable extern service PboltSys {
+    fn fchown(fd: i32, owner: u32, group: u32) -> i32 = "fchown"
+    fn statfs(path: std.ffi.CStr, mut buf: StatfsBuf) -> i32 = "statfs"
+    fn uname(mut buf: UtsBuf) -> i32 = "uname"
+    fn getpid() -> i32 = "getpid"
+    fn kill(pid: i32, sig: i32) -> i32 = "kill"
+}
+
 impl std.Show for AppError {
     fn show(e: AppError, mut out: str) {
         std.text.push(mut out, e.msg)
@@ -58,7 +110,7 @@ pub fn split_lines(s: str) -> Vec<str> {
 pub fn split_lines_raw(s: str) -> Vec<str> {
     let out: Vec<str> = []
     if s == "" {
-        out.push("".clone())
+        out.push("")
         return out
     }
     let body = if s.ends_with("\n") { s[0..s.len() - 1].clone() } else { s.clone() }
@@ -77,7 +129,7 @@ pub fn split_lines_for_diff(s: str) -> Vec<str> {
     if s == "" {
         return []
     }
-    split_lines_raw(s.clone())
+    split_lines_raw(s)
 }
 
 pub fn find_byte_from(s: str, needle: u8, from: u64) -> Option<u64> {
@@ -547,7 +599,7 @@ pub struct UrlParts {
 }
 
 pub fn parse_url(raw: str) -> Option<UrlParts> {
-    if has_forbidden_url_chars(raw) || !valid_percent_escapes(raw.clone()) {
+    if has_forbidden_url_chars(raw) || !valid_percent_escapes(raw) {
         return .None
     }
     let sep = match find_sub_from(raw, "://", 0) {
@@ -597,7 +649,7 @@ pub fn parse_url(raw: str) -> Option<UrlParts> {
         return .None
     }
     let hostport = auth_raw[host_start..end_auth].clone()
-    if !valid_authority(hostport.clone()) {
+    if !valid_authority(hostport) {
         return .None
     }
     let authority = ascii_lower(hostport)
@@ -778,7 +830,7 @@ pub fn glob_expand(pattern: str) -> Vec<str> needs { std.sys.Fs } {
         }
     }
     if !has_wild {
-        let r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(pattern.clone())
+        let r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(pattern)
         match r {
             .Ok(_) => return [pattern.clone()],
             .Err(_) => return [],
@@ -892,7 +944,7 @@ pub fn normalize_dot_segments(p: str) -> str {
 }
 
 pub fn resolve_redirect(base: str, loc: str) -> str {
-    let llow = ascii_lower(loc.clone())
+    let llow = ascii_lower(loc)
     if llow.starts_with("http://") || llow.starts_with("https://") {
         return loc.clone()
     }
@@ -920,7 +972,7 @@ pub fn resolve_redirect(base: str, loc: str) -> str {
             }
             let suffix = match cut {
                 .Some(c) => loc[c..].clone(),
-                .None => "".clone(),
+                .None => "",
             }
             if ref_path == "" {
                 return "${origin}${p.path}${suffix}"
@@ -931,7 +983,7 @@ pub fn resolve_redirect(base: str, loc: str) -> str {
                 let dir = if p.path.ends_with("/") {
                     p.path.clone()
                 } else {
-                    path_dir(p.path.clone())
+                    path_dir(p.path)
                 }
                 if dir == "." {
                     "/${ref_path}"
@@ -944,7 +996,19 @@ pub fn resolve_redirect(base: str, loc: str) -> str {
     }
 }
 
-pub fn atomic_write_durable(path: str, bytes: [u8], mode: u32) -> () needs { std.sys.Fs, std.os.Libc } fails { AppError } {
+pub fn fchown_raw_if_set(raw_fd: i32, owner_uid: i32, owner_gid: i32) needs { PboltSys } {
+    if owner_uid >= 0 && owner_gid >= 0 {
+        let _rc = PboltSys.fchown(raw_fd, owner_uid.to_u32(), owner_gid.to_u32())
+    }
+}
+
+pub fn atomic_write_durable_owned(
+    path: str,
+    bytes: [u8],
+    mode: u32,
+    owner_uid: i32,
+    owner_gid: i32,
+) -> () needs { std.sys.Fs, std.os.Libc, PboltSys } fails { AppError } {
     let f = std.sys.AtomicFile.create(path, mode) catch {
         std.sys.IoError { kind, .. } => fail AppError { msg: "create temp for $path: ${std.sys.IoKind.message(kind)}" },
     }
@@ -957,6 +1021,7 @@ pub fn atomic_write_durable(path: str, bytes: [u8], mode: u32) -> () needs { std
         },
         .Ok(_) => (),
     }
+    fchown_raw_if_set(raw_fd, owner_uid, owner_gid)
     try {
         std.sys.AtomicFile.write_all(f, bytes)?
     } catch {
@@ -970,10 +1035,22 @@ pub fn atomic_write_durable(path: str, bytes: [u8], mode: u32) -> () needs { std
     }
 }
 
-pub fn write_exclusive_durable(path: str, bytes: [u8], mode: u32) -> () needs { std.os.Libc } fails { AppError } {
+pub fn atomic_write_durable(path: str, bytes: [u8], mode: u32) -> () needs { std.sys.Fs, std.os.Libc, PboltSys } fails { AppError } {
+    atomic_write_durable_owned(path, bytes, mode, -1, -1)?
+}
+
+pub fn write_exclusive_durable_owned(
+    path: str,
+    bytes: [u8],
+    mode: u32,
+    owner_uid: i32,
+    owner_gid: i32,
+) -> () needs { std.os.Libc, PboltSys } fails { AppError } {
     let fd = std.os.open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, mode) catch {
         e => fail AppError { msg: "create $path failed: ${std.os.Errno.message(e)}" },
     }
+    let raw_fd = std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(fd))
+    fchown_raw_if_set(raw_fd, owner_uid, owner_gid)
     let wr: Result<(), std.os.Errno> = try std.os.write_all(fd, bytes)
     match wr {
         .Err(e) => {

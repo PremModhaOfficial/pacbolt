@@ -34,4 +34,128 @@ test "redirect resolution" {
     assert resolve_redirect("https://a.test/dir/page", "../c") == "https://a.test/c"
     assert resolve_redirect("https://a.test/dir/page", "/abs") == "https://a.test/abs"
     assert resolve_redirect("https://a.test/dir/page", "HTTPS://other/x") == "HTTPS://other/x"
+    assert resolve_redirect("https://a.test/dir/", "../x") == "https://a.test/x"
+    assert resolve_redirect("https://a.test/dir/page", "//cdn.test/z") == "https://cdn.test/z"
+}
+
+test "line splitting glob and path helpers" {
+    let lines = split_lines("a\r\nb\nc")
+    assert lines.len() == 3 && lines[0] == "a" && lines[1] == "b" && lines[2] == "c"
+    let raw = split_lines_raw("a\nb\n")
+    assert raw.len() == 2 && raw[0] == "a" && raw[1] == "b"
+    let empty_raw = split_lines_raw("")
+    assert empty_raw.len() == 1 && empty_raw[0] == ""
+    assert split_lines_for_diff("").len() == 0
+    assert glob_match("*.conf", "99-pacbolt.conf")
+    assert glob_match("a?c", "abc")
+    assert !glob_match("a?c", "ac")
+    assert glob_match("a*b*c", "aXYZbQQc")
+    assert !glob_match("a*b*c", "aXYZb")
+    assert normalize_dot_segments("/a/b/../c/./d/") == "/a/c/d/"
+    assert normalize_dot_segments("a/../../b") == "b"
+    assert normalize_dot_segments(".") == "."
+    assert path_dir("/a/b/c") == "/a/b"
+    assert path_dir("x") == "."
+    assert path_base("/a/b/") == "b"
+    assert path_join("/a/", "b/c") == "/a/b/c"
+    assert path_join("", "x/../y") == "y"
+    assert path_join("/x", "/abs/y") == "/abs/y"
+}
+
+test "formatting helpers and rounding" {
+    assert fmt_fixed(0.0, 2) == "0.00"
+    assert fmt_fixed(-1.236, 2) == "-1.24"
+    assert fmt_fixed(2.9, 2) == "2.90"
+    assert fmt_bytes(1023) == "1023 B"
+    assert fmt_bytes(1536) == "1.5 KiB"
+    assert fmt_bytes(1024 * 1024) == "1.0 MiB"
+    assert round_duration_ns(0) == "-"
+    assert round_duration_ns(500_000) == "<1ms"
+    assert round_duration_ns(150_000_000) == "150ms"
+    assert round_duration_ns(1_500_000_000) == "1.5s"
+    assert go_duration_round_100ms(0) == "0s"
+    assert go_duration_round_100ms(149_000_000) == "100ms"
+    assert go_duration_round_100ms(150_000_000) == "200ms"
+    assert display_stamp("2026-12-22T10:08:43+0530") == "2026-12-22 10:08"
+    assert display_stamp("short") == "short"
+    assert short_host("https://m.example:8443/a/b") == "m.example:8443"
+    assert short_host("http://x/y") == "x"
+}
+
+test "string config primitives" {
+    assert unquote(" 'x' ") == "x"
+    assert unquote("\"a b\"") == "a b"
+    assert unquote("plain") == "plain"
+    assert strip_inline_comment("a = b # c") == "a = b"
+    assert strip_inline_comment("a = \"#x\" # y") == "a = \"#x\""
+    assert strip_inline_comment("a = 'x#y'") == "a = 'x#y'"
+    let toks = split_shell_tokens("--country 'United States' --sort=rate # comment")
+    assert toks.len() == 3 && toks[1] == "United States" && toks[2] == "--sort=rate"
+    assert percent_decode_str("a%20b%2F") == "a b/"
+    assert sanitize_comment_token("IN") == "IN"
+    assert sanitize_comment_token("IN\nSig") == ""
+    assert sanitize_comment_token("") == ""
+    assert contains_control("a\nb") && !contains_control("abc")
+    assert ascii_lower("AbC") == "abc"
+    assert ascii_upper("aBc") == "ABC"
+    assert valid_percent_escapes("a%20b") && !valid_percent_escapes("a%2") && !valid_percent_escapes("a%zz")
+    assert has_forbidden_url_chars("a b") && !has_forbidden_url_chars("https://x/y")
+    assert valid_port("65535") && !valid_port("65536") && !valid_port("")
+    assert valid_authority("[::1]:443") && !valid_authority("[::1")
+}
+
+test "durable writes preserve mode and refuse existing paths" {
+    provide { std.sys.Host, std.os.Libc, PboltSys } {
+        let t = std.test.TempDir.with_prefix("durable")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = t.join("f")?
+        atomic_write_durable_owned(path, b"abc", 0o640, -1, -1)?
+        assert fs_read_text(path)? == "abc"
+        let st_opt = fs_stat_opt(path)
+        assert st_opt is .Some(_)
+        match st_opt {
+            .Some(st) => assert (st.mode & 0o777) == 0o640,
+            .None => assert false,
+        }
+        let again: Result<(), AppError> = try write_exclusive_durable_owned(path, b"zzz", 0o600, -1, -1)
+        assert again is .Err(_)
+        assert fs_read_text(path)? == "abc"
+        let backup = t.join("backup")?
+        write_exclusive_durable_owned(backup, b"old", 0o644, -1, -1)?
+        assert fs_read_text(backup)? == "old"
+        let link = t.join("link")?
+        std.sys.Fs.symlink(path, link)?
+        let lr: Result<(), AppError> = try write_exclusive_durable_owned(link, b"x", 0o644, -1, -1)
+        assert lr is .Err(_)
+    }
+}
+
+test "http_get follows redirects and enforces limit" {
+    let hdrs = http.ClientHeaders.new()
+    hdrs.set("Location", "https://a.test/next")?
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute {
+            method: .Some(.Get),
+            matcher: .Url { url: "https://a.test/start" },
+            reply: .Ok { status: 302, headers: hdrs, body: [] },
+        })
+        .with_route(http.StubRoute {
+            method: .Some(.Get),
+            matcher: .Url { url: "https://a.test/next" },
+            reply: .Ok { status: 200, headers: http.ClientHeaders.new(), body: std.bytes.of_str("ok") },
+        })
+    provide { http.Client.Stub(cfg) } {
+        let resp = http_get("https://a.test/start", [], 2000, 1024)?
+        assert resp.status == 200
+        assert std.text.from_utf8_slice(resp.body)? == "ok"
+    }
+    let big_cfg = http.ClientStubConfig.empty().with_route(http.StubRoute {
+        method: .Some(.Get),
+        matcher: .Url { url: "https://a.test/big" },
+        reply: .Ok { status: 200, headers: http.ClientHeaders.new(), body: Vec.filled<u8>(2048, 65) },
+    })
+    provide { http.Client.Stub(big_cfg) } {
+        let r: Result<http.ClientResponse, AppError> = try http_get("https://a.test/big", [], 2000, 1024)
+        assert r is .Err(_)
+    }
 }

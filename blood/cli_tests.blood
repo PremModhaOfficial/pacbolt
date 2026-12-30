@@ -1,0 +1,107 @@
+namespace pacbolt
+
+priv fn u64_err_msg(v: str) -> str {
+    let r: Result<u64, AppError> = try {
+        let x = parse_u64_flag(v, "j")?
+        .Ok(x)
+    } catch {
+        e => .Err(e),
+    }
+    match r {
+        .Ok(_) => "",
+        .Err(e) => e.msg,
+    }
+}
+
+priv fn f64_err_msg(v: str) -> str {
+    let r: Result<f64, AppError> = try {
+        let x = parse_f64_flag(v, "max-age")?
+        .Ok(x)
+    } catch {
+        e => .Err(e),
+    }
+    match r {
+        .Ok(_) => "",
+        .Err(e) => e.msg,
+    }
+}
+
+priv fn bool_err_msg(v: str) -> str {
+    let r: Result<bool, AppError> = try {
+        let x = parse_bool_flag(.Some(v.clone()), "apply")?
+        .Ok(x)
+    } catch {
+        e => .Err(e),
+    }
+    match r {
+        .Ok(_) => "",
+        .Err(e) => e.msg,
+    }
+}
+
+test "cli flag syntax and numeric parsing parity" {
+    let p1 = parse_flag("--country=IN") ?? ("", .None)
+    assert p1.0 == "country"
+    match p1.1 {
+        .Some(v) => assert v == "IN",
+        .None => assert false,
+    }
+    let p2 = parse_flag("-j") ?? ("", .None)
+    assert p2.0 == "j" && p2.1 is .None
+    match parse_flag("-x=1") {
+        .Some(p) => {
+            assert p.0 == "x"
+            match p.1 {
+                .Some(v) => assert v == "1",
+                .None => assert false,
+            }
+        },
+        .None => assert false,
+    }
+    assert parse_flag("--") is .None
+    assert parse_flag("-") is .None
+    assert parse_flag("positional") is .None
+
+    assert parse_u64_flag("42", "j")? == 42
+    assert parse_u64_flag("0x10", "j")? == 16
+    assert parse_u64_flag("0o17", "j")? == 15
+    assert parse_u64_flag("0b1010", "j")? == 10
+    assert parse_u64_flag("010", "j")? == 8
+    assert parse_u64_flag("1_000", "j")? == 1000
+    assert parse_u64_flag("0x_FF", "j")? == 255
+    assert parse_u64_flag("+7", "j")? == 7
+    assert parse_u64_flag("-7", "j")? == 0
+    assert parse_u64_flag("9223372036854775807", "j")? == 9223372036854775807
+    assert parse_go_i64("-9223372036854775808") is .Ok(_)
+
+    assert u64_err_msg("abc") == "invalid value \"abc\" for flag -j: parse error"
+    assert u64_err_msg("1__0") == "invalid value \"1__0\" for flag -j: parse error"
+    assert u64_err_msg("1_") == "invalid value \"1_\" for flag -j: parse error"
+    assert u64_err_msg("0x") == "invalid value \"0x\" for flag -j: parse error"
+    assert u64_err_msg("08") == "invalid value \"08\" for flag -j: parse error"
+    assert u64_err_msg("9223372036854775808") == "invalid value \"9223372036854775808\" for flag -j: value out of range"
+
+    assert parse_bool_flag(.None, "apply")? == true
+    assert parse_bool_flag(.Some("TRUE"), "apply")? == true
+    assert parse_bool_flag(.Some("1"), "apply")? == true
+    assert parse_bool_flag(.Some("t"), "apply")? == true
+    assert parse_bool_flag(.Some("false"), "apply")? == false
+    assert parse_bool_flag(.Some("0"), "apply")? == false
+    assert parse_bool_flag(.Some("F"), "apply")? == false
+    assert bool_err_msg("maybe") == "invalid boolean value \"maybe\" for -apply: parse error"
+
+    assert parse_f64_flag("2.5", "max-age")? == 2.5
+    assert parse_f64_flag("-1.5", "max-age")? == -1.5
+    assert parse_f64_flag("12", "max-age")? == 12.0
+    assert f64_err_msg("x") == "invalid value \"x\" for flag -max-age: parse error"
+}
+
+test "cli signal watcher skip predicate" {
+    assert command_skips_signal_watch([])
+    for c in ["version", "-v", "--version", "help", "-h", "--help", "tune", "diagnose", "diag"] {
+        assert command_skips_signal_watch([c.clone()])
+    }
+    for c in ["update", "aur", "mirrors", "unknown"] {
+        assert !command_skips_signal_watch([c.clone()])
+    }
+}

@@ -28,16 +28,16 @@ test "mirror pool load balancing cooldown and stats" {
             CandidatePair { mirror_key: "https://a.test", full_url: "https://a.test/f" },
             CandidatePair { mirror_key: "https://b.test", full_url: "https://b.test/f" },
         ]
-        mirror_pool_ensure(mut pool, cands.clone())
+        mirror_pool_ensure(mut pool, cands)
         let tried: Set<str> = Set.new()
-        let p1 = mirror_pool_pick(mut pool, cands.clone(), tried.clone()) ?? CandidatePair { mirror_key: "", full_url: "" }
-        let p2 = mirror_pool_pick(mut pool, cands.clone(), tried.clone()) ?? CandidatePair { mirror_key: "", full_url: "" }
+        let p1 = mirror_pool_pick(mut pool, cands, tried) ?? CandidatePair { mirror_key: "", full_url: "" }
+        let p2 = mirror_pool_pick(mut pool, cands, tried) ?? CandidatePair { mirror_key: "", full_url: "" }
         assert p1.full_url == "https://a.test/f"
         assert p2.full_url == "https://b.test/f"
         mirror_pool_record_failure(mut pool, "https://a.test")
         mirror_pool_record_failure(mut pool, "https://a.test")
         let tried2: Set<str> = Set.new()
-        let p3 = mirror_pool_pick(mut pool, cands.clone(), tried2) ?? CandidatePair { mirror_key: "", full_url: "" }
+        let p3 = mirror_pool_pick(mut pool, cands, tried2) ?? CandidatePair { mirror_key: "", full_url: "" }
         assert p3.full_url == "https://b.test/f"
         let stats_mid = mirror_pool_stats(pool)
         assert stats_mid.len() == 1 && stats_mid[0].cooldown
@@ -78,10 +78,10 @@ test "downloader failover cache skip traversal sig and resume" {
         let full_bad = "http://bad.test/extra/os/x86_64/${fname}"
         let full_corrupt = "http://corrupt.test/extra/os/x86_64/${fname}"
         let full_good = "http://good.test/extra/os/x86_64/${fname}"
-        mut_cfg = route_for(move mut_cfg, .Get, full_bad, 503, html_body.clone())
-        mut_cfg = route_for(move mut_cfg, .Get, full_corrupt, 200, html_body.clone())
-        mut_cfg = route_for(move mut_cfg, .Get, full_good, 206, payload.clone())
-        mut_cfg = route_for(move mut_cfg, .Get, "${full_good}.sig", 200, sig_body.clone())
+        mut_cfg = route_for(move mut_cfg, .Get, full_bad, 503, html_body)
+        mut_cfg = route_for(move mut_cfg, .Get, full_corrupt, 200, html_body)
+        mut_cfg = route_for(move mut_cfg, .Get, full_good, 206, payload)
+        mut_cfg = route_for(move mut_cfg, .Get, "${full_good}.sig", 200, sig_body)
     }
     // resume task
     let part_name = "pkg-partial-1.0-1-x86_64.pkg.tar.zst"
@@ -91,17 +91,17 @@ test "downloader failover cache skip traversal sig and resume" {
         matcher: .Url { url: full_partial.clone() },
         reply: .Ok { status: 206, headers: cr_headers, body: payload_tail.clone() },
     })
-    mut_cfg = route_for(move mut_cfg, .Get, "${full_partial}.sig", 200, sig_body.clone())
-    mut_cfg = route_for(move mut_cfg, .Get, "http://good.test/extra/os/x86_64/extra-cached-1.0-1-x86_64.pkg.tar.zst.sig", 200, sig_body.clone())
-    mut_cfg = route_for(move mut_cfg, .Get, "http://good.test/extra/os/x86_64/../escape.pkg.tar.zst", 206, payload.clone())
+    mut_cfg = route_for(move mut_cfg, .Get, "${full_partial}.sig", 200, sig_body)
+    mut_cfg = route_for(move mut_cfg, .Get, "http://good.test/extra/os/x86_64/extra-cached-1.0-1-x86_64.pkg.tar.zst.sig", 200, sig_body)
+    mut_cfg = route_for(move mut_cfg, .Get, "http://good.test/extra/os/x86_64/../escape.pkg.tar.zst", 206, payload)
 
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(mut_cfg) } {
+    provide { std.sys.Host, std.os.Libc, PboltSys, std.tasks.PoolTasks, http.Client.Stub(mut_cfg) } {
         let t = std.test.TempDir.with_prefix("dl")?
         defer std.test.TempDir.close_quiet(move t)
         let cacheDir = t.join("cache")?
         let extraDir = t.join("extra")?
         std.sys.Fs.make_dir_all(extraDir)?
-        std.sys.Fs.write("${extraDir}/extra-cached-1.0-1-x86_64.pkg.tar.zst", payload.clone())?
+        std.sys.Fs.write("${extraDir}/extra-cached-1.0-1-x86_64.pkg.tar.zst", payload)?
         std.sys.Fs.make_dir_all(cacheDir)?
         let part_path = "${cacheDir}/${part_name}.pacbolt.part"
         std.sys.Fs.write(part_path, payload[0..1000].to_vec())?
@@ -164,5 +164,116 @@ test "downloader failover cache skip traversal sig and resume" {
         }
         assert fs_read_bytes("${cacheDir}/${part_name}")? == payload
         assert fs_read_bytes("${cacheDir}/${part_name}.sig")? == sig_body
+    }
+}
+
+test "streaming downloader resets size mismatch and 416 safety" {
+    let payload: Vec<u8> = Vec.filled<u8>(4096, 66)
+    let html_body: Vec<u8> = std.bytes.of_str("<html>short</html>")
+    let over_body: Vec<u8> = Vec.filled<u8>(4097, 77)
+    let bad_cr = http.ClientHeaders.new()
+    bad_cr.set("Content-Range", "bytes 999-4095/4096")?
+    let mut_cfg = http.ClientStubConfig.empty()
+    let url_a = "http://a.test/extra/os/x86_64/a-1.0-1-x86_64.pkg.tar.zst"
+    let url_b = "http://b.test/extra/os/x86_64/b-1.0-1-x86_64.pkg.tar.zst"
+    let url_c = "http://c.test/extra/os/x86_64/c-1.0-1-x86_64.pkg.tar.zst"
+    let url_d = "http://d.test/extra/os/x86_64/d-1.0-1-x86_64.pkg.tar.zst"
+    let url_e = "http://e.test/extra/os/x86_64/e-1.0-1-x86_64.pkg.tar.zst"
+    mut_cfg = route_for(mut_cfg, .Get, url_a, 200, payload)
+    mut_cfg = mut_cfg.with_route(http.StubRoute {
+        method: .Some(.Get),
+        matcher: .Url { url: url_b },
+        reply: .Ok { status: 206, headers: bad_cr, body: payload[1000..4096].to_vec() },
+    })
+    mut_cfg = route_for(mut_cfg, .Get, url_c, 200, html_body)
+    mut_cfg = route_for(mut_cfg, .Get, url_d, 416, [])
+    mut_cfg = route_for(mut_cfg, .Get, url_e, 200, over_body)
+
+    provide { std.sys.Host, std.os.Libc, PboltSys, std.tasks.PoolTasks, http.Client.Stub(mut_cfg) } {
+        let t = std.test.TempDir.with_prefix("dlstream")?
+        defer std.test.TempDir.close_quiet(move t)
+        let cacheDir = t.join("cache")?
+        std.sys.Fs.make_dir_all(cacheDir)?
+        let names = ["a-1.0-1-x86_64.pkg.tar.zst", "b-1.0-1-x86_64.pkg.tar.zst", "c-1.0-1-x86_64.pkg.tar.zst", "d-1.0-1-x86_64.pkg.tar.zst", "e-1.0-1-x86_64.pkg.tar.zst"]
+        let hosts = ["a.test", "b.test", "c.test", "d.test", "e.test"]
+        std.sys.write_text("${cacheDir}/${names[0]}.pacbolt.part", "")?
+        std.sys.Fs.write("${cacheDir}/${names[0]}.pacbolt.part", payload[0..1000].to_vec())?
+        std.sys.Fs.write("${cacheDir}/${names[1]}.pacbolt.part", payload[0..1000].to_vec())?
+        std.sys.Fs.write("${cacheDir}/${names[3]}.pacbolt.part", payload[0..1000].to_vec())?
+        let tasks: Vec<DownloadTask> = []
+        for i in 0..5 {
+            tasks.push(DownloadTask {
+                repo: "extra", arch: "x86_64", pkg_name: names[i].clone(),
+                file_name: names[i].clone(), expected_size: 4096,
+                primary_url: "",
+                mirrors: ["http://${hosts[i]}/$$repo/os/$$arch"],
+                download_sig: false,
+            })
+        }
+        let opts = DownloadOptions {
+            cache_dir: cacheDir.clone(), extra_cache_dirs: [], concurrency: 1, max_retries: 1,
+            stall_timeout_ms: 2000, user_agent: "test",
+        }
+        let res = downloader_run(tasks, opts)?
+        assert res.downloaded == 1
+        assert res.failed.len() == 4
+        assert res.bytes == 4096
+        assert fs_read_bytes("${cacheDir}/${names[0]}")? == payload
+        assert fs_lstat_opt("${cacheDir}/${names[0]}.pacbolt.part") is .None
+        assert fs_lstat_opt("${cacheDir}/${names[1]}.pacbolt.part") is .None
+        assert fs_lstat_opt("${cacheDir}/${names[3]}.pacbolt.part") is .None
+        for i in 1..5 {
+            assert fs_lstat_opt("${cacheDir}/${names[i]}") is .None
+        }
+        let saw_cr = false
+        let saw_416 = false
+        let saw_mismatch = false
+        for fe in res.failed {
+            if fe.file_name == names[1] {
+                assert fe.err.contains("Content-Range")
+                saw_cr = true
+            }
+            if fe.file_name == names[3] {
+                assert fe.err.contains("416")
+                saw_416 = true
+            }
+            if fe.file_name == names[2] || fe.file_name == names[4] {
+                assert fe.err.contains("size mismatch")
+                saw_mismatch = true
+            }
+        }
+        assert saw_cr && saw_416 && saw_mismatch
+    }
+}
+
+test "downloader sig failover to second mirror" {
+    let payload: Vec<u8> = Vec.filled<u8>(512, 75)
+    let sig_body: Vec<u8> = std.bytes.of_str("MOCKSIG")
+    let mut_cfg = http.ClientStubConfig.empty()
+    let full = "http://m1.test/extra/os/x86_64/pkg-1.0-1-x86_64.pkg.tar.zst"
+    mut_cfg = route_for(mut_cfg, .Get, full, 200, payload)
+    mut_cfg = route_for(mut_cfg, .Get, "${full}.sig", 404, [])
+    mut_cfg = route_for(mut_cfg, .Get, "http://m2.test/extra/os/x86_64/pkg-1.0-1-x86_64.pkg.tar.zst.sig", 200, sig_body)
+    provide { std.sys.Host, std.os.Libc, PboltSys, std.tasks.PoolTasks, http.Client.Stub(mut_cfg) } {
+        let t = std.test.TempDir.with_prefix("dlsig")?
+        defer std.test.TempDir.close_quiet(move t)
+        let cacheDir = t.join("cache")?
+        std.sys.Fs.make_dir_all(cacheDir)?
+        let tasks: Vec<DownloadTask> = [DownloadTask {
+            repo: "extra", arch: "x86_64", pkg_name: "pkg",
+            file_name: "pkg-1.0-1-x86_64.pkg.tar.zst",
+            expected_size: 512, primary_url: "",
+            mirrors: [r"http://m1.test/$repo/os/$arch", r"http://m2.test/$repo/os/$arch"],
+            download_sig: true,
+        }]
+        let opts = DownloadOptions {
+            cache_dir: cacheDir.clone(), extra_cache_dirs: [], concurrency: 1, max_retries: 1,
+            stall_timeout_ms: 2000, user_agent: "test",
+        }
+        let res = downloader_run(tasks, opts)?
+        assert res.downloaded == 1 && res.failed.len() == 0
+        assert res.bytes == 512
+        assert fs_read_bytes("${cacheDir}/pkg-1.0-1-x86_64.pkg.tar.zst")? == payload
+        assert fs_read_text("${cacheDir}/pkg-1.0-1-x86_64.pkg.tar.zst.sig")? == "MOCKSIG"
     }
 }

@@ -3,11 +3,19 @@ namespace pacbolt
 pub const VERSION_STR: str = "0.3.0"
 
 pub fn out_str(s: str) needs { std.sys.Stdio } {
-    std.sys.Stdio.write_out(s) catch { _ => () }
+    let r: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(s)
+    match r {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
 }
 
 fn err_str(s: str) needs { std.sys.Stdio } {
-    std.sys.Stdio.write_err_bytes(s) catch { _ => () }
+    let r: Result<(), std.sys.IoError> = try std.sys.Stdio.write_err_bytes(s)
+    match r {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
 }
 
 fn print_usage() needs { std.sys.Stdio } {
@@ -28,7 +36,7 @@ fn parse_flag(arg: str) -> Option<(str, Option<str>)> {
             return .None
         }
         let body = arg[2..].clone()
-        if find_byte_from(body.clone(), '=', 0) is .Some(eq) {
+        if find_byte_from(body, '=', 0) is .Some(eq) {
             let fname = body[0..eq].clone()
             let fval = body[eq + 1..].clone()
             return .Some((fname, .Some(fval)))
@@ -40,7 +48,7 @@ fn parse_flag(arg: str) -> Option<(str, Option<str>)> {
             return .None
         }
         let body = arg[1..].clone()
-        if find_byte_from(body.clone(), '=', 0) is .Some(eq) {
+        if find_byte_from(body, '=', 0) is .Some(eq) {
             let fname = body[0..eq].clone()
             let fval = body[eq + 1..].clone()
             return .Some((fname, .Some(fval)))
@@ -61,67 +69,230 @@ fn take_flag_value(args: Vec<str>, mut i: u64, inline: Option<str>, display: str
     args[i].clone()
 }
 
-fn parse_bool_flag(inline: Option<str>, display: str) -> bool fails { AppError } {
+fn parse_bool_flag(inline: Option<str>, name: str) -> bool fails { AppError } {
     match inline {
         .None => true,
         .Some(v) => {
-            let lv = ascii_lower(v.trim())
+            let lv = ascii_lower(v)
             if lv == "true" || lv == "1" || lv == "t" {
                 true
             } else if lv == "false" || lv == "0" || lv == "f" {
                 false
             } else {
-                fail AppError { msg: "invalid boolean value \"${v}\" for $display" }
+                fail AppError { msg: "invalid boolean value \"${v}\" for -${name}: parse error" }
             }
         },
     }
 }
 
-fn parse_u64_flag(v: str, display: str) -> u64 fails { AppError } {
-    let r: Option<u64> = try {
-        let x = std.num.parse_u64(v.clone())?
-        .Some(x)
-    } catch {
-        _ => .None,
+fn digit_value(c: u8) -> i64 {
+    if c >= '0' && c <= '9' {
+        return (c - '0').to_i64()
     }
-    match r {
-        .Some(x) => {
-            if x > 9_223_372_036_854_775_807 {
-                fail AppError { msg: "invalid value \"${v}\" for $display" }
+    if c >= 'a' && c <= 'f' {
+        return (c - 'a').to_i64() + 10
+    }
+    if c >= 'A' && c <= 'F' {
+        return (c - 'A').to_i64() + 10
+    }
+    -1
+}
+
+fn parse_go_i64(v: str) -> Result<i64, str> {
+    let n = v.len()
+    if n == 0 {
+        return .Err("parse error")
+    }
+    let i: u64 = 0
+    let neg = false
+    let first = v.byte(0)
+    if first == '+' {
+        i = 1
+    } else if first == '-' {
+        neg = true
+        i = 1
+    }
+    if i >= n {
+        return .Err("parse error")
+    }
+    let base: u64 = 10
+    let prefix_end = i
+    if v.byte(i) == '0' && i + 1 < n {
+        let c1 = v.byte(i + 1)
+        if c1 == 'x' || c1 == 'X' {
+            base = 16
+            i += 2
+        } else if c1 == 'o' || c1 == 'O' {
+            base = 8
+            i += 2
+        } else if c1 == 'b' || c1 == 'B' {
+            base = 2
+            i += 2
+        } else {
+            base = 8
+        }
+    }
+    let has_prefix = i > prefix_end
+    let mut_val: u64 = 0
+    let digits: u64 = 0
+    let last_us = false
+    let max_mag: u64 = if neg { 9223372036854775808 } else { 9223372036854775807 }
+    while i < n {
+        let c = v.byte(i)
+        if c == '_' {
+            if last_us || i + 1 >= n {
+                return .Err("parse error")
             }
-            x
+            if digits == 0 && !has_prefix {
+                return .Err("parse error")
+            }
+            let nc = v.byte(i + 1)
+            let nd = digit_value(nc)
+            if nd < 0 || nd.to_u64() >= base {
+                return .Err("parse error")
+            }
+            last_us = true
+            i += 1
+            continue
+        }
+        let d = digit_value(c)
+        if d < 0 || d.to_u64() >= base {
+            return .Err("parse error")
+        }
+        let du = d.to_u64()
+        if mut_val > (max_mag - du) / base {
+            return .Err("value out of range")
+        }
+        mut_val = mut_val * base + du
+        digits += 1
+        last_us = false
+        i += 1
+    }
+    if digits == 0 || last_us {
+        return .Err("parse error")
+    }
+    if neg {
+        if mut_val == 9223372036854775808 {
+            return .Ok(-9223372036854775807 - 1)
+        }
+        return .Ok(-(mut_val.to_i64()))
+    }
+    .Ok(mut_val.to_i64())
+}
+
+fn parse_u64_flag(v: str, name: str) -> u64 fails { AppError } {
+    match parse_go_i64(v) {
+        .Ok(x) => {
+            if x < 0 {
+                0
+            } else {
+                x.to_u64()
+            }
         },
-        .None => fail AppError { msg: "invalid value \"${v}\" for $display" },
+        .Err(reason) => fail AppError { msg: "invalid value \"${v}\" for flag -${name}: ${reason}" },
     }
 }
 
-fn parse_f64_flag(v: str, display: str) -> f64 fails { AppError } {
-    let r: Option<f64> = try {
-        let x = std.num.parse_f64(v.clone())?
-        .Some(x)
-    } catch {
-        _ => .None,
-    }
+fn parse_f64_flag(v: str, name: str) -> f64 fails { AppError } {
+    let r: Result<f64, std.Malformed> = try std.num.parse_f64(v)
     match r {
-        .Some(x) => x,
-        .None => fail AppError { msg: "invalid value \"${v}\" for $display" },
+        .Ok(x) => x,
+        .Err(_) => fail AppError { msg: "invalid value \"${v}\" for flag -${name}: parse error" },
     }
 }
 
 fn needs_permission_hint(msg: str) -> bool {
-    let l = ascii_lower(msg.clone())
+    let l = ascii_lower(msg)
     l.contains("permission denied") || l.contains("operation not permitted")
 }
 
-fn print_sub_help(cmd: str) needs { std.sys.Stdio } {
-    err_str("Usage of ${cmd}:\n")
-    err_str("  -country string / -protocol string / -max-age float / -candidates int / -j int / -timeout int / -top int / -current-only / -output string / -apply (mirrors)\n")
-    err_str("  -parallel int / -countries string / -with-tmpfs / -keep-debug / -disable-lto / -apply (tune)\n")
-    err_str("  -no-sync / -dry-run / -no-install / -pacman-only / -aur-only / -aur-helper / -noconfirm-aur / -sig / -j int / -aur-jobs int / -mirrors int / -cache string / -stall-timeout int (update)\n")
-    err_str("  -dry-run / -no-install / -noconfirm-aur / -bin-alts / -j int (aur)\n")
+fn print_flag_usage(cmd: str) needs { std.sys.Stdio } {
+    match cmd {
+        "mirrors" => {
+            err_str("Usage of mirrors:\n")
+            err_str("  -apply\n")
+            err_str("    \tAtomically write to /etc/pacman.d/mirrorlist with backup\n")
+            err_str("  -candidates int\n")
+            err_str("    \tMax geographically diverse candidates for Stage-1 TTFB screen (default 120)\n")
+            err_str("  -country string\n")
+            err_str("    \tComma-separated country codes/names (e.g. IN,SG,JP)\n")
+            err_str("  -current-only\n")
+            err_str("    \tBenchmark only mirrors currently in /etc/pacman.d/mirrorlist\n")
+            err_str("  -j int\n")
+            err_str("    \tStage-1 TTFB probe concurrency (Stage-2 throughput uses 3 workers to avoid contention) (default 30)\n")
+            err_str("  -max-age float\n")
+            err_str("    \tMax mirror sync age in hours (default 12)\n")
+            err_str("  -output string\n")
+            err_str("    \tWrite generated mirrorlist to this path\n")
+            err_str("  -protocol string\n")
+            err_str("    \tProtocol filter: https, http, or any (default \"https\")\n")
+            err_str("  -timeout int\n")
+            err_str("    \tPer-mirror probe timeout in seconds (default 4)\n")
+            err_str("  -top int\n")
+            err_str("    \tNumber of fastest mirrors to keep (default 15)\n")
+        },
+        "update" => {
+            err_str("Usage of update:\n")
+            err_str("  -aur-helper\n")
+            err_str("    \tDelegate AUR updates to paru/yay instead of pacbolt's native builder\n")
+            err_str("  -aur-jobs int\n")
+            err_str("    \tParallel AUR clone/build concurrency (default 4)\n")
+            err_str("  -aur-only\n")
+            err_str("    \tUpdate AUR packages only (skip pacman repos)\n")
+            err_str("  -cache string\n")
+            err_str("    \tOverride pacman package cache/staging directory\n")
+            err_str("  -dry-run\n")
+            err_str("    \tShow pacman + AUR upgrade plan without downloading or installing\n")
+            err_str("  -j int\n")
+            err_str("    \tParallel pacman package downloads (default 12)\n")
+            err_str("  -mirrors int\n")
+            err_str("    \tTop N mirrors from mirrorlist to rotate across (default 10)\n")
+            err_str("  -no-install\n")
+            err_str("    \tPrefetch/build packages only; never mutate live sync DB or install\n")
+            err_str("  -no-sync\n")
+            err_str("    \tSkip isolated DB sync before planning\n")
+            err_str("  -noconfirm-aur\n")
+            err_str("    \tSkip interactive PKGBUILD/diff review before building AUR packages\n")
+            err_str("  -pacman-only\n")
+            err_str("    \tUpdate official pacman repos only (skip AUR)\n")
+            err_str("  -sig\n")
+            err_str("    \tPrefetch .sig signature files alongside pacman packages (default true)\n")
+            err_str("  -stall-timeout int\n")
+            err_str("    \tPer-read/connect stall timeout in seconds before failing over (default 8)\n")
+        },
+        "aur" => {
+            err_str("Usage of aur:\n")
+            err_str("  -bin-alts\n")
+            err_str("    \tList source-built foreign packages that have prebuilt -bin AUR replacements\n")
+            err_str("  -dry-run\n")
+            err_str("    \tCheck outdated AUR packages without cloning or building\n")
+            err_str("  -j int\n")
+            err_str("    \tParallel PKGBUILD clone, source prefetch, and build concurrency (default 4)\n")
+            err_str("  -no-install\n")
+            err_str("    \tBuild packages into cache without installing\n")
+            err_str("  -noconfirm-aur\n")
+            err_str("    \tSkip interactive PKGBUILD/diff review before building\n")
+        },
+        "tune" => {
+            err_str("Usage of tune:\n")
+            err_str("  -apply\n")
+            err_str("    \tValidate, back up, and apply changes (requires root for /etc)\n")
+            err_str("  -countries string\n")
+            err_str("    \tCountries for /etc/xdg/reflector/reflector.conf (e.g. India,Singapore,Japan)\n")
+            err_str("  -disable-lto\n")
+            err_str("    \tAlso add OPTIONS+=(!lto) for faster AUR linking\n")
+            err_str("  -keep-debug\n")
+            err_str("    \tKeep OPTIONS=(debug) instead of disabling -debug package generation\n")
+            err_str("  -parallel int\n")
+            err_str("    \tParallelDownloads value for /etc/pacman.conf (1-32) (default 10)\n")
+            err_str("  -with-tmpfs\n")
+            err_str("    \tAlso set per-user RAM tmpfs BUILDDIR in makepkg drop-in\n")
+        },
+        _ => (),
+    }
 }
 
-fn cmd_mirrors(args: Vec<str>) -> () needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { AppError } {
+fn cmd_mirrors(args: Vec<str>) -> () needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, PboltSys } fails { AppError } {
     let countries = ""
     let protocol = "https"
     let mut_max_age: f64 = 12.0
@@ -133,33 +304,47 @@ fn cmd_mirrors(args: Vec<str>) -> () needs { http.Client, std.sys.Clock, std.sys
     let output = ""
     let apply = false
     let i: u64 = 0
-    while i < args.len() {
-        let arg = args[i].clone()
-        let pf = parse_flag(arg.clone())
-        if pf is .None {
-            fail AppError { msg: "unexpected argument: $arg" }
+    let stop = false
+    let parse_err: Result<(), AppError> = try {
+        while i < args.len() && !stop {
+            let arg = args[i].clone()
+            if arg == "--" || arg == "-" || !arg.starts_with("-") {
+                stop = true
+                continue
+            }
+            let p = parse_flag(arg) ?? ("", .None)
+            let name = p.0.clone()
+            let inline = p.1.clone()
+            match name {
+                "country" => countries = take_flag_value(args, mut i, inline, "-country")?,
+                "protocol" => protocol = take_flag_value(args, mut i, inline, "-protocol")?,
+                "max-age" => mut_max_age = parse_f64_flag(take_flag_value(args, mut i, inline, "-max-age")?, "max-age")?,
+                "candidates" => mut_max_cand = parse_u64_flag(take_flag_value(args, mut i, inline, "-candidates")?, "candidates")?,
+                "j" => mut_conc = parse_u64_flag(take_flag_value(args, mut i, inline, "-j")?, "j")?,
+                "timeout" => mut_timeout = parse_u64_flag(take_flag_value(args, mut i, inline, "-timeout")?, "timeout")?,
+                "top" => mut_top = parse_u64_flag(take_flag_value(args, mut i, inline, "-top")?, "top")?,
+                "current-only" => current_only = parse_bool_flag(inline, "current-only")?,
+                "output" => output = take_flag_value(args, mut i, inline, "-output")?,
+                "apply" => apply = parse_bool_flag(inline, "apply")?,
+                "help" | "h" => {
+                    print_flag_usage("mirrors")
+                    return
+                },
+                _ => fail AppError { msg: "flag provided but not defined: -${name}" },
+            }
+            i += 1
         }
-        let p = pf ?? ("", .None)
-        let name = p.0.clone()
-        let inline = p.1.clone()
-        match name {
-            "country" => countries = take_flag_value(args, mut i, inline.clone(), "--country")?,
-            "protocol" => protocol = take_flag_value(args, mut i, inline.clone(), "--protocol")?,
-            "max-age" => mut_max_age = parse_f64_flag(take_flag_value(args, mut i, inline.clone(), "--max-age")?, "--max-age")?,
-            "candidates" => mut_max_cand = parse_u64_flag(take_flag_value(args, mut i, inline.clone(), "--candidates")?, "--candidates")?,
-            "j" => mut_conc = parse_u64_flag(take_flag_value(args, mut i, inline.clone(), "--j")?, "--j")?,
-            "timeout" => mut_timeout = parse_u64_flag(take_flag_value(args, mut i, inline.clone(), "--timeout")?, "--timeout")?,
-            "top" => mut_top = parse_u64_flag(take_flag_value(args, mut i, inline.clone(), "--top")?, "--top")?,
-            "current-only" => current_only = parse_bool_flag(inline.clone(), "--current-only")?,
-            "output" => output = take_flag_value(args, mut i, inline.clone(), "--output")?,
-            "apply" => apply = parse_bool_flag(inline.clone(), "--apply")?,
-            "help" | "h" => {
-                print_sub_help("mirrors".clone())
-                return
-            },
-            _ => fail AppError { msg: "flag provided but not defined: -$name" },
-        }
-        i += 1
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match parse_err {
+        .Err(e) => {
+            err_str("${e.msg}\n")
+            print_flag_usage("mirrors")
+            fail e
+        },
+        .Ok(_) => (),
     }
     if mut_timeout > 18_446_744_073_709_551 {
         fail AppError { msg: "invalid value for --timeout" }
@@ -182,16 +367,16 @@ fn cmd_mirrors(args: Vec<str>) -> () needs { http.Client, std.sys.Clock, std.sys
         out_str("==> Benchmarking ${candidates.len()} mirrors from /etc/pacman.d/mirrorlist...\n")
     } else {
         out_str("==> Fetching official Arch Linux mirror status...\n")
-        let all = fetch_mirror_candidates(opts.status_endpoint.clone())?
-        candidates = filter_mirrors(all, opts.clone())
+        let all = fetch_mirror_candidates(opts.status_endpoint)?
+        candidates = filter_mirrors(all, opts)
         out_str("==> 2-stage benchmark across ${candidates.len()} synced mirrors (protocol=${opts.protocol})...\n")
     }
     if candidates.len() == 0 {
         fail AppError { msg: "no matching mirrors found (try loosening --country or --max-age)" }
     }
-    let results = mirrors_benchmark(candidates, opts.clone())
+    let results = mirrors_benchmark(candidates, opts)
     out_str("\n")
-    out_str("Rank  Speed       TTFB     CC   URL\n")
+    out_str("\nRank  Speed       TTFB     CC   URL\n")
     out_str("----  ----------  -------  ---  ------------------------------------------------\n")
     let ok_count: u64 = 0
     for r in results.clone() {
@@ -218,10 +403,10 @@ fn cmd_mirrors(args: Vec<str>) -> () needs { http.Client, std.sys.Clock, std.sys
     if ok_count == 0 {
         fail AppError { msg: "all benchmarked mirrors failed" }
     }
-    let rendered = render_mirrorlist(results.clone(), opts.top)
+    let rendered = render_mirrorlist(results, opts.top)
     let target = if apply { "/etc/pacman.d/mirrorlist" } else { output.clone() }
     if target != "" {
-        let wr: Result<str, AppError> = try write_mirrorlist_atomically(target.clone(), rendered, apply)
+        let wr: Result<str, AppError> = try write_mirrorlist_atomically(target, rendered, apply)
         match wr {
             .Ok(backup) => {
                 if backup != "" {
@@ -239,7 +424,7 @@ fn cmd_mirrors(args: Vec<str>) -> () needs { http.Client, std.sys.Clock, std.sys
     }
 }
 
-fn cmd_update(args: Vec<str>) -> () needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, std.sys.Env } fails { AppError } {
+fn cmd_update(args: Vec<str>) -> () needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, std.sys.Env, PboltSys } fails { AppError } {
     let no_sync = false
     let dry_run = false
     let no_install = false
@@ -254,36 +439,50 @@ fn cmd_update(args: Vec<str>) -> () needs { http.Client, std.sys.Process, std.sy
     let cache_dir = ""
     let stall_sec: u64 = 8
     let i: u64 = 0
-    while i < args.len() {
-        let arg = args[i].clone()
-        let pf = parse_flag(arg.clone())
-        if pf is .None {
-            fail AppError { msg: "unexpected argument: $arg" }
+    let stop = false
+    let parse_err: Result<(), AppError> = try {
+        while i < args.len() && !stop {
+            let arg = args[i].clone()
+            if arg == "--" || arg == "-" || !arg.starts_with("-") {
+                stop = true
+                continue
+            }
+            let p = parse_flag(arg) ?? ("", .None)
+            let name = p.0.clone()
+            let inline = p.1.clone()
+            match name {
+                "no-sync" => no_sync = parse_bool_flag(inline, "no-sync")?,
+                "dry-run" => dry_run = parse_bool_flag(inline, "dry-run")?,
+                "no-install" => no_install = parse_bool_flag(inline, "no-install")?,
+                "pacman-only" => pacman_only = parse_bool_flag(inline, "pacman-only")?,
+                "aur-only" => aur_only = parse_bool_flag(inline, "aur-only")?,
+                "aur-helper" => aur_helper = parse_bool_flag(inline, "aur-helper")?,
+                "noconfirm-aur" => no_confirm_aur = parse_bool_flag(inline, "noconfirm-aur")?,
+                "sig" => sig = parse_bool_flag(inline, "sig")?,
+                "j" => jobs = parse_u64_flag(take_flag_value(args, mut i, inline, "-j")?, "j")?,
+                "aur-jobs" => aur_jobs = parse_u64_flag(take_flag_value(args, mut i, inline, "-aur-jobs")?, "aur-jobs")?,
+                "mirrors" => max_mirrors = parse_u64_flag(take_flag_value(args, mut i, inline, "-mirrors")?, "mirrors")?,
+                "cache" => cache_dir = take_flag_value(args, mut i, inline, "-cache")?,
+                "stall-timeout" => stall_sec = parse_u64_flag(take_flag_value(args, mut i, inline, "-stall-timeout")?, "stall-timeout")?,
+                "help" | "h" => {
+                    print_flag_usage("update")
+                    return
+                },
+                _ => fail AppError { msg: "flag provided but not defined: -${name}" },
+            }
+            i += 1
         }
-        let p = pf ?? ("", .None)
-        let name = p.0.clone()
-        let inline = p.1.clone()
-        match name {
-            "no-sync" => no_sync = parse_bool_flag(inline.clone(), "--no-sync")?,
-            "dry-run" => dry_run = parse_bool_flag(inline.clone(), "--dry-run")?,
-            "no-install" => no_install = parse_bool_flag(inline.clone(), "--no-install")?,
-            "pacman-only" => pacman_only = parse_bool_flag(inline.clone(), "--pacman-only")?,
-            "aur-only" => aur_only = parse_bool_flag(inline.clone(), "--aur-only")?,
-            "aur-helper" => aur_helper = parse_bool_flag(inline.clone(), "--aur-helper")?,
-            "noconfirm-aur" => no_confirm_aur = parse_bool_flag(inline.clone(), "--noconfirm-aur")?,
-            "sig" => sig = parse_bool_flag(inline.clone(), "--sig")?,
-            "j" => jobs = parse_u64_flag(take_flag_value(args, mut i, inline.clone(), "--j")?, "--j")?,
-            "aur-jobs" => aur_jobs = parse_u64_flag(take_flag_value(args, mut i, inline.clone(), "--aur-jobs")?, "--aur-jobs")?,
-            "mirrors" => max_mirrors = parse_u64_flag(take_flag_value(args, mut i, inline.clone(), "--mirrors")?, "--mirrors")?,
-            "cache" => cache_dir = take_flag_value(args, mut i, inline.clone(), "--cache")?,
-            "stall-timeout" => stall_sec = parse_u64_flag(take_flag_value(args, mut i, inline.clone(), "--stall-timeout")?, "--stall-timeout")?,
-            "help" | "h" => {
-                print_sub_help("update".clone())
-                return
-            },
-            _ => fail AppError { msg: "flag provided but not defined: -$name" },
-        }
-        i += 1
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match parse_err {
+        .Err(e) => {
+            err_str("${e.msg}\n")
+            print_flag_usage("update")
+            fail e
+        },
+        .Ok(_) => (),
     }
     if stall_sec > 18_446_744_073_709_551 {
         fail AppError { msg: "invalid value for --stall-timeout" }
@@ -306,40 +505,54 @@ fn cmd_update(args: Vec<str>) -> () needs { http.Client, std.sys.Process, std.sy
     update_run(opts)?
 }
 
-fn cmd_aur(args: Vec<str>) -> () needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, std.sys.Env } fails { AppError } {
+fn cmd_aur(args: Vec<str>) -> () needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, std.sys.Env, PboltSys } fails { AppError } {
     let dry_run = false
     let no_install = false
     let no_confirm_aur = false
     let bin_alts = false
     let jobs: u64 = 4
     let i: u64 = 0
-    while i < args.len() {
-        let arg = args[i].clone()
-        let pf = parse_flag(arg.clone())
-        if pf is .None {
-            fail AppError { msg: "unexpected argument: $arg" }
+    let stop = false
+    let parse_err: Result<(), AppError> = try {
+        while i < args.len() && !stop {
+            let arg = args[i].clone()
+            if arg == "--" || arg == "-" || !arg.starts_with("-") {
+                stop = true
+                continue
+            }
+            let p = parse_flag(arg) ?? ("", .None)
+            let name = p.0.clone()
+            let inline = p.1.clone()
+            match name {
+                "dry-run" => dry_run = parse_bool_flag(inline, "dry-run")?,
+                "no-install" => no_install = parse_bool_flag(inline, "no-install")?,
+                "noconfirm-aur" => no_confirm_aur = parse_bool_flag(inline, "noconfirm-aur")?,
+                "bin-alts" => bin_alts = parse_bool_flag(inline, "bin-alts")?,
+                "j" => jobs = parse_u64_flag(take_flag_value(args, mut i, inline, "-j")?, "j")?,
+                "help" | "h" => {
+                    print_flag_usage("aur")
+                    return
+                },
+                _ => fail AppError { msg: "flag provided but not defined: -${name}" },
+            }
+            i += 1
         }
-        let p = pf ?? ("", .None)
-        let name = p.0.clone()
-        let inline = p.1.clone()
-        match name {
-            "dry-run" => dry_run = parse_bool_flag(inline.clone(), "--dry-run")?,
-            "no-install" => no_install = parse_bool_flag(inline.clone(), "--no-install")?,
-            "noconfirm-aur" => no_confirm_aur = parse_bool_flag(inline.clone(), "--noconfirm-aur")?,
-            "bin-alts" => bin_alts = parse_bool_flag(inline.clone(), "--bin-alts")?,
-            "j" => jobs = parse_u64_flag(take_flag_value(args, mut i, inline.clone(), "--j")?, "--j")?,
-            "help" | "h" => {
-                print_sub_help("aur".clone())
-                return
-            },
-            _ => fail AppError { msg: "flag provided but not defined: -$name" },
-        }
-        i += 1
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match parse_err {
+        .Err(e) => {
+            err_str("${e.msg}\n")
+            print_flag_usage("aur")
+            fail e
+        },
+        .Ok(_) => (),
     }
     if bin_alts {
         let foreign = aur_list_foreign()?
         out_str("==> Scanning ${foreign.len()} foreign packages for prebuilt -bin alternatives...\n")
-        let alts = find_bin_alternatives(foreign, AUR_RPC_URL.clone())?
+        let alts = find_bin_alternatives(foreign, aur_rpc_url())?
         if alts.len() == 0 {
             out_str("No popular -bin alternatives found for your installed source packages.\n")
             return
@@ -347,7 +560,7 @@ fn cmd_aur(args: Vec<str>) -> () needs { http.Client, std.sys.Process, std.sys.F
         out_str("\nInstalled                    ->  Prebuilt -bin               Version             Votes\n")
         out_str("---------------------------      --------------------------  ------------------  -----\n")
         for a in alts {
-            out_str("${pad_right(a.installed_name.clone(), 27)}  ->  ${pad_right(a.bin_name.clone(), 26)}  ${pad_right(a.bin_version.clone(), 18)}  ${a.bin_votes}\n")
+            out_str("${pad_right(a.installed_name, 27)}  ->  ${pad_right(a.bin_name, 26)}  ${pad_right(a.bin_version, 18)}  ${a.bin_votes}\n")
         }
         return
     }
@@ -376,7 +589,7 @@ fn cmd_aur(args: Vec<str>) -> () needs { http.Client, std.sys.Process, std.sys.F
     }
 }
 
-fn cmd_tune(args: Vec<str>) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Env } fails { AppError } {
+fn cmd_tune(args: Vec<str>) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Env, PboltSys } fails { AppError } {
     let parallel: u64 = 10
     let countries = ""
     let with_tmpfs = false
@@ -384,29 +597,43 @@ fn cmd_tune(args: Vec<str>) -> () needs { std.sys.Fs, std.sys.Process, std.sys.S
     let disable_lto = false
     let apply = false
     let i: u64 = 0
-    while i < args.len() {
-        let arg = args[i].clone()
-        let pf = parse_flag(arg.clone())
-        if pf is .None {
-            fail AppError { msg: "unexpected argument: $arg" }
+    let stop = false
+    let parse_err: Result<(), AppError> = try {
+        while i < args.len() && !stop {
+            let arg = args[i].clone()
+            if arg == "--" || arg == "-" || !arg.starts_with("-") {
+                stop = true
+                continue
+            }
+            let p = parse_flag(arg) ?? ("", .None)
+            let name = p.0.clone()
+            let inline = p.1.clone()
+            match name {
+                "parallel" => parallel = parse_u64_flag(take_flag_value(args, mut i, inline, "-parallel")?, "parallel")?,
+                "countries" => countries = take_flag_value(args, mut i, inline, "-countries")?,
+                "with-tmpfs" => with_tmpfs = parse_bool_flag(inline, "with-tmpfs")?,
+                "keep-debug" => keep_debug = parse_bool_flag(inline, "keep-debug")?,
+                "disable-lto" => disable_lto = parse_bool_flag(inline, "disable-lto")?,
+                "apply" => apply = parse_bool_flag(inline, "apply")?,
+                "help" | "h" => {
+                    print_flag_usage("tune")
+                    return
+                },
+                _ => fail AppError { msg: "flag provided but not defined: -${name}" },
+            }
+            i += 1
         }
-        let p = pf ?? ("", .None)
-        let name = p.0.clone()
-        let inline = p.1.clone()
-        match name {
-            "parallel" => parallel = parse_u64_flag(take_flag_value(args, mut i, inline.clone(), "--parallel")?, "--parallel")?,
-            "countries" => countries = take_flag_value(args, mut i, inline.clone(), "--countries")?,
-            "with-tmpfs" => with_tmpfs = parse_bool_flag(inline.clone(), "--with-tmpfs")?,
-            "keep-debug" => keep_debug = parse_bool_flag(inline.clone(), "--keep-debug")?,
-            "disable-lto" => disable_lto = parse_bool_flag(inline.clone(), "--disable-lto")?,
-            "apply" => apply = parse_bool_flag(inline.clone(), "--apply")?,
-            "help" | "h" => {
-                print_sub_help("tune".clone())
-                return
-            },
-            _ => fail AppError { msg: "flag provided but not defined: -$name" },
-        }
-        i += 1
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match parse_err {
+        .Err(e) => {
+            err_str("${e.msg}\n")
+            print_flag_usage("tune")
+            fail e
+        },
+        .Ok(_) => (),
     }
     let opts = tune_default_options(std.os.cpu_count())
     opts.parallel_downloads = parallel
@@ -416,7 +643,7 @@ fn cmd_tune(args: Vec<str>) -> () needs { std.sys.Fs, std.sys.Process, std.sys.S
     opts.disable_lto = disable_lto
     opts.apply = apply
 
-    let changes = tune_build_plan(opts.clone())?
+    let changes = tune_build_plan(opts)?
     let any_change = false
     for ch in changes.clone() {
         if !ch.changed {
@@ -428,7 +655,7 @@ fn cmd_tune(args: Vec<str>) -> () needs { std.sys.Fs, std.sys.Process, std.sys.S
         for s in ch.summary.clone() {
             out_str("  - ${s}\n")
         }
-        out_str(ch.diff.clone())
+        out_str(ch.diff)
     }
     if !any_change {
         out_str("\nAll checked configs are already tuned.\n")
@@ -458,7 +685,7 @@ fn cmd_tune(args: Vec<str>) -> () needs { std.sys.Fs, std.sys.Process, std.sys.S
     }
 }
 
-fn cli_entry(args: Vec<str>) -> u8 needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, std.sys.Env } fails { AppError } {
+fn cli_entry(args: Vec<str>) -> u8 needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, std.sys.Env, PboltSys } fails { AppError } {
     if args.len() < 1 {
         print_usage()
         return 1
@@ -494,14 +721,130 @@ fn cli_entry(args: Vec<str>) -> u8 needs { http.Client, std.sys.Process, std.sys
     0
 }
 
+fn print_cli_error(e: AppError) -> u8 needs { std.sys.Stdio } {
+    err_str("error: ${e.msg}\n")
+    1
+}
+
+fn close_signal_watcher_quiet(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let r: Result<(), std.sys.IoError> = try std.sys.Signals.close(move w)
+    match r {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+pub fn command_skips_signal_watch(args: Vec<str>) -> bool {
+    if args.len() == 0 {
+        return true
+    }
+    let c = args[0]
+    c == "version" || c == "-v" || c == "--version" || c == "help" || c == "-h" || c == "--help" || c == "tune" || c == "diagnose" || c == "diag"
+}
+
+fn wake_signal_watcher() needs { PboltSys } {
+    let _rc = PboltSys.kill(PboltSys.getpid(), std.os.SIGUSR1)
+}
+
+fn drain_signal_watcher(w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let i: u64 = 0
+    while i < 8 {
+        let r: Result<Option<std.sys.Signal>, std.sys.IoError> = try std.sys.Signals.try_recv(w)
+        match r {
+            .Ok(v) => match v {
+                .Some(_) => (),
+                .None => break,
+            },
+            .Err(_) => break,
+        }
+        i += 1
+    }
+}
+
 pub fn main() -> u8 {
-    provide { BaseHost, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { BaseHost, http.Client.Reactor(http.ClientReactorConfig {
+        allow_http: true,
+        allow_private_ips: true,
+        max_idle_per_host: 16,
+        max_idle_total: 128,
+        read_chunk_bytes: 65536,
+    }) } {
         let args = std.os.args()
-        match try cli_entry(args) {
-            .Ok(code) => code,
-            .Err(e) => {
-                std.sys.Stdio.write_err_bytes("error: ${e.msg}\n") catch { _ => () }
-                1
+        if command_skips_signal_watch(args) {
+            match try cli_entry(args) {
+                .Ok(code) => return code,
+                .Err(e) => return print_cli_error(e),
+            }
+        }
+        let watcher_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try std.sys.Signals.open([.Int, .Term, .Usr1])
+        match watcher_res {
+            .Err(_) => {
+                match try cli_entry(args) {
+                    .Ok(code) => code,
+                    .Err(e) => print_cli_error(e),
+                }
+            },
+            .Ok(watcher) => {
+                let outcome: (Result<u8, AppError>, i32) = scope {
+                    let tok = std.tasks.scope_token()
+                    let stop = std.sync.Shared.new_atomic<u64>(0)
+                    let watcher_task = fork {
+                        let wr: Result<std.sys.SignalWatcher, std.sys.IoError> = try std.sys.Signals.open([.Int, .Term, .Usr1])
+                        match wr {
+                            .Err(_) => 0,
+                            .Ok(w) => {
+                                let sig_no: i32 = 0
+                                let running = true
+                                while running {
+                                    let r: Result<Option<std.sys.Signal>, std.sys.IoError> = try std.sys.Signals.wait(w, Option.None)
+                                    match r {
+                                        .Ok(v) => match v {
+                                            .Some(s) => {
+                                                let num = std.sys.Signal.number(s)
+                                                if num == std.os.SIGUSR1 {
+                                                    if std.sync.Shared.with(stop, |a| a.load(std.sync.Ordering.SeqCst)) != 0u64 {
+                                                        running = false
+                                                    }
+                                                } else {
+                                                    sig_no = num
+                                                    tok.cancel()
+                                                    running = false
+                                                }
+                                            },
+                                            .None => (),
+                                        },
+                                        .Err(_) => {
+                                            running = false
+                                        },
+                                    }
+                                }
+                                close_signal_watcher_quiet(move w)
+                                sig_no
+                            },
+                        }
+                    }
+                    let res: Result<u8, AppError> = try cli_entry(args)
+                    std.sync.Shared.with(stop, |a| a.store(1u64, std.sync.Ordering.SeqCst))
+                    wake_signal_watcher()
+                    let sig_no = std.tasks.Task.join_ok(move watcher_task)
+                    std.sync.Shared.release_atomic(move stop)
+                    (res, sig_no)
+                }
+                drain_signal_watcher(watcher)
+                close_signal_watcher_quiet(move watcher)
+                let res = outcome.0
+                if outcome.1 != 0 {
+                    match res {
+                        .Err(_) => {
+                            return print_cli_error(AppError { msg: "context canceled" })
+                        },
+                        .Ok(code) => return code,
+                    }
+                }
+                match res {
+                    .Ok(code) => code,
+                    .Err(e) => print_cli_error(e),
+                }
             },
         }
     }

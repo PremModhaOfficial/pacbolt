@@ -21,3 +21,40 @@ test "parse upgrade plan file urls and sanitization" {
         assert plan.tasks[0].mirrors.len() == 1
     }
 }
+
+test "upgrade plan includes mirrorlist and standalone urls" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("upplan")?
+        defer std.test.TempDir.close_quiet(move t)
+        let mlPath = t.join("mirrorlist")?
+        std.sys.write_text(mlPath, "Server = https://inc1.example/$$repo/os/$$arch\nServer = https://inc2.example/$$repo/os/$$arch\n")?
+        let pc = PacmanConfig {
+            path: "", parallel_downloads: 1, has_parallel_downloads: false,
+            disable_download_timeout: false, color: false, verbose_pkg_lists: false,
+            download_user: "", cache_dir: "", cache_dirs: [],
+            repos: [
+                Repo { name: "core", servers: [], includes: [mlPath] },
+                Repo { name: "custom", servers: [r"https://srv.example/$arch"], includes: [] },
+            ],
+        }
+        let out = "warning: noisy\n:: header\ncore|linux|6.12.1-1|1000|https://a.example/linux-1.pkg.tar.zst?x=1\ncustom|tool|2.0-1|2000|file:///var/cache/tool.pkg.tar.zst\nfile:///var/cache/plain.pkg.tar.zst\nhttps://b.example/plain-2.0-1-x86_64.pkg.tar.zst\n"
+        let plan = parse_upgrade_plan(out, pc, [], "x86_64", 1, false)
+        assert plan.cached_count == 2
+        assert plan.tasks.len() == 2
+        assert plan.tasks[0].file_name == "linux-1.pkg.tar.zst"
+        assert plan.tasks[0].mirrors.len() == 1
+        assert plan.tasks[0].mirrors[0] == "https://inc1.example/$$repo/os/$$arch"
+        assert plan.tasks[1].repo == ""
+        assert plan.tasks[1].file_name == "plain-2.0-1-x86_64.pkg.tar.zst"
+        let plan2 = parse_upgrade_plan("custom|tool|2.0-1|2000|https://srv.example/x86_64/tool-2.0-1-x86_64.pkg.tar.zst\n", pc, [], "x86_64", 10, true)
+        assert plan2.tasks.len() == 1
+        assert plan2.tasks[0].mirrors[0] == r"https://srv.example/$arch"
+    }
+}
+
+test "detect arch via uname" {
+    provide { PboltSys } {
+        let a = detect_arch()
+        assert a != "" && !a.contains(" ")
+    }
+}
