@@ -472,6 +472,58 @@ impl UpdateUi {
         }
     }
 
+    /// Insert or update a completed child span directly after `after_id` (and any existing
+    /// `alpm:`/`hook:` sibling spans) so waterfall receipts keep ALPM breakdown grouped under `[syu]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_child_span_after(
+        &self,
+        after_id: &str,
+        id: &str,
+        tag: &str,
+        label: &str,
+        accent: Accent,
+        status: NodeStatus,
+        start_ms: u64,
+        end_ms: u64,
+        detail: &str,
+    ) {
+        let mut s = self.state.lock().unwrap();
+        let clamped_end = end_ms.max(start_ms);
+        if let Some(existing) = s.nodes.iter_mut().find(|n| n.id == id) {
+            existing.tag = tag.to_string();
+            existing.label = label.to_string();
+            existing.accent = accent;
+            existing.status = status;
+            existing.start_ms = Some(start_ms);
+            existing.end_ms = Some(clamped_end);
+            existing.detail = detail.to_string();
+            return;
+        }
+        let node = TaskNode {
+            id: id.to_string(),
+            tag: tag.to_string(),
+            label: label.to_string(),
+            detail: detail.to_string(),
+            status,
+            accent,
+            start_ms: Some(start_ms),
+            end_ms: Some(clamped_end),
+            logs: Vec::new(),
+        };
+        if let Some(anchor) = s.nodes.iter().position(|n| n.id == after_id) {
+            let mut insert_at = anchor + 1;
+            while insert_at < s.nodes.len()
+                && (s.nodes[insert_at].id.starts_with("alpm:")
+                    || s.nodes[insert_at].id.starts_with("hook:"))
+            {
+                insert_at += 1;
+            }
+            s.nodes.insert(insert_at, node);
+        } else {
+            s.nodes.push(node);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn set_download_telemetry(
         &self,
@@ -1260,7 +1312,15 @@ pub fn render_receipt(s: &UiState, cols: usize) -> String {
         fmt_dur_ms(total_ms)
     ));
 
+    let syu_dur_ms = s
+        .nodes
+        .iter()
+        .find(|n| n.id == "syu" && n.status != NodeStatus::Queued)
+        .map(|n| n.elapsed_ms(total_ms))
+        .unwrap_or(0);
     let mut top_node: Option<(&TaskNode, u64)> = None;
+    let mut dominant_hook: Option<(&TaskNode, u64)> = None;
+    let mut slow_mkinitcpio: Option<(&TaskNode, u64)> = None;
     let mut slowest_aur_src: Option<(&TaskNode, u64)> = None;
 
     for n in &s.nodes {
@@ -1268,8 +1328,20 @@ pub fn render_receipt(s: &UiState, cols: usize) -> String {
             continue;
         }
         let dur_ms = n.elapsed_ms(total_ms);
-        if top_node.map(|(_, d)| dur_ms > d).unwrap_or(true) {
+        let is_child = n.id.starts_with("alpm:") || n.id.starts_with("hook:");
+        if !is_child && top_node.map(|(_, d)| dur_ms > d).unwrap_or(true) {
             top_node = Some((n, dur_ms));
+        }
+        if n.id.starts_with("hook:") {
+            if dominant_hook.map(|(_, d)| dur_ms > d).unwrap_or(true) {
+                dominant_hook = Some((n, dur_ms));
+            }
+            if dur_ms >= 8_000
+                && n.label.to_ascii_lowercase().contains("mkinitcpio")
+                && slow_mkinitcpio.map(|(_, d)| dur_ms > d).unwrap_or(true)
+            {
+                slow_mkinitcpio = Some((n, dur_ms));
+            }
         }
         if n.id.starts_with("aur-pkg:")
             && !n.label.contains("-bin")
@@ -1297,6 +1369,15 @@ pub fn render_receipt(s: &UiState, cols: usize) -> String {
         out.push_str(&format!(
             "  {gcol}{glyph}{reset} {lbl} {dim}│{reset}{bar}{trail}{dim}│{reset} {dur}\n"
         ));
+    }
+
+    if let (Some((bn, _)), Some((hk, hd))) = (top_node, dominant_hook) {
+        if bn.id == "syu"
+            && syu_dur_ms > 0
+            && hd.saturating_mul(100) >= syu_dur_ms.saturating_mul(40)
+        {
+            top_node = Some((hk, hd));
+        }
     }
 
     // Actionable observability summary line (helps both user and developers)
@@ -1341,6 +1422,12 @@ pub fn render_receipt(s: &UiState, cols: usize) -> String {
         out.push_str(&format!(
             "  {yellow}tip{reset} {dim}│{reset} {} mirror failovers observed — run `sudo pacbolt mirrors --apply` to refresh slow/flaky mirrors\n",
             s.mirror_failovers
+        ));
+    } else if let Some((hk, d)) = slow_mkinitcpio {
+        out.push_str(&format!(
+            "  {yellow}tip{reset} {dim}│{reset} {} spent {} — check /etc/mkinitcpio.conf (COMPRESSION=\"zstd\", COMPRESSION_OPTIONS=(-T0))\n",
+            hk.label,
+            fmt_dur_ms(d)
         ));
     } else if let Some((slow_aur, d)) = slowest_aur_src {
         if d >= 25_000 {

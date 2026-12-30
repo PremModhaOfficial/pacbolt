@@ -22,6 +22,7 @@ pub struct PacmanConfig {
     pub color: bool,
     pub verbose_pkg_lists: bool,
     pub download_user: String,
+    pub log_file: String,
     pub cache_dir: String,
     pub cache_dirs: Vec<String>,
     pub repos: Vec<Repo>,
@@ -36,6 +37,7 @@ impl Default for PacmanConfig {
             color: false,
             verbose_pkg_lists: false,
             download_user: String::new(),
+            log_file: String::new(),
             cache_dir: String::new(),
             cache_dirs: Vec::new(),
             repos: Vec::new(),
@@ -155,6 +157,9 @@ pub fn parse_pacman_conf(path: &str) -> Result<PacmanConfig, String> {
         cfg.cache_dirs.push("/var/cache/pacman/pkg".to_string());
     }
     cfg.cache_dir = cfg.cache_dirs[0].clone();
+    if cfg.log_file.is_empty() {
+        cfg.log_file = "/var/log/pacman.log".to_string();
+    }
     Ok(cfg)
 }
 
@@ -224,6 +229,11 @@ fn parse_pacman_file(
                 "DownloadUser" => {
                     if has_val && !val.is_empty() {
                         cfg.download_user = val.to_string();
+                    }
+                }
+                "LogFile" => {
+                    if has_val && !val.is_empty() {
+                        cfg.log_file = clean_path(val);
                     }
                 }
                 "CacheDir" => {
@@ -711,8 +721,18 @@ mod tests {
         assert_eq!(pc.parallel_downloads, 1);
         assert!(!pc.has_parallel_downloads);
         assert_eq!(pc.cache_dirs, vec!["/var/cache/pacman/pkg"]);
+        assert_eq!(pc.log_file, "/var/log/pacman.log");
         assert_eq!(pc.repos.len(), 1);
         assert_eq!(pc.repos[0].servers.len(), 2);
+
+        let custom_path = dir.join("pacman-custom.conf");
+        fs::write(
+            &custom_path,
+            "[options]\nLogFile = /tmp//custom-pacman.log\n",
+        )
+        .unwrap();
+        let custom = parse_pacman_conf(custom_path.to_str().unwrap()).unwrap();
+        assert_eq!(custom.log_file, "/tmp/custom-pacman.log");
     }
 
     #[test]

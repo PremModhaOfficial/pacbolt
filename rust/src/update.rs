@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use crate::aur;
 use crate::config::{self, PacmanConfig};
 use crate::downloader::{self, BatchResult, Task};
-use crate::metrics::{self, MirrorMetric, RunRecord};
+use crate::metrics::{self, HookMetric, MirrorMetric, PacmanLogCursor, RunRecord};
 use crate::tui::{self, Accent, LiveMirror, NodeStatus, UpdateUi};
 use crate::util::{
     clean_path, create_dir_all_mode, create_temp_file, detect_arch, euid, exit_status_message,
@@ -600,6 +600,118 @@ struct RunTelemetry {
     aur_failed: usize,
     aur_layers: usize,
     aur_packages: Vec<metrics::AurPkgMetric>,
+    pacman_pkg_ops: usize,
+    pacman_txn_ms: u64,
+    hooks: Vec<HookMetric>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_pacman_install_attributed(
+    cancel: &Cancel,
+    pc: &PacmanConfig,
+    cache_dir: &str,
+    using_custom_cache: bool,
+    banner: &str,
+    ok_default_detail: &str,
+    ui: &Arc<UpdateUi>,
+    telem: &mut RunTelemetry,
+) -> Result<(), String> {
+    let log_path = PacmanLogCursor::resolve_path(&pc.log_file);
+    let cursor = PacmanLogCursor::capture(&log_path);
+    let syu_start_ms = ui.elapsed_ms();
+    ui.suspend(banner);
+    let syu_res = run_pacman_install(cancel, pc, cache_dir, using_custom_cache);
+    let syu_end_unix = metrics::now_unix_secs() as i64;
+    let syu_end_ms = ui.elapsed_ms().max(syu_start_ms);
+    ui.resume();
+    let syu_dur_ms = syu_end_ms.saturating_sub(syu_start_ms);
+    let delta = cursor.read_delta(syu_dur_ms, syu_end_unix);
+
+    telem.pacman_pkg_ops = delta.pkg_ops;
+    telem.pacman_txn_ms = delta.txn_ms;
+    telem.hooks = delta.hooks.clone();
+
+    if delta.pkg_ops > 0 || delta.txn_ms >= 500 {
+        let st = syu_start_ms
+            .saturating_add(delta.txn_start_offset_ms)
+            .min(syu_end_ms);
+        let en = st.saturating_add(delta.txn_ms).min(syu_end_ms);
+        ui.add_child_span_after(
+            "syu",
+            "alpm:txn",
+            "[alpm]",
+            "ALPM unpack",
+            Accent::Orange,
+            NodeStatus::Done,
+            st,
+            en,
+            &format!("{} pkg(s)", delta.pkg_ops),
+        );
+    }
+
+    let mut slow_idxs: Vec<usize> = delta
+        .hooks
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| h.duration_ms >= 1000)
+        .map(|(i, _)| i)
+        .collect();
+    if slow_idxs.len() > 8 {
+        slow_idxs.sort_by(|&a, &b| delta.hooks[b].duration_ms.cmp(&delta.hooks[a].duration_ms));
+        slow_idxs.truncate(8);
+        slow_idxs.sort_unstable();
+    }
+    for i in slow_idxs {
+        let h = &delta.hooks[i];
+        let st = syu_start_ms
+            .saturating_add(h.start_offset_ms)
+            .min(syu_end_ms);
+        let en = st.saturating_add(h.duration_ms).min(syu_end_ms);
+        ui.add_child_span_after(
+            "syu",
+            &format!("hook:{}:{}", i, h.name),
+            "[hook]",
+            &h.name,
+            Accent::Amber,
+            NodeStatus::Done,
+            st,
+            en,
+            &format!("{} hook", h.phase),
+        );
+    }
+
+    let detail = if delta.pkg_ops > 0 || !delta.hooks.is_empty() {
+        if let Some(slowest) = delta
+            .hooks
+            .iter()
+            .filter(|h| h.duration_ms >= 1000)
+            .max_by_key(|h| h.duration_ms)
+        {
+            format!(
+                "{} pkg(s) · {} hook(s) ({} {})",
+                delta.pkg_ops,
+                delta.hooks.len(),
+                slowest.name,
+                round_100ms_string((slowest.duration_ms as i64).saturating_mul(1_000_000))
+            )
+        } else {
+            format!("{} pkg(s) · {} hook(s)", delta.pkg_ops, delta.hooks.len())
+        }
+    } else {
+        ok_default_detail.to_string()
+    };
+
+    match syu_res {
+        Ok(()) => {
+            ui.finish_node("syu", NodeStatus::Done, &detail);
+            Ok(())
+        }
+        Err(e) => {
+            ui.push_log("syu", &e);
+            ui.finish_node("syu", NodeStatus::Failed, &e);
+            Err(e)
+        }
+    }
 }
 
 pub fn run(cancel: &Cancel, opts: Options) -> Result<(), String> {
@@ -670,6 +782,9 @@ pub fn run(cancel: &Cancel, opts: Options) -> Result<(), String> {
             aur_layers: telem.aur_layers,
             peak_rss_kib: ui.peak_rss_kib(),
             cpu_cores: num_cpus(),
+            pacman_pkg_ops: telem.pacman_pkg_ops,
+            pacman_txn_ms: telem.pacman_txn_ms,
+            hooks: telem.hooks,
             mirrors: telem.mirrors,
             aur_packages: telem.aur_packages,
             spans: ui.snapshot_spans(),
@@ -894,17 +1009,16 @@ fn run_inner(
         ui.finish_node("plan", NodeStatus::Warn, "skipped (direct pacman -Syu)");
         ui.finish_node("fetch", NodeStatus::Warn, "skipped (direct pacman -Syu)");
         ui.start_node("syu", "awaiting interactive sudo pacman -Syu...");
-        ui.suspend("[pacman] Handing off directly to atomic: sudo pacman -Syu --needed");
-        let syu_res = run_pacman_install(cancel, &pc, "", false);
-        ui.resume();
-        match syu_res {
-            Ok(()) => ui.finish_node("syu", NodeStatus::Done, "atomic pacman -Syu complete"),
-            Err(e) => {
-                ui.push_log("syu", &e);
-                ui.finish_node("syu", NodeStatus::Failed, &e);
-                return Err(e);
-            }
-        }
+        run_pacman_install_attributed(
+            cancel,
+            &pc,
+            "",
+            false,
+            "[pacman] Handing off directly to atomic: sudo pacman -Syu --needed",
+            "atomic pacman -Syu complete",
+            ui,
+            telem,
+        )?;
     } else {
         ui.start_node("plan", "pacman -Sup...");
         ui.info("plan", "==> [pacman] Computing upgrade plan...");
@@ -983,17 +1097,16 @@ fn run_inner(
             );
             if !opts.dry_run && !opts.no_install {
                 ui.start_node("syu", "sudo pacman -Syu --needed");
-                ui.suspend("[pacman] Running atomic: sudo pacman -Syu --needed");
-                let syu_res = run_pacman_install(cancel, &pc, "", false);
-                ui.resume();
-                match syu_res {
-                    Ok(()) => ui.finish_node("syu", NodeStatus::Done, "atomic install complete"),
-                    Err(e) => {
-                        ui.push_log("syu", &e);
-                        ui.finish_node("syu", NodeStatus::Failed, &e);
-                        return Err(e);
-                    }
-                }
+                run_pacman_install_attributed(
+                    cancel,
+                    &pc,
+                    "",
+                    false,
+                    "[pacman] Running atomic: sudo pacman -Syu --needed",
+                    "atomic install complete",
+                    ui,
+                    telem,
+                )?;
             }
         } else {
             ui.info(
@@ -1150,6 +1263,7 @@ fn run_inner(
                         bytes: m.bytes,
                         ewma_mbs: m.ewma_speed / (1024.0 * 1024.0),
                         cooldown: m.cooldown,
+                        error_counts: m.error_counts.clone(),
                     })
                     .collect();
                 let summary_line = format!(
@@ -1206,19 +1320,16 @@ fn run_inner(
                 );
                 if !opts.no_install {
                     ui.start_node("syu", "sudo pacman -Syu --needed");
-                    ui.suspend("[pacman] Running atomic: sudo pacman -Syu --needed");
-                    let syu_res = run_pacman_install(cancel, &pc, &cache_dir, using_custom_cache);
-                    ui.resume();
-                    match syu_res {
-                        Ok(()) => {
-                            ui.finish_node("syu", NodeStatus::Done, "atomic install complete")
-                        }
-                        Err(e) => {
-                            ui.push_log("syu", &e);
-                            ui.finish_node("syu", NodeStatus::Failed, &e);
-                            return Err(e);
-                        }
-                    }
+                    run_pacman_install_attributed(
+                        cancel,
+                        &pc,
+                        &cache_dir,
+                        using_custom_cache,
+                        "[pacman] Running atomic: sudo pacman -Syu --needed",
+                        "atomic install complete",
+                        ui,
+                        telem,
+                    )?;
                 } else {
                     ui.info(
                         "fetch",

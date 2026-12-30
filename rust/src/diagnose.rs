@@ -174,7 +174,7 @@ impl ParserState {
     }
 }
 
-fn split_log_line_fast(line: &str) -> Option<(&str, &str, &str)> {
+pub(crate) fn split_log_line_fast(line: &str) -> Option<(&str, &str, &str)> {
     let bytes = line.as_bytes();
     if bytes.len() < 6 || bytes[0] != b'[' {
         return None;
@@ -195,7 +195,7 @@ fn split_log_line_fast(line: &str) -> Option<(&str, &str, &str)> {
     Some((raw_ts, &rest[1..close2], rest[close2 + 1..].trim()))
 }
 
-fn extract_hook_name(msg: &str) -> String {
+pub(crate) fn extract_hook_name(msg: &str) -> String {
     let s = msg.strip_prefix("running '").unwrap_or(msg);
     match s.find('\'') {
         Some(idx) => s[..idx].to_string(),

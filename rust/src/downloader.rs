@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -54,6 +54,7 @@ pub struct MirrorStat {
     pub bytes: i64,
     pub ewma_speed: f64,
     pub cooldown: bool,
+    pub error_counts: BTreeMap<String, usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -98,6 +99,79 @@ struct MirrorEntry {
     inflight: usize,
     total_bytes: i64,
     cooldown_at: Option<Instant>,
+    error_counts: BTreeMap<String, usize>,
+}
+
+fn has_http_status_class(lower: &str, prefix: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let pb = prefix.as_bytes();
+    if bytes.len() < pb.len() + 2 {
+        return false;
+    }
+    for i in 0..=(bytes.len() - pb.len() - 2) {
+        if &bytes[i..i + pb.len()] == pb
+            && bytes[i + pb.len()].is_ascii_digit()
+            && bytes[i + pb.len() + 1].is_ascii_digit()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Classify a mirror transfer error into a stable low-cardinality taxonomy key.
+pub fn classify_mirror_error(err: &str) -> &'static str {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("captive portal")
+        || lower.contains("text/html")
+        || lower.contains("html response")
+        || lower.contains("refused https->")
+    {
+        return "captive_portal";
+    }
+    if lower.contains("slow mirror") {
+        return "slow_drip";
+    }
+    if lower.contains("http 404") {
+        return "http_404";
+    }
+    if has_http_status_class(&lower, "http 5") {
+        return "http_5xx";
+    }
+    if has_http_status_class(&lower, "http 4") {
+        return "http_4xx";
+    }
+    if lower.contains("size mismatch") || lower.contains("invalid 206 content-range") {
+        return "size_mismatch";
+    }
+    if lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("certificate")
+        || lower.contains("handshake")
+        || lower.contains("rustls")
+        || lower.contains("webpki")
+    {
+        return "tls";
+    }
+    if lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("stalled")
+        || lower.contains("deadline")
+    {
+        return "connect_timeout";
+    }
+    if lower.contains("dns")
+        || lower.contains("failed to lookup")
+        || lower.contains("lookup address")
+        || lower.contains("no such host")
+        || lower.contains("name or service not known")
+        || lower.contains("temporary failure in name resolution")
+        || lower.contains("failed to resolve")
+        || lower.contains("nodename nor servname")
+    {
+        return "dns";
+    }
+    "other"
 }
 
 #[derive(Default)]
@@ -205,7 +279,7 @@ impl MirrorPool {
         }
     }
 
-    fn record_failure(&self, mirror_key: &str) {
+    fn record_failure(&self, mirror_key: &str, err: &str) {
         let mut st = self.state.lock().unwrap();
         let e = match st.entries.get_mut(mirror_key) {
             Some(e) => e,
@@ -216,6 +290,8 @@ impl MirrorPool {
         }
         e.failures += 1;
         e.consec_fails += 1;
+        let cat = classify_mirror_error(err);
+        *e.error_counts.entry(cat.to_string()).or_insert(0) += 1;
         e.ewma_bytes_sec *= 0.35;
         if e.consec_fails >= 2 {
             let cooldown_secs = (e.consec_fails as u64 * 15).min(120);
@@ -249,6 +325,7 @@ impl MirrorPool {
                     bytes: e.total_bytes,
                     ewma_speed: e.ewma_bytes_sec,
                     cooldown: matches!(e.cooldown_at, Some(t) if now < t),
+                    error_counts: e.error_counts.clone(),
                 });
             }
         }
@@ -497,15 +574,16 @@ fn fetch_task(
                     let _ = fs::remove_file(format!("{}.sig", dst));
                 }
                 if let Err(e) = fs::rename(&part_path, dst) {
-                    pool.record_failure(&cp.mirror_key);
+                    let msg = format!("rename {}: {}", t.file_name, io_err_string(&e));
+                    pool.record_failure(&cp.mirror_key, &msg);
                     let _ = fs::remove_file(&part_path);
-                    return Err(format!("rename {}: {}", t.file_name, io_err_string(&e)));
+                    return Err(msg);
                 }
                 pool.record_success(&cp.mirror_key, delta, attempt_start.elapsed());
                 return Ok(cp);
             }
             Err(e) => {
-                pool.record_failure(&cp.mirror_key);
+                pool.record_failure(&cp.mirror_key, &e);
                 last_err = Some(format!("{}: {}", cp.full_url, e));
             }
         }
@@ -605,6 +683,11 @@ fn download_file_with_resume(
             return Err("HTTP 416 (reset partial)".to_string());
         }
         _ => return Err(format!("HTTP {}", code)),
+    }
+    if let Some(ct) = header_str(&resp, "content-type") {
+        if crate::net::is_html_content_type(&ct) {
+            return Err("captive portal / HTML response".to_string());
+        }
     }
     if reset_now {
         let _ = fs::remove_file(part_path);
@@ -1241,6 +1324,31 @@ mod tests {
             );
         }
         assert!(res.mirrors.len() <= 3);
+        let bad_stat = res
+            .mirrors
+            .iter()
+            .find(|m| m.url == bad_mirror.url)
+            .expect("bad mirror stat recorded");
+        assert!(
+            bad_stat.error_counts.get("http_5xx").copied().unwrap_or(0) >= 1,
+            "bad_stat={:?}",
+            bad_stat
+        );
+        let corrupt_stat = res
+            .mirrors
+            .iter()
+            .find(|m| m.url == corrupt_mirror.url)
+            .expect("corrupt mirror stat recorded");
+        assert!(
+            corrupt_stat
+                .error_counts
+                .get("captive_portal")
+                .copied()
+                .unwrap_or(0)
+                >= 1,
+            "corrupt_stat={:?}",
+            corrupt_stat
+        );
         let meta = fs::metadata(&cache_dir).unwrap();
         assert_eq!(meta.mode() & 0o777, 0o700);
         let _ = good_hits.load(Ordering::SeqCst);
@@ -1522,6 +1630,56 @@ mod tests {
         assert_eq!(
             fs::read(cache.join("pkg-1.0-1-x86_64.pkg.tar.zst")).unwrap(),
             data
+        );
+    }
+
+    #[test]
+    fn classify_mirror_error_covers_all_categories() {
+        assert_eq!(
+            classify_mirror_error("captive portal / HTML response"),
+            "captive_portal"
+        );
+        assert_eq!(
+            classify_mirror_error("refused HTTPS->http redirect to mirror.example"),
+            "captive_portal"
+        );
+        assert_eq!(
+            classify_mirror_error("slow mirror (12.3 KiB/s)"),
+            "slow_drip"
+        );
+        assert_eq!(classify_mirror_error("HTTP 404"), "http_404");
+        assert_eq!(classify_mirror_error("HTTP 503"), "http_5xx");
+        assert_eq!(classify_mirror_error("HTTP 502"), "http_5xx");
+        assert_eq!(classify_mirror_error("HTTP 429"), "http_4xx");
+        assert_eq!(
+            classify_mirror_error("size mismatch: got 10, expected 20"),
+            "size_mismatch"
+        );
+        assert_eq!(
+            classify_mirror_error("invalid 206 Content-Range \"bytes 1-2/3\""),
+            "size_mismatch"
+        );
+        assert_eq!(
+            classify_mirror_error("rustls invalid peer certificate"),
+            "tls"
+        );
+        assert_eq!(
+            classify_mirror_error("failed to lookup address information"),
+            "dns"
+        );
+        assert_eq!(
+            classify_mirror_error("timeout waiting for headers (8s)"),
+            "connect_timeout"
+        );
+        assert_eq!(
+            classify_mirror_error("read stalled for 8s"),
+            "connect_timeout"
+        );
+        assert_eq!(classify_mirror_error("connection reset by peer"), "other");
+        assert_eq!(classify_mirror_error("cannot resolve path"), "other");
+        assert_eq!(
+            classify_mirror_error("timeout resolving host"),
+            "connect_timeout"
         );
     }
 }

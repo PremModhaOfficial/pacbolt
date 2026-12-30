@@ -17,8 +17,8 @@ use std::collections::HashMap;
 use std::io::Write;
 
 use util::{
-    install_signal_handlers, is_permission_error_message, num_cpus, parse_go_int, Cancel,
-    NS_PER_MS, NS_PER_SEC,
+    create_temp_file, fsync_dir, install_signal_handlers, is_permission_error_message, num_cpus,
+    parse_go_int, path_dir, Cancel, NS_PER_MS, NS_PER_SEC,
 };
 
 pub const VERSION: &str = "0.3.0";
@@ -632,7 +632,48 @@ fn cmd_aur(cancel: &Cancel, args: &[String]) -> Result<(), String> {
     final_res
 }
 
-fn cmd_metrics(args: &[String]) -> Result<(), String> {
+fn write_export_file_atomic(target: &str, payload: &str) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(target) {
+        if !meta.is_file() {
+            return Err(format!("refusing non-regular export target {}", target));
+        }
+    }
+    let parent = path_dir(target);
+    let parent_path = if parent.is_empty() {
+        std::path::Path::new(".")
+    } else {
+        std::path::Path::new(&parent)
+    };
+    if !parent.is_empty() && parent != "." {
+        std::fs::create_dir_all(parent_path)
+            .map_err(|e| format!("create dir {}: {}", parent, e))?;
+    }
+    let (mut tmp, tmp_path) = create_temp_file(parent_path, ".pacbolt-export-", 0o600)
+        .map_err(|e| format!("create temp export {}: {}", target, e))?;
+    if let Err(e) = tmp
+        .write_all(payload.as_bytes())
+        .and_then(|_| tmp.write_all(b"\n"))
+        .and_then(|_| tmp.sync_all())
+    {
+        drop(tmp);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("write {}: {}", target, e));
+    }
+    drop(tmp);
+    if let Err(e) = std::fs::rename(&tmp_path, target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "rename {} -> {}: {}",
+            tmp_path.display(),
+            target,
+            e
+        ));
+    }
+    fsync_dir(parent_path);
+    Ok(())
+}
+
+fn cmd_metrics(cancel: &Cancel, args: &[String]) -> Result<(), String> {
     let specs = [
         FlagSpec {
             name: "json",
@@ -652,6 +693,30 @@ fn cmd_metrics(args: &[String]) -> Result<(), String> {
             usage: "Export the most recent run's trace spans to a Chrome/Perfetto JSON file",
             default_display: "",
         },
+        FlagSpec {
+            name: "export-otlp",
+            kind: FlagKind::Str,
+            usage: "Export the most recent run as OpenTelemetry OTLP/JSON to a file path or http(s):// endpoint",
+            default_display: "",
+        },
+        FlagSpec {
+            name: "prune",
+            kind: FlagKind::Bool,
+            usage: "Compact ledger, remove malformed lines, and keep only the latest --keep runs",
+            default_display: "",
+        },
+        FlagSpec {
+            name: "keep",
+            kind: FlagKind::Int,
+            usage: "Maximum runs to retain when running with --prune",
+            default_display: "500",
+        },
+        FlagSpec {
+            name: "check-bin-alts",
+            kind: FlagKind::Bool,
+            usage: "Query AUR RPC v5 to verify -bin alternatives for slow source packages",
+            default_display: "",
+        },
     ];
     let values = match parse_flags("metrics", args, &specs) {
         Ok(v) => v,
@@ -661,8 +726,37 @@ fn cmd_metrics(args: &[String]) -> Result<(), String> {
     let as_json = flag_bool(&values, "json", false);
     let last_n = flag_int(&values, "last", 10).max(1) as usize;
     let trace_out = flag_str(&values, "export-chrome-trace", "");
+    let otlp_out = flag_str(&values, "export-otlp", "");
+    let do_prune = flag_bool(&values, "prune", false);
+    let keep = flag_int(&values, "keep", metrics::max_ledger_runs() as i64);
+    let check_bin_alts = flag_bool(&values, "check-bin-alts", false);
 
     let path = metrics::default_metrics_path()?;
+
+    if do_prune {
+        if keep < 1 {
+            return Err(format!("--keep must be >= 1 (got {})", keep));
+        }
+        let stats = metrics::prune_ledger(&path, keep as usize)?;
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&stats).unwrap_or_else(|_| "{}".to_string())
+            );
+        } else {
+            println!(
+                "Pruned {} -> kept {} run(s), dropped {} old and {} malformed ({} -> {} bytes)",
+                stats.path,
+                stats.kept,
+                stats.dropped_old,
+                stats.dropped_malformed,
+                stats.bytes_before,
+                stats.bytes_after
+            );
+        }
+        return Ok(());
+    }
+
     let runs = metrics::load_runs(&path)?;
 
     if !trace_out.is_empty() {
@@ -670,8 +764,7 @@ fn cmd_metrics(args: &[String]) -> Result<(), String> {
             return Err("no recorded runs yet to export trace from".to_string());
         };
         let trace_json = metrics::export_chrome_trace(latest);
-        std::fs::write(&trace_out, format!("{}\n", trace_json))
-            .map_err(|e| format!("write {}: {}", trace_out, e))?;
+        write_export_file_atomic(&trace_out, &trace_json)?;
         println!(
             "Exported Chrome/Perfetto trace ({} spans) to {} (open in https://ui.perfetto.dev)",
             latest.spans.len(),
@@ -680,8 +773,67 @@ fn cmd_metrics(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
+    if !otlp_out.is_empty() {
+        let Some(latest) = runs.last() else {
+            return Err("no recorded runs yet to export OTLP trace from".to_string());
+        };
+        let otlp_json = metrics::export_otlp_json(latest);
+        let span_count = 1 + latest.spans.len();
+        if otlp_out.contains("://") {
+            let parsed = net::parse_url(&otlp_out)?;
+            if parsed.scheme != "http" && parsed.scheme != "https" {
+                return Err(format!(
+                    "unsupported OTLP endpoint scheme \"{}\" (expected http or https)",
+                    parsed.scheme
+                ));
+            }
+            let client = net::HttpClient::new();
+            let resp = client.post_json(
+                &otlp_out,
+                otlp_json.as_bytes(),
+                std::time::Duration::from_secs(10),
+            )?;
+            let code = net::status_u16(&resp);
+            if !(200..300).contains(&code) {
+                return Err(format!(
+                    "OTLP endpoint {} returned HTTP {}",
+                    otlp_out,
+                    net::status_line(code)
+                ));
+            }
+            println!(
+                "Exported OTLP/JSON trace ({} spans) to {} (HTTP {})",
+                span_count, otlp_out, code
+            );
+        } else {
+            write_export_file_atomic(&otlp_out, &otlp_json)?;
+            println!(
+                "Exported OTLP/JSON trace ({} spans) to {}",
+                span_count, otlp_out
+            );
+        }
+        return Ok(());
+    }
+
+    let mut summary = metrics::summarize_runs(&runs, &path);
+    if check_bin_alts {
+        let mut seen = std::collections::HashSet::new();
+        let slow_pkgs: Vec<aur::ForeignPkg> = summary
+            .anomalies
+            .iter()
+            .filter(|a| a.kind == "aur_slow_src" && seen.insert(a.subject.clone()))
+            .map(|a| aur::ForeignPkg {
+                name: a.subject.clone(),
+                version: String::new(),
+            })
+            .collect();
+        if !slow_pkgs.is_empty() {
+            let alts = aur::find_bin_alternatives(cancel, &slow_pkgs, &aur::default_rpc_url())?;
+            metrics::enrich_anomalies_with_bin_alts(&mut summary, &alts);
+        }
+    }
+
     if as_json {
-        let summary = metrics::summarize_runs(&runs, &path);
         let start = runs.len().saturating_sub(last_n);
         let payload = serde_json::json!({
             "summary": summary,
@@ -694,7 +846,10 @@ fn cmd_metrics(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    print!("{}", metrics::format_report(&runs, last_n, &path));
+    print!(
+        "{}",
+        metrics::format_report_with_summary(&runs, &summary, last_n)
+    );
     Ok(())
 }
 
@@ -806,7 +961,7 @@ fn main() {
         "update" | "up" => cmd_update(&cancel, &args[2..]),
         "aur" => cmd_aur(&cancel, &args[2..]),
         "tune" => cmd_tune(&args[2..]),
-        "metrics" | "stats" => cmd_metrics(&args[2..]),
+        "metrics" | "stats" => cmd_metrics(&cancel, &args[2..]),
         "version" | "-v" | "--version" => {
             println!("pacbolt {}", VERSION);
             Ok(())

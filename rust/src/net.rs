@@ -410,6 +410,27 @@ impl HttpClient {
             return Ok(resp);
         }
     }
+
+    pub fn post_json(
+        &self,
+        url: &str,
+        body: &[u8],
+        timeout: Duration,
+    ) -> Result<HttpResponse, String> {
+        let parsed = parse_url(url)?;
+        if parsed.scheme != "http" && parsed.scheme != "https" {
+            return Err(format!("unsupported URL scheme \"{}\"", parsed.scheme));
+        }
+        let clean_url = parsed.without_fragment_string();
+        self.agent
+            .post(&clean_url)
+            .header("Content-Type", "application/json")
+            .config()
+            .timeout_global(Some(timeout))
+            .build()
+            .send(body)
+            .map_err(|e| e.to_string())
+    }
 }
 
 impl Default for HttpClient {
@@ -586,5 +607,73 @@ mod tests {
         assert!(resolve_url(&parse_url("https://e.example/").unwrap(), "http://[::1").is_err());
         assert_eq!(status_line(404), "404 Not Found");
         assert_eq!(status_line(599), "599");
+    }
+
+    #[test]
+    fn post_json_sends_method_content_type_and_body() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            let mut content_len = 0usize;
+            let mut header_end = None;
+            loop {
+                match stream.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let hdrs = String::from_utf8_lossy(&buf[..pos]);
+                                for line in hdrs.lines() {
+                                    if let Some(rest) =
+                                        line.to_ascii_lowercase().strip_prefix("content-length:")
+                                    {
+                                        content_len = rest.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(he) = header_end {
+                            if buf.len() >= he + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            );
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+
+        let client = HttpClient::new();
+        let payload = br#"{"hello":"otlp"}"#;
+        let url = format!("http://{}/v1/traces#frag", addr);
+        let resp = client
+            .post_json(&url, payload, Duration::from_secs(3))
+            .unwrap();
+        assert_eq!(status_u16(&resp), 200);
+        let raw_req = handle.join().unwrap();
+        assert!(raw_req.starts_with("POST /v1/traces HTTP/1.1\r\n"));
+        assert!(raw_req
+            .to_ascii_lowercase()
+            .contains("content-type: application/json"));
+        assert!(raw_req.ends_with(r#"{"hello":"otlp"}"#));
+        assert!(client
+            .post_json(
+                "ftp://example.com/v1/traces",
+                payload,
+                Duration::from_secs(1)
+            )
+            .is_err());
     }
 }

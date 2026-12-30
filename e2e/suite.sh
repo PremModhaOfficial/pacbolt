@@ -245,14 +245,56 @@ else
     record_result "T8" "FAIL" "$T89_MS" "$T89_NOTE"
 fi
 
-# --- T9: Post-upgrade diagnose on real generated /var/log/pacman.log ---
+# --- T9: Post-upgrade diagnose on real generated /var/log/pacman.log (+ optional observability check) ---
 T0=$(now_ms)
-if "$BIN" diagnose >/tmp/t9_post_diag.out 2>&1; then
-    T9_MS=$(( $(now_ms) - T0 ))
-    record_result "T9" "PASS" "$T9_MS" "post-upgrade diagnose parsed real container pacman.log cleanly"
+T9_OK=1
+T9_NOTE="post-upgrade diagnose parsed real container pacman.log cleanly"
+if ! "$BIN" diagnose >/tmp/t9_post_diag.out 2>&1; then
+    T9_OK=0
+    T9_NOTE="post-upgrade diagnose failed"
+elif "$BIN" metrics -h >/dev/null 2>&1; then
+    if ! "$BIN" metrics --json >/tmp/t9_metrics.json 2>/tmp/t9_metrics.err; then
+        T9_OK=0
+        T9_NOTE="metrics --json failed: $(tail -n 2 /tmp/t9_metrics.err 2>/dev/null | tr '\n' ' ')"
+    elif ! python3 -c '
+import json, sys
+data = json.load(open(sys.argv[1]))
+summary = data.get("summary", {})
+runs = data.get("recent_runs", [])
+total = summary.get("total_runs", 0)
+if total < 3:
+    raise SystemExit(f"expected >=3 recorded runs from T4/T6/T8, got {total}")
+errs = summary.get("mirror_error_totals", {})
+if errs.get("http_5xx", 0) + errs.get("captive_portal", 0) < 1:
+    raise SystemExit(f"expected mirror error taxonomy from T4 (http_5xx/captive_portal), got {errs}")
+if not runs:
+    raise SystemExit("recent_runs empty")
+' /tmp/t9_metrics.json >/tmp/t9_metrics_check.out 2>&1; then
+        T9_OK=0
+        T9_NOTE="metrics check failed: $(cat /tmp/t9_metrics_check.out 2>/dev/null | tr '\n' ' ')"
+    elif ! "$BIN" metrics --export-otlp /tmp/t9_otlp.json >/tmp/t9_otlp.out 2>&1; then
+        T9_OK=0
+        T9_NOTE="metrics --export-otlp failed: $(tail -n 2 /tmp/t9_otlp.out 2>/dev/null | tr '\n' ' ')"
+    elif ! python3 -c '
+import json, sys
+v = json.load(open(sys.argv[1]))
+spans = v["resourceSpans"][0]["scopeSpans"][0]["spans"]
+assert len(spans) >= 1
+' /tmp/t9_otlp.json >/dev/null 2>&1; then
+        T9_OK=0
+        T9_NOTE="exported OTLP JSON missing resourceSpans/spans"
+    elif ! "$BIN" metrics --prune --keep 2 --json >/tmp/t9_prune.json 2>&1; then
+        T9_OK=0
+        T9_NOTE="metrics --prune failed: $(tail -n 2 /tmp/t9_prune.json 2>/dev/null | tr '\n' ' ')"
+    else
+        T9_NOTE="post-upgrade diagnose + observability (mirror errors, OTLP export, prune) ok"
+    fi
+fi
+T9_MS=$(( $(now_ms) - T0 ))
+if [ "$T9_OK" = 1 ]; then
+    record_result "T9" "PASS" "$T9_MS" "$T9_NOTE"
 else
-    T9_MS=$(( $(now_ms) - T0 ))
-    record_result "T9" "FAIL" "$T9_MS" "post-upgrade diagnose failed"
+    record_result "T9" "FAIL" "$T9_MS" "$T9_NOTE"
 fi
 
 # Emit machine-readable JSON scorecard to stdout

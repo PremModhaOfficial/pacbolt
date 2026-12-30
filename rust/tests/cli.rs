@@ -83,3 +83,81 @@ fn flag_errors_and_validation() {
     assert_eq!(rc, 1);
     assert!(err.contains("out of range"));
 }
+
+#[test]
+fn metrics_json_otlp_export_and_prune() {
+    let dir = std::env::temp_dir().join(format!("pacbolt-cli-metrics-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ledger = dir.join("metrics.jsonl");
+    let otlp = dir.join("trace.otlp.json");
+
+    let mk = |ts: u64, dur: u64| {
+        format!(
+            r#"{{"timestamp_unix":{ts},"version":"0.3.0","command":"update","mode":"full","success":true,"duration_ms":{dur},"official_downloaded":2,"official_cached":1,"official_failed":0,"bytes_downloaded":4096,"avg_speed_mbs":10.0,"peak_speed_mbs":12.0,"mirror_failovers":1,"aur_foreign":1,"aur_outdated":0,"aur_built":0,"aur_cached":0,"aur_failed":0,"aur_layers":0,"peak_rss_kib":5600,"cpu_cores":4,"mirrors":[{{"host":"m1.example","downloads":2,"failures":1,"bytes":4096,"ewma_mbs":10.0,"cooldown":false,"error_counts":{{"http_5xx":1}}}}],"aur_packages":[],"spans":[{{"id":"syu","tag":"[syu]","label":"sudo pacman -Syu","status":"done","start_ms":0,"end_ms":{dur},"duration_ms":{dur},"detail":"2 pkg(s)"}}]}}"#
+        )
+    };
+    std::fs::write(
+        &ledger,
+        format!(
+            "{}\nnot-valid-json\n{}\n{}\n",
+            mk(1_767_100_000, 1000),
+            mk(1_767_100_100, 2000),
+            mk(1_767_100_200, 3000)
+        ),
+    )
+    .unwrap();
+
+    let run_with_ledger = |args: &[&str]| {
+        let out = Command::new(bin())
+            .env("PACBOLT_METRICS_PATH", &ledger)
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let (rc, out, err) = run_with_ledger(&["metrics", "--json"]);
+    assert_eq!(rc, 0, "stderr={}", err);
+    assert!(out.contains("\"mirror_error_totals\""));
+    assert!(out.contains("\"http_5xx\": 3"));
+
+    let (rc, out, err) = run_with_ledger(&["metrics", "--export-otlp", otlp.to_str().unwrap()]);
+    assert_eq!(rc, 0, "stderr={}", err);
+    assert!(out.contains("Exported OTLP/JSON trace"));
+    let otlp_text = std::fs::read_to_string(&otlp).unwrap();
+    assert!(otlp_text.contains("\"resourceSpans\""));
+    assert!(otlp_text.contains("\"pacbolt.mirror.errors.http_5xx\""));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&otlp).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "exported OTLP trace should be 0o600");
+    }
+
+    let (rc, _, err) =
+        run_with_ledger(&["metrics", "--export-otlp", "htps://bad.example/v1/traces"]);
+    assert_eq!(rc, 1);
+    assert!(
+        err.contains("unsupported OTLP endpoint scheme"),
+        "stderr={}",
+        err
+    );
+    assert!(!std::path::Path::new("htps:").exists());
+
+    let (rc, out, err) = run_with_ledger(&["metrics", "--prune", "--keep", "2", "--json"]);
+    assert_eq!(rc, 0, "stderr={}", err);
+    assert!(out.contains("\"kept\": 2"));
+    assert!(out.contains("\"dropped_old\": 1"));
+    assert!(out.contains("\"dropped_malformed\": 1"));
+
+    let (rc, _, err) = run_with_ledger(&["metrics", "--prune", "--keep", "0"]);
+    assert_eq!(rc, 1);
+    assert!(err.contains("--keep must be >= 1"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
