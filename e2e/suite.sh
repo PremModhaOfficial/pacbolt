@@ -219,10 +219,20 @@ if { yes 2>/dev/null || true; } | "$BIN" aur --noconfirm-aur -j 2 >/tmp/t89_aur.
             break
         fi
     done
-    if pacman -Q aur-split-extra >/dev/null 2>&1; then
+    if [ "$T89_OK" = 1 ]; then
+        v_dep=$({ pacman -Q aur-newdep 2>/dev/null || true; } | awk '{print $2}')
+        if [ "$v_dep" != "1.0-1" ]; then
+            T89_OK=0; T89_NOTE="transitive uninstalled AUR dep aur-newdep version is '$v_dep', expected '1.0-1'"
+        elif ! LC_ALL=C pacman -Qi aur-newdep 2>/dev/null | grep -q "Installed as a dependency"; then
+            T89_OK=0; T89_NOTE="aur-newdep install reason is not --asdeps!"
+        elif ! LC_ALL=C pacman -Qi aur-appdemo 2>/dev/null | grep -q "Explicitly installed"; then
+            T89_OK=0; T89_NOTE="aur-appdemo install reason was unexpectedly demoted from explicit!"
+        fi
+    fi
+    if [ "$T89_OK" = 1 ] && pacman -Q aur-split-extra >/dev/null 2>&1; then
         T89_OK=0; T89_NOTE="split-package bloat: uninstalled aur-split-extra was installed!"
     fi
-    if pacman -Q aur-split-debug >/dev/null 2>&1; then
+    if [ "$T89_OK" = 1 ] && pacman -Q aur-split-debug >/dev/null 2>&1; then
         T89_OK=0; T89_NOTE="debug bloat: aur-split-debug was installed!"
     fi
 else
@@ -230,7 +240,7 @@ else
 fi
 T89_MS=$(( $(now_ms) - T0 ))
 if [ "$T89_OK" = 1 ]; then
-    record_result "T8" "PASS" "$T89_MS" "sudo-k canary passed + 2-layer AUR (libdemo->appdemo) + split-pkg precision (no -extra/-debug)"
+    record_result "T8" "PASS" "$T89_MS" "L1+L2 sudo-k canaries + transitive AUR dep (--asdeps) + 2-layer + split-pkg precision"
 else
     record_result "T8" "FAIL" "$T89_MS" "$T89_NOTE"
 fi

@@ -1,4 +1,5 @@
 mod aur;
+mod aur_meta;
 mod config;
 mod diagnose;
 mod downloader;
@@ -392,6 +393,12 @@ fn cmd_update(cancel: &Cancel, args: &[String]) -> Result<(), String> {
             default_display: "",
         },
         FlagSpec {
+            name: "devel",
+            kind: FlagKind::Bool,
+            usage: "Check installed VCS (-git) AUR packages for upstream commit updates via git ls-remote",
+            default_display: "",
+        },
+        FlagSpec {
             name: "sig",
             kind: FlagKind::Bool,
             usage: "Prefetch .sig signature files alongside pacman packages",
@@ -455,6 +462,7 @@ fn cmd_update(cancel: &Cancel, args: &[String]) -> Result<(), String> {
         aur_only: flag_bool(&values, "aur-only", false),
         aur_helper: flag_bool(&values, "aur-helper", false),
         no_confirm_aur: flag_bool(&values, "noconfirm-aur", false),
+        devel: flag_bool(&values, "devel", false),
         download_sig: flag_bool(&values, "sig", true),
         concurrency: flag_int(&values, "j", 12),
         aur_jobs: flag_int(&values, "aur-jobs", 4),
@@ -485,6 +493,12 @@ fn cmd_aur(cancel: &Cancel, args: &[String]) -> Result<(), String> {
             name: "noconfirm-aur",
             kind: FlagKind::Bool,
             usage: "Skip interactive PKGBUILD/diff review before building",
+            default_display: "",
+        },
+        FlagSpec {
+            name: "devel",
+            kind: FlagKind::Bool,
+            usage: "Check installed VCS (-git) AUR packages for upstream commit updates via git ls-remote",
             default_display: "",
         },
         FlagSpec {
@@ -554,6 +568,7 @@ fn cmd_aur(cancel: &Cancel, args: &[String]) -> Result<(), String> {
             dry_run,
             no_install,
             no_confirm_aur: flag_bool(&values, "noconfirm-aur", false),
+            devel: flag_bool(&values, "devel", false),
             ui: Some(ui.clone()),
             ..Default::default()
         },

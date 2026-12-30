@@ -41,13 +41,24 @@ AUR_CATALOG = {
         "CheckDepends": [],
         "Provides": [],
     },
+    "aur-newdep": {
+        "Name": "aur-newdep",
+        "PackageBase": "aur-newdep",
+        "Version": "1.0-1",
+        "Description": "Mock uninstalled transitive AUR dependency",
+        "NumVotes": 90,
+        "Depends": [],
+        "MakeDepends": [],
+        "CheckDepends": [],
+        "Provides": [],
+    },
     "aur-appdemo": {
         "Name": "aur-appdemo",
         "PackageBase": "aur-appdemo",
         "Version": "2.0-1",
         "Description": "Mock AUR layer-2 app",
         "NumVotes": 80,
-        "Depends": ["aur-libdemo>=2.0"],
+        "Depends": ["aur-libdemo>=2.0", "aur-newdep"],
         "MakeDepends": [],
         "CheckDepends": [],
         "Provides": [],
@@ -221,6 +232,33 @@ class AURHandler(http.server.BaseHTTPRequestHandler):
                 for k in STATS:
                     STATS[k] = 0
                 body = json.dumps(STATS).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if parsed.path.startswith("/rpc/v5/search/"):
+            with STATS_LOCK:
+                STATS["aur_rpc_hits"] += 1
+            term = urllib.parse.unquote(parsed.path[len("/rpc/v5/search/"):])
+            qs = urllib.parse.parse_qs(parsed.query)
+            by = (qs.get("by", ["name-desc"]) or ["name-desc"])[0]
+            results = []
+            for pkg in AUR_CATALOG.values():
+                if by == "provides":
+                    provs = [p.split("=", 1)[0] for p in pkg.get("Provides", [])]
+                    if pkg["Name"] == term or term in provs:
+                        results.append(pkg)
+                elif term in pkg["Name"]:
+                    results.append(pkg)
+            body = json.dumps({
+                "version": 5,
+                "type": "search",
+                "resultcount": len(results),
+                "results": results,
+            }).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))

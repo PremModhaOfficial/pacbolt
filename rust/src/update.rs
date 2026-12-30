@@ -27,6 +27,7 @@ pub struct Options {
     pub aur_only: bool,
     pub aur_helper: bool,
     pub no_confirm_aur: bool,
+    pub devel: bool,
     pub download_sig: bool,
     pub concurrency: i64,
     pub aur_jobs: i64,
@@ -47,6 +48,7 @@ impl Default for Options {
             aur_only: false,
             aur_helper: false,
             no_confirm_aur: false,
+            devel: false,
             download_sig: true,
             concurrency: 12,
             aur_jobs: 4,
@@ -526,6 +528,7 @@ fn run_aur_phase(
         dry_run: opts.dry_run,
         no_install: opts.no_install,
         no_confirm_aur: opts.no_confirm_aur,
+        devel: opts.devel,
         ui: ui.clone(),
         ..Default::default()
     };
@@ -771,6 +774,7 @@ fn run_inner(
         if let Ok((aur_cache_dir, _)) = aur::default_cache_dirs() {
             let child = aur_cancel.clone();
             let dry_run = opts.dry_run;
+            let devel = opts.devel;
             let aur_jobs = opts.aur_jobs;
             let ui_bg = ui.clone();
             let handle = std::thread::spawn(move || {
@@ -795,13 +799,29 @@ fn run_inner(
                     &format!("RPC v5 check ({} foreign)...", foreign.len()),
                 );
                 let rpc_url = aur::default_rpc_url();
-                let (outdated, _info) = match aur::check_outdated(&child, &foreign, &rpc_url) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        ui_bg.push_log("aur-check", &e);
-                        ui_bg.finish_node("aur-check", NodeStatus::Failed, &e);
-                        ap.err = Some(e);
-                        return ap;
+                let (outdated, info) =
+                    match aur::check_outdated_with_vcs(&child, &foreign, &rpc_url, devel) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            ui_bg.push_log("aur-check", &e);
+                            ui_bg.finish_node("aur-check", NodeStatus::Failed, &e);
+                            ap.err = Some(e);
+                            return ap;
+                        }
+                    };
+                let outdated = if outdated.is_empty() {
+                    outdated
+                } else {
+                    ui_bg.update_detail("aur-check", "resolving transitive AUR deps...");
+                    match aur::resolve_transitive_aur_deps(&child, &outdated, &rpc_url, Some(&info))
+                    {
+                        Ok(expanded) => expanded,
+                        Err(e) => {
+                            ui_bg.push_log("aur-check", &e);
+                            ui_bg.finish_node("aur-check", NodeStatus::Failed, &e);
+                            ap.err = Some(e);
+                            return ap;
+                        }
                     }
                 };
                 ap.outdated = outdated;

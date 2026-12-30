@@ -161,16 +161,38 @@ package() {
     echo "aur-libdemo 2.0-1" > "$pkgdir/usr/share/pacbolt-aur/aur-libdemo.ver"
 }'
 
+make_bare_aur_repo "aur-newdep" 'pkgname=aur-newdep
+pkgver=1.0
+pkgrel=1
+pkgdesc="Mock uninstalled transitive AUR dependency (installed --asdeps)"
+arch=("any")
+license=("MIT")
+package() {
+    install -dm755 "$pkgdir/usr/share/pacbolt-aur"
+    echo "aur-newdep 1.0-1" > "$pkgdir/usr/share/pacbolt-aur/aur-newdep.ver"
+}'
+
 make_bare_aur_repo "aur-appdemo" 'pkgname=aur-appdemo
 pkgver=2.0
 pkgrel=1
-pkgdesc="Mock AUR layer-2 app depending on aur-libdemo>=2.0"
+pkgdesc="Mock AUR layer-2 app depending on aur-libdemo>=2.0 and uninstalled aur-newdep"
 arch=("any")
 license=("MIT")
-depends=("aur-libdemo>=2.0")
+depends=("aur-libdemo>=2.0" "aur-newdep")
+prepare() {
+    # Layer-2 security canary: sudo -n true MUST STILL fail after Layer 1 pacman -U + pacman -D!
+    if sudo -n true 2>/dev/null; then
+        echo "SECURITY_CANARY_L2_TRIPPED: sudo ticket survived Layer 1 install into Layer 2 makepkg!" >&2
+        return 1
+    fi
+}
 build() {
     if ! grep -q "aur-libdemo 2.0-1" /usr/share/pacbolt-aur/aur-libdemo.ver 2>/dev/null; then
         echo "LAYER_ORDER_FAIL: aur-libdemo 2.0-1 not installed before layer 2 built!" >&2
+        return 1
+    fi
+    if ! grep -q "aur-newdep 1.0-1" /usr/share/pacbolt-aur/aur-newdep.ver 2>/dev/null; then
+        echo "TRANSITIVE_DEP_FAIL: uninstalled transitive AUR dep aur-newdep 1.0-1 not installed before layer 2 built!" >&2
         return 1
     fi
 }
