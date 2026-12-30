@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use crate::aur;
 use crate::config::{self, PacmanConfig};
 use crate::downloader::{self, BatchResult, Task};
+use crate::tui::{self, Accent, NodeStatus, UpdateUi};
 use crate::util::{
     clean_path, create_dir_all_mode, create_temp_file, detect_arch, euid, exit_status_message,
     glob_expand, io_err_string, join_paths, mkdir_temp, round_100ms_string, user_cache_dir, which,
@@ -31,6 +32,7 @@ pub struct Options {
     pub max_mirrors: i64,
     pub cache_dir: String,
     pub stall_sec: i64,
+    pub plain: bool,
 }
 
 impl Default for Options {
@@ -49,6 +51,7 @@ impl Default for Options {
             max_mirrors: 10,
             cache_dir: String::new(),
             stall_sec: 8,
+            plain: false,
         }
     }
 }
@@ -335,7 +338,7 @@ fn isolated_sync_error_from_stderr(stderr: &str) -> Option<String> {
     }
 }
 
-fn create_isolated_sync_db(cancel: &Cancel) -> Result<(String, IsolatedDb), String> {
+fn create_isolated_sync_db(cancel: &Cancel, quiet: bool) -> Result<(String, IsolatedDb), String> {
     if which("fakeroot").is_none() {
         return Err("fakeroot not found".to_string());
     }
@@ -364,7 +367,9 @@ fn create_isolated_sync_db(cancel: &Cancel) -> Result<(String, IsolatedDb), Stri
     if cancel.is_cancelled() {
         return Err("context canceled".to_string());
     }
-    println!("==> [pacman] Syncing isolated database (safe checkupdates mode)...");
+    if !quiet {
+        println!("==> [pacman] Syncing isolated database (safe checkupdates mode)...");
+    }
     // pacman 7+ enables Landlock + DownloadUser=alpm sandboxing when it sees euid==0
     // (which fakeroot emulates), causing `setuid(alpm)` / Landlock to fail for non-root users.
     // Pass `--disable-sandbox` (falling back for pacman < 7 if unrecognized).
@@ -567,13 +572,16 @@ pub fn run(cancel: &Cancel, opts: Options) -> Result<(), String> {
 
     let aur_cancel = cancel.child();
     let handle_slot: Mutex<Option<JoinHandle<AurPrefetch>>> = Mutex::new(None);
-    let result = run_inner(cancel, &aur_cancel, &opts, &handle_slot);
+    let interactive_tui = tui::should_enable_tui(opts.plain, opts.dry_run) && !opts.aur_only;
+    let ui = UpdateUi::start(cancel, interactive_tui);
+    let result = run_inner(cancel, &aur_cancel, &opts, &handle_slot, &ui);
     if result.is_err() {
         aur_cancel.cancel();
         // Drop the prefetch handle so an error path never blocks on in-flight HTTP.
     } else if let Some(h) = handle_slot.into_inner().unwrap() {
         let _ = h.join();
     }
+    ui.finish();
     result
 }
 
@@ -582,6 +590,7 @@ fn run_inner(
     aur_cancel: &Cancel,
     opts: &Options,
     handle_slot: &Mutex<Option<JoinHandle<AurPrefetch>>>,
+    ui: &Arc<UpdateUi>,
 ) -> Result<(), String> {
     let run_aur = !opts.pacman_only;
     if (opts.aur_only || run_aur) && euid() == 0 && !opts.dry_run {
@@ -596,39 +605,111 @@ fn run_inner(
         .map_err(|e| format!("read /etc/pacman.conf: {}", e))?;
     let ml = config::parse_mirrorlist("/etc/pacman.d/mirrorlist").unwrap_or_default();
 
+    // Seed initial NOM tree + Waterfall timeline nodes
+    if opts.sync {
+        ui.add_node(
+            "sync",
+            "[sync]",
+            "isolated DB sync",
+            Accent::Cyan,
+            NodeStatus::Queued,
+        );
+    }
+    ui.add_node(
+        "plan",
+        "[plan]",
+        "upgrade plan",
+        Accent::Cyan,
+        NodeStatus::Queued,
+    );
+    ui.add_node(
+        "fetch",
+        "[fetch]",
+        &format!("multi-mirror ×{}", opts.concurrency),
+        Accent::Green,
+        NodeStatus::Queued,
+    );
+    if !opts.no_install {
+        ui.add_node(
+            "syu",
+            "[syu]",
+            "sudo pacman -Syu",
+            Accent::Orange,
+            NodeStatus::Queued,
+        );
+    }
+    if run_aur && !opts.aur_helper {
+        ui.add_node(
+            "aur-check",
+            "[aur]",
+            "AUR RPC v5 + clone",
+            Accent::Amber,
+            NodeStatus::Queued,
+        );
+    } else if run_aur && opts.aur_helper {
+        ui.add_node(
+            "aur-helper",
+            "[aur]",
+            "AUR helper (paru/yay)",
+            Accent::Amber,
+            NodeStatus::Queued,
+        );
+    }
+
     if run_aur && !opts.aur_helper {
         if let Ok((aur_cache_dir, _)) = aur::default_cache_dirs() {
             let child = aur_cancel.clone();
             let dry_run = opts.dry_run;
             let aur_jobs = opts.aur_jobs;
+            let ui_bg = ui.clone();
             let handle = std::thread::spawn(move || {
+                ui_bg.start_node("aur-check", "querying foreign packages...");
                 let mut ap = AurPrefetch::default();
                 let foreign = match aur::list_foreign(&child) {
                     Ok(f) => f,
                     Err(e) => {
+                        ui_bg.push_log("aur-check", &e);
+                        ui_bg.finish_node("aur-check", NodeStatus::Failed, &e);
                         ap.err = Some(e);
                         return ap;
                     }
                 };
                 ap.foreign = foreign.len();
                 if foreign.is_empty() {
+                    ui_bg.finish_node("aur-check", NodeStatus::Done, "0 foreign pkgs");
                     return ap;
                 }
+                ui_bg.update_detail(
+                    "aur-check",
+                    &format!("RPC v5 check ({} foreign)...", foreign.len()),
+                );
                 let rpc_url = aur::default_rpc_url();
                 let (outdated, _info) = match aur::check_outdated(&child, &foreign, &rpc_url) {
                     Ok(v) => v,
                     Err(e) => {
+                        ui_bg.push_log("aur-check", &e);
+                        ui_bg.finish_node("aur-check", NodeStatus::Failed, &e);
                         ap.err = Some(e);
                         return ap;
                     }
                 };
                 ap.outdated = outdated;
+                ui_bg.set_aur_outdated(ap.outdated.len());
                 if !ap.outdated.is_empty() && !dry_run {
+                    ui_bg.update_detail(
+                        "aur-check",
+                        &format!("cloning {} PKGBUILD(s)...", ap.outdated.len()),
+                    );
                     let git_base = aur::default_git_base_url();
                     let sr =
                         aur::sync_repos(&child, &ap.outdated, &aur_cache_dir, &git_base, aur_jobs);
                     ap.synced = Some(sr);
                 }
+                ui_bg.finish_node(
+                    "aur-check",
+                    NodeStatus::Done,
+                    &format!("{} foreign · {} outdated", ap.foreign, ap.outdated.len()),
+                );
                 ap
             });
             *handle_slot.lock().unwrap() = Some(handle);
@@ -637,181 +718,346 @@ fn run_inner(
 
     let mut db_guard: Option<IsolatedDb> = None;
     let mut db_path = String::new();
+    let mut isolated_sync_failed = false;
     if opts.sync {
-        match create_isolated_sync_db(cancel) {
+        ui.start_node("sync", "fakeroot pacman -Sy --disable-sandbox...");
+        match create_isolated_sync_db(cancel, ui.is_interactive()) {
             Ok((path, guard)) => {
                 db_path = path;
                 db_guard = Some(guard);
+                ui.finish_node(
+                    "sync",
+                    NodeStatus::Done,
+                    &format!("{} repo(s) synced cleanly", pc.repos.len()),
+                );
             }
             Err(e) => {
-                println!(
-                    "==> [pacman] Note: isolated DB sync unavailable ({}); planning against current local sync DB",
-                    e
+                ui.push_log("sync", &e);
+                // Issue #2: never silently plan against a stale local DB for --no-install/--dry-run;
+                // for live update, hand off directly to atomic `sudo pacman -Syu --needed`.
+                if opts.no_install || opts.dry_run {
+                    ui.finish_node("sync", NodeStatus::Failed, &e);
+                    return Err(format!(
+                        "isolated DB sync failed (refusing stale plan): {}",
+                        e
+                    ));
+                }
+                isolated_sync_failed = true;
+                ui.finish_node(
+                    "sync",
+                    NodeStatus::Warn,
+                    "sync unavailable — handing off to sudo pacman -Syu",
+                );
+                ui.info(
+                    "sync",
+                    &format!(
+                        "==> [pacman] Note: isolated DB sync unavailable ({}); handing off directly to atomic sudo pacman -Syu --needed",
+                        e
+                    ),
                 );
             }
         }
     }
 
-    println!("==> [pacman] Computing upgrade plan...");
-    let mut plan_args: Vec<String> = vec![
-        "-Sup".to_string(),
-        "--print-format".to_string(),
-        "%r|%n|%v|%s|%l".to_string(),
-    ];
-    if !db_path.is_empty() {
-        plan_args.push("--dbpath".to_string());
-        plan_args.push(db_path.clone());
-    }
-    let plan_out = Command::new("pacman")
-        .args(&plan_args)
-        .output()
-        .map_err(|e| format!("pacman -Sup failed: {}", e))?;
-    if !plan_out.status.success() {
-        let msg = String::from_utf8_lossy(&plan_out.stderr).trim().to_string();
-        if !msg.is_empty() {
-            return Err(format!("pacman -Sup failed: {}", msg));
-        }
-        return Err(format!(
-            "pacman -Sup failed: {}",
-            exit_status_message(plan_out.status)
-        ));
-    }
-
-    let arch = detect_arch();
-    let plan = parse_upgrade_plan(
-        &String::from_utf8_lossy(&plan_out.stdout),
-        &pc,
-        &ml.servers,
-        &arch,
-        opts.max_mirrors,
-        opts.download_sig,
-    );
-    let has_official_upgrades = !plan.tasks.is_empty() || plan.cached_count > 0;
-
-    if !has_official_upgrades {
-        println!("==> [pacman] Official repo packages are up to date.");
-    } else if plan.tasks.is_empty() && plan.cached_count > 0 {
-        println!(
-            "==> [pacman] {} official package(s) already cached; skipping download.",
-            plan.cached_count
-        );
-        if !opts.dry_run && !opts.no_install {
-            run_pacman_install(cancel, &pc, "", false)?;
+    if isolated_sync_failed {
+        ui.finish_node("plan", NodeStatus::Warn, "skipped (direct pacman -Syu)");
+        ui.finish_node("fetch", NodeStatus::Warn, "skipped (direct pacman -Syu)");
+        ui.start_node("syu", "awaiting interactive sudo pacman -Syu...");
+        ui.suspend("[pacman] Handing off directly to atomic: sudo pacman -Syu --needed");
+        let syu_res = run_pacman_install(cancel, &pc, "", false);
+        ui.resume();
+        match syu_res {
+            Ok(()) => ui.finish_node("syu", NodeStatus::Done, "atomic pacman -Syu complete"),
+            Err(e) => {
+                ui.push_log("syu", &e);
+                ui.finish_node("syu", NodeStatus::Failed, &e);
+                return Err(e);
+            }
         }
     } else {
-        let total_size: i64 = plan.tasks.iter().map(|t| t.expected_size).sum();
-        println!(
-            "==> [pacman] {} package(s) to fetch ({:.1} MiB total, {} already cached) across up to {} mirrors (concurrency={})",
-            plan.tasks.len(),
-            total_size as f64 / (1024.0 * 1024.0),
-            plan.cached_count,
+        ui.start_node("plan", "pacman -Sup...");
+        ui.info("plan", "==> [pacman] Computing upgrade plan...");
+        let mut plan_args: Vec<String> = vec![
+            "-Sup".to_string(),
+            "--print-format".to_string(),
+            "%r|%n|%v|%s|%l".to_string(),
+        ];
+        if !db_path.is_empty() {
+            plan_args.push("--dbpath".to_string());
+            plan_args.push(db_path.clone());
+        }
+        let plan_out = Command::new("pacman")
+            .args(&plan_args)
+            .output()
+            .map_err(|e| format!("pacman -Sup failed: {}", e))?;
+        if !plan_out.status.success() {
+            let msg = String::from_utf8_lossy(&plan_out.stderr).trim().to_string();
+            let err_s = if !msg.is_empty() {
+                format!("pacman -Sup failed: {}", msg)
+            } else {
+                format!(
+                    "pacman -Sup failed: {}",
+                    exit_status_message(plan_out.status)
+                )
+            };
+            ui.push_log("plan", &err_s);
+            ui.finish_node("plan", NodeStatus::Failed, &err_s);
+            return Err(err_s);
+        }
+
+        let arch = detect_arch();
+        let plan = parse_upgrade_plan(
+            &String::from_utf8_lossy(&plan_out.stdout),
+            &pc,
+            &ml.servers,
+            &arch,
             opts.max_mirrors,
-            opts.concurrency
+            opts.download_sig,
         );
-        if opts.dry_run {
-            for t in &plan.tasks {
-                println!(
-                    "  [{}] {} ({:.2} MiB, {} mirrors)",
-                    t.repo,
-                    t.file_name,
-                    t.expected_size as f64 / (1024.0 * 1024.0),
-                    t.mirrors.len()
-                );
+        let has_official_upgrades = !plan.tasks.is_empty() || plan.cached_count > 0;
+        let total_size: i64 = plan.tasks.iter().map(|t| t.expected_size).sum();
+        ui.finish_node(
+            "plan",
+            NodeStatus::Done,
+            &format!(
+                "{} to fetch ({:.1} MiB) · {} cached",
+                plan.tasks.len(),
+                total_size as f64 / (1024.0 * 1024.0),
+                plan.cached_count
+            ),
+        );
+
+        if !has_official_upgrades {
+            ui.finish_node("fetch", NodeStatus::Done, "up to date");
+            if !opts.no_install {
+                ui.finish_node("syu", NodeStatus::Done, "up to date");
+            }
+            ui.info(
+                "plan",
+                "==> [pacman] Official repo packages are up to date.",
+            );
+        } else if plan.tasks.is_empty() && plan.cached_count > 0 {
+            ui.finish_node(
+                "fetch",
+                NodeStatus::Done,
+                &format!("{} cached (0 MiB net)", plan.cached_count),
+            );
+            ui.info(
+                "fetch",
+                &format!(
+                    "==> [pacman] {} official package(s) already cached; skipping download.",
+                    plan.cached_count
+                ),
+            );
+            if !opts.dry_run && !opts.no_install {
+                ui.start_node("syu", "sudo pacman -Syu --needed");
+                ui.suspend("[pacman] Running atomic: sudo pacman -Syu --needed");
+                let syu_res = run_pacman_install(cancel, &pc, "", false);
+                ui.resume();
+                match syu_res {
+                    Ok(()) => ui.finish_node("syu", NodeStatus::Done, "atomic install complete"),
+                    Err(e) => {
+                        ui.push_log("syu", &e);
+                        ui.finish_node("syu", NodeStatus::Failed, &e);
+                        return Err(e);
+                    }
+                }
             }
         } else {
-            let (cache_dir, using_custom_cache) = resolve_pkg_cache_dir(&opts.cache_dir, &pc)?;
-            let extra_caches = if using_custom_cache {
-                pc.cache_dirs.clone()
+            ui.info(
+                "fetch",
+                &format!(
+                    "==> [pacman] {} package(s) to fetch ({:.1} MiB total, {} already cached) across up to {} mirrors (concurrency={})",
+                    plan.tasks.len(),
+                    total_size as f64 / (1024.0 * 1024.0),
+                    plan.cached_count,
+                    opts.max_mirrors,
+                    opts.concurrency
+                ),
+            );
+            if opts.dry_run {
+                for t in &plan.tasks {
+                    println!(
+                        "  [{}] {} ({:.2} MiB, {} mirrors)",
+                        t.repo,
+                        t.file_name,
+                        t.expected_size as f64 / (1024.0 * 1024.0),
+                        t.mirrors.len()
+                    );
+                }
             } else {
-                Vec::new()
-            };
-            println!("==> [pacman] Downloading into {}", cache_dir);
-            let print_mu = Arc::new(Mutex::new(None::<Instant>));
-            let print_mu2 = print_mu.clone();
-            let progress_cb: Arc<dyn Fn(downloader::Progress) + Send + Sync> = Arc::new(
-                move |p: downloader::Progress| {
-                    let mut last_guard = print_mu2.lock().unwrap();
-                    let now = Instant::now();
-                    if p.done_packages < p.total_packages {
-                        if let Some(last) = *last_guard {
-                            if now.duration_since(last) < Duration::from_millis(250) {
-                                return;
+                let (cache_dir, using_custom_cache) = resolve_pkg_cache_dir(&opts.cache_dir, &pc)?;
+                let extra_caches = if using_custom_cache {
+                    pc.cache_dirs.clone()
+                } else {
+                    Vec::new()
+                };
+                ui.start_node(
+                    "fetch",
+                    &format!("0/{} pkgs · starting mirrors...", plan.tasks.len()),
+                );
+                ui.info(
+                    "fetch",
+                    &format!("==> [pacman] Downloading into {}", cache_dir),
+                );
+                let print_mu = Arc::new(Mutex::new(None::<Instant>));
+                let print_mu2 = print_mu.clone();
+                let ui_dl = ui.clone();
+                let is_tui = ui.is_interactive();
+                let progress_cb: Arc<dyn Fn(downloader::Progress) + Send + Sync> = Arc::new(
+                    move |p: downloader::Progress| {
+                        let pct = if p.bytes_total > 0 {
+                            ((p.bytes_done as f64 / p.bytes_total as f64) * 100.0).min(100.0)
+                        } else {
+                            0.0
+                        };
+                        ui_dl.set_download_stats(
+                            p.done_packages,
+                            p.total_packages,
+                            p.bytes_done,
+                            p.bytes_total,
+                            p.speed_mbs,
+                            p.failed,
+                        );
+                        ui_dl.update_detail(
+                            "fetch",
+                            &format!(
+                                "{}/{} pkgs ({:4.1}%) · {:.1}/{:.1} MiB · {:.2} MiB/s",
+                                p.done_packages,
+                                p.total_packages,
+                                pct,
+                                p.bytes_done as f64 / (1024.0 * 1024.0),
+                                p.bytes_total as f64 / (1024.0 * 1024.0),
+                                p.speed_mbs
+                            ),
+                        );
+                        if is_tui {
+                            return;
+                        }
+                        let mut last_guard = print_mu2.lock().unwrap();
+                        let now = Instant::now();
+                        if p.done_packages < p.total_packages {
+                            if let Some(last) = *last_guard {
+                                if now.duration_since(last) < Duration::from_millis(250) {
+                                    return;
+                                }
                             }
                         }
+                        *last_guard = Some(now);
+                        print!(
+                            "\r    [{}/{} pkgs] {:5.1}% | {:.1}/{:.1} MiB | {:.2} MiB/s | cached={} fail={}   ",
+                            p.done_packages,
+                            p.total_packages,
+                            pct,
+                            p.bytes_done as f64 / (1024.0 * 1024.0),
+                            p.bytes_total as f64 / (1024.0 * 1024.0),
+                            p.speed_mbs,
+                            p.skipped_cached,
+                            p.failed
+                        );
+                        let _ = std::io::stdout().flush();
+                    },
+                );
+                let dl_res: Result<BatchResult, String> = downloader::run(
+                    cancel,
+                    plan.tasks.clone(),
+                    downloader::Options {
+                        cache_dir: cache_dir.clone(),
+                        extra_cache_dirs: extra_caches,
+                        concurrency: opts.concurrency,
+                        max_retries: 0,
+                        stall_timeout_ns: opts.stall_sec.saturating_mul(NS_PER_SEC),
+                        user_agent: String::new(),
+                        on_progress: Some(progress_cb),
+                    },
+                );
+                if !ui.is_interactive() {
+                    println!();
+                }
+                let dl_res = match dl_res {
+                    Ok(r) => r,
+                    Err(e) => {
+                        ui.push_log("fetch", &e);
+                        ui.finish_node("fetch", NodeStatus::Failed, &e);
+                        return Err(e);
                     }
-                    *last_guard = Some(now);
-                    let pct = if p.bytes_total > 0 {
-                        ((p.bytes_done as f64 / p.bytes_total as f64) * 100.0).min(100.0)
+                };
+                let summary_line = format!(
+                    "==> [pacman] Done in {}: {} downloaded, {} cached, {} failed ({:.1} MiB)",
+                    round_100ms_string(dl_res.elapsed_ns),
+                    dl_res.downloaded,
+                    dl_res.skipped,
+                    dl_res.failed.len(),
+                    dl_res.bytes as f64 / (1024.0 * 1024.0)
+                );
+                ui.info("fetch", &summary_line);
+                if !dl_res.mirrors.is_empty() {
+                    ui.info("fetch", "==> [pacman] Mirror performance:");
+                    for m in dl_res.mirrors.iter().take(5) {
+                        let state = if m.cooldown { " [cooldown]" } else { "" };
+                        ui.info(
+                            "fetch",
+                            &format!(
+                                "    {:<42} {} ok / {} fail | {:.2} MiB/s{}",
+                                short_host(&m.url),
+                                m.downloads,
+                                m.failures,
+                                m.ewma_speed / (1024.0 * 1024.0),
+                                state
+                            ),
+                        );
+                    }
+                }
+                if !dl_res.failed.is_empty() {
+                    ui.info(
+                        "fetch",
+                        &format!(
+                            "==> [pacman] {} package(s) failed via pacbolt; pacman will fetch remaining files directly:",
+                            dl_res.failed.len()
+                        ),
+                    );
+                    for fe in &dl_res.failed {
+                        ui.info("fetch", &format!("    - {}: {}", fe.task.file_name, fe.err));
+                    }
+                }
+                ui.finish_node(
+                    "fetch",
+                    if dl_res.failed.is_empty() {
+                        NodeStatus::Done
                     } else {
-                        0.0
-                    };
-                    print!(
-                        "\r    [{}/{} pkgs] {:5.1}% | {:.1}/{:.1} MiB | {:.2} MiB/s | cached={} fail={}   ",
-                        p.done_packages,
-                        p.total_packages,
-                        pct,
-                        p.bytes_done as f64 / (1024.0 * 1024.0),
-                        p.bytes_total as f64 / (1024.0 * 1024.0),
-                        p.speed_mbs,
-                        p.skipped_cached,
-                        p.failed
-                    );
-                    let _ = std::io::stdout().flush();
-                },
-            );
-            let dl_res: Result<BatchResult, String> = downloader::run(
-                cancel,
-                plan.tasks.clone(),
-                downloader::Options {
-                    cache_dir: cache_dir.clone(),
-                    extra_cache_dirs: extra_caches,
-                    concurrency: opts.concurrency,
-                    max_retries: 0,
-                    stall_timeout_ns: opts.stall_sec.saturating_mul(NS_PER_SEC),
-                    user_agent: String::new(),
-                    on_progress: Some(progress_cb),
-                },
-            );
-            println!();
-            let dl_res = dl_res?;
-            println!(
-                "==> [pacman] Done in {}: {} downloaded, {} cached, {} failed ({:.1} MiB)",
-                round_100ms_string(dl_res.elapsed_ns),
-                dl_res.downloaded,
-                dl_res.skipped,
-                dl_res.failed.len(),
-                dl_res.bytes as f64 / (1024.0 * 1024.0)
-            );
-            if !dl_res.mirrors.is_empty() {
-                println!("==> [pacman] Mirror performance:");
-                for m in dl_res.mirrors.iter().take(5) {
-                    let state = if m.cooldown { " [cooldown]" } else { "" };
-                    println!(
-                        "    {:<42} {} ok / {} fail | {:.2} MiB/s{}",
-                        short_host(&m.url),
-                        m.downloads,
-                        m.failures,
-                        m.ewma_speed / (1024.0 * 1024.0),
-                        state
+                        NodeStatus::Warn
+                    },
+                    &format!(
+                        "{} dl · {} cached · {:.1} MiB",
+                        dl_res.downloaded,
+                        dl_res.skipped,
+                        dl_res.bytes as f64 / (1024.0 * 1024.0)
+                    ),
+                );
+                if !opts.no_install {
+                    ui.start_node("syu", "sudo pacman -Syu --needed");
+                    ui.suspend("[pacman] Running atomic: sudo pacman -Syu --needed");
+                    let syu_res = run_pacman_install(cancel, &pc, &cache_dir, using_custom_cache);
+                    ui.resume();
+                    match syu_res {
+                        Ok(()) => {
+                            ui.finish_node("syu", NodeStatus::Done, "atomic install complete")
+                        }
+                        Err(e) => {
+                            ui.push_log("syu", &e);
+                            ui.finish_node("syu", NodeStatus::Failed, &e);
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    ui.info(
+                        "fetch",
+                        &format!(
+                            "==> [pacman] Prefetch complete (--no-install). Live sync DB untouched; packages ready in {}",
+                            cache_dir
+                        ),
                     );
                 }
-            }
-            if !dl_res.failed.is_empty() {
-                println!(
-                    "==> [pacman] {} package(s) failed via pacbolt; pacman will fetch remaining files directly:",
-                    dl_res.failed.len()
-                );
-                for fe in &dl_res.failed {
-                    println!("    - {}: {}", fe.task.file_name, fe.err);
-                }
-            }
-            if !opts.no_install {
-                run_pacman_install(cancel, &pc, &cache_dir, using_custom_cache)?;
-            } else {
-                println!(
-                    "==> [pacman] Prefetch complete (--no-install). Live sync DB untouched; packages ready in {}",
-                    cache_dir
-                );
             }
         }
     }
@@ -824,7 +1070,21 @@ fn run_inner(
         if opts.dry_run {
             return Ok(());
         }
-        return run_aur_helper(cancel);
+        ui.start_node("aur-helper", "delegating to paru/yay...");
+        ui.suspend("[AUR] Running upgrade with AUR helper...");
+        let res = run_aur_helper(cancel);
+        ui.resume();
+        match res {
+            Ok(()) => {
+                ui.finish_node("aur-helper", NodeStatus::Done, "AUR helper complete");
+                return Ok(());
+            }
+            Err(e) => {
+                ui.push_log("aur-helper", &e);
+                ui.finish_node("aur-helper", NodeStatus::Failed, &e);
+                return Err(e);
+            }
+        }
     }
 
     let handle = handle_slot.lock().unwrap().take();
@@ -860,13 +1120,43 @@ fn run_inner(
         return Ok(());
     }
     if ap.outdated.is_empty() {
-        println!(
-            "==> [AUR] All {} foreign packages are up to date.",
-            ap.foreign
+        ui.info(
+            "aur-check",
+            &format!(
+                "==> [AUR] All {} foreign packages are up to date.",
+                ap.foreign
+            ),
         );
         return Ok(());
     }
-    run_aur_phase(cancel, opts, Some(&ap))
+    ui.add_node(
+        "aur-build",
+        "[aur]",
+        &format!("review & build {} pkg(s)", ap.outdated.len()),
+        Accent::Orange,
+        NodeStatus::Running,
+    );
+    ui.suspend(&format!(
+        "[AUR] Reviewing & building {} outdated AUR package(s)...",
+        ap.outdated.len()
+    ));
+    let res = run_aur_phase(cancel, opts, Some(&ap));
+    ui.resume();
+    match res {
+        Ok(()) => {
+            ui.finish_node(
+                "aur-build",
+                NodeStatus::Done,
+                &format!("{} AUR pkg(s) upgraded", ap.outdated.len()),
+            );
+            Ok(())
+        }
+        Err(e) => {
+            ui.push_log("aur-build", &e);
+            ui.finish_node("aur-build", NodeStatus::Failed, &e);
+            Err(e)
+        }
+    }
 }
 
 #[cfg(test)]

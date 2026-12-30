@@ -6,6 +6,7 @@ mod mirrors;
 mod net;
 #[cfg(test)]
 mod testutil;
+mod tui;
 mod tune;
 mod update;
 mod util;
@@ -424,6 +425,12 @@ fn cmd_update(cancel: &Cancel, args: &[String]) -> Result<(), String> {
             usage: "Per-read/connect stall timeout in seconds before failing over",
             default_display: "8",
         },
+        FlagSpec {
+            name: "plain",
+            kind: FlagKind::Bool,
+            usage: "Disable interactive Split-Pane Gantt+NOM TUI and use plain text output",
+            default_display: "",
+        },
     ];
     let values = match parse_flags("update", args, &specs) {
         Ok(v) => v,
@@ -446,6 +453,7 @@ fn cmd_update(cancel: &Cancel, args: &[String]) -> Result<(), String> {
         max_mirrors: flag_int(&values, "mirrors", 10),
         cache_dir: flag_str(&values, "cache", ""),
         stall_sec,
+        plain: flag_bool(&values, "plain", false),
     };
     update::run(cancel, opts)
 }

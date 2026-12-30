@@ -203,7 +203,6 @@ Architecture = auto
 Color
 CheckSpace
 ParallelDownloads = 2
-DownloadUser = alpm
 SigLevel    = Required DatabaseRequired
 LocalFileSigLevel = Optional
 
