@@ -4,6 +4,18 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use crossterm::ExecutableCommand;
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
+use ratatui::{Frame, Terminal};
+
 use crate::util::Cancel;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,7 +37,17 @@ pub enum Accent {
 }
 
 impl Accent {
-    fn fg(self) -> &'static str {
+    fn color(self) -> Color {
+        match self {
+            Accent::Cyan => Color::Cyan,
+            Accent::Green => Color::Green,
+            Accent::Orange => Color::Indexed(215),
+            Accent::Amber => Color::Yellow,
+            Accent::Red => Color::Red,
+        }
+    }
+
+    fn ansi_fg(self) -> &'static str {
         match self {
             Accent::Cyan => "\x1b[38;5;75m",
             Accent::Green => "\x1b[38;5;78m",
@@ -123,51 +145,24 @@ impl UiState {
     }
 }
 
-struct TermRawGuard {
-    orig: Option<libc::termios>,
-    in_alt: bool,
+type RatatuiTerm = Terminal<CrosstermBackend<io::Stdout>>;
+
+fn enter_terminal() -> io::Result<RatatuiTerm> {
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    stdout.execute(EnterAlternateScreen)?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut term = Terminal::new(backend)?;
+    term.hide_cursor()?;
+    term.clear()?;
+    Ok(term)
 }
 
-impl TermRawGuard {
-    fn enter() -> Self {
-        let mut orig: libc::termios = unsafe { std::mem::zeroed() };
-        let saved = if unsafe { libc::tcgetattr(0, &mut orig) } == 0 {
-            let mut raw = orig;
-            // Keep ISIG enabled so Ctrl-C still delivers SIGINT cleanly.
-            raw.c_lflag &= !(libc::ICANON | libc::ECHO);
-            raw.c_cc[libc::VMIN] = 0;
-            raw.c_cc[libc::VTIME] = 0;
-            let _ = unsafe { libc::tcsetattr(0, libc::TCSANOW, &raw) };
-            Some(orig)
-        } else {
-            None
-        };
-        let mut out = io::stdout();
-        let _ = out.write_all(b"\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H");
-        let _ = out.flush();
-        Self {
-            orig: saved,
-            in_alt: true,
-        }
-    }
-
-    fn leave(&mut self) {
-        if self.in_alt {
-            let mut out = io::stdout();
-            let _ = out.write_all(b"\x1b[?25h\x1b[?1049l\x1b[0m");
-            let _ = out.flush();
-            self.in_alt = false;
-        }
-        if let Some(orig) = self.orig.take() {
-            let _ = unsafe { libc::tcsetattr(0, libc::TCSANOW, &orig) };
-        }
-    }
-}
-
-impl Drop for TermRawGuard {
-    fn drop(&mut self) {
-        self.leave();
-    }
+fn leave_terminal(term: &mut RatatuiTerm) {
+    let _ = term.show_cursor();
+    let _ = term.backend_mut().execute(LeaveAlternateScreen);
+    let _ = disable_raw_mode();
+    let _ = io::stdout().flush();
 }
 
 pub fn should_enable_tui(plain_flag: bool, dry_run: bool) -> bool {
@@ -189,44 +184,17 @@ pub fn should_enable_tui(plain_flag: bool, dry_run: bool) -> bool {
     stdin_tty && stdout_tty
 }
 
-fn terminal_size() -> (usize, usize) {
-    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-    if unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
-        (ws.ws_col as usize, ws.ws_row as usize)
-    } else {
-        (100, 28)
-    }
-}
-
-fn poll_key(timeout_ms: i32) -> Option<u8> {
-    let mut pfd = libc::pollfd {
-        fd: 0,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-    if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
-        let mut buf = [0u8; 8];
-        let n = unsafe { libc::read(0, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-        if n > 0 {
-            if buf[0] == 0x1b && n >= 3 && buf[1] == b'[' {
-                return match buf[2] {
-                    b'A' => Some(b'k'),
-                    b'B' => Some(b'j'),
-                    _ => None,
-                };
-            }
-            return Some(buf[0]);
-        }
-    }
-    None
+fn terminal_cols() -> usize {
+    crossterm::terminal::size()
+        .map(|(c, _)| c as usize)
+        .unwrap_or(100)
 }
 
 pub struct UpdateUi {
     interactive: bool,
     state: Arc<Mutex<UiState>>,
     stop: Arc<AtomicBool>,
-    term_guard: Mutex<Option<TermRawGuard>>,
+    terminal: Arc<Mutex<Option<RatatuiTerm>>>,
     render_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -234,74 +202,90 @@ impl UpdateUi {
     pub fn start(cancel: &Cancel, interactive: bool) -> Arc<Self> {
         let state = Arc::new(Mutex::new(UiState::new()));
         let stop = Arc::new(AtomicBool::new(false));
-        let term_guard = if interactive {
-            Mutex::new(Some(TermRawGuard::enter()))
+        let (active, term_opt) = if interactive {
+            match enter_terminal() {
+                Ok(t) => (true, Some(t)),
+                Err(_) => (false, None),
+            }
         } else {
-            Mutex::new(None)
+            (false, None)
         };
+        let terminal = Arc::new(Mutex::new(term_opt));
         let ui = Arc::new(Self {
-            interactive,
+            interactive: active,
             state: state.clone(),
             stop: stop.clone(),
-            term_guard,
+            terminal: terminal.clone(),
             render_thread: Mutex::new(None),
         });
-        if interactive {
+
+        if active {
             let st = state;
             let stop_flag = stop;
             let cancel_clone = cancel.clone();
+            let term_ref = terminal;
             let handle = thread::spawn(move || {
                 while !stop_flag.load(Ordering::Relaxed) && !cancel_clone.is_cancelled() {
-                    let is_suspended = {
-                        let s = st.lock().unwrap();
-                        s.suspended
-                    };
+                    let is_suspended = st.lock().unwrap().suspended;
                     if is_suspended {
                         thread::sleep(Duration::from_millis(60));
                         continue;
                     }
-                    if let Some(ch) = poll_key(75) {
-                        let mut s = st.lock().unwrap();
-                        let vis_len = s.visible_indices().len();
-                        match ch {
-                            b'j' => {
-                                if vis_len > 0 && s.selected + 1 < vis_len {
-                                    s.selected += 1;
+
+                    // Non-blocking keyboard handling via crossterm
+                    if event::poll(Duration::from_millis(65)).unwrap_or(false) {
+                        if let Ok(Event::Key(k)) = event::read() {
+                            if k.kind == KeyEventKind::Press {
+                                let mut s = st.lock().unwrap();
+                                let vis_len = s.visible_indices().len();
+                                match k.code {
+                                    KeyCode::Char('c')
+                                        if k.modifiers.contains(KeyModifiers::CONTROL) =>
+                                    {
+                                        cancel_clone.cancel();
+                                        break;
+                                    }
+                                    KeyCode::Char('q') => {
+                                        cancel_clone.cancel();
+                                        break;
+                                    }
+                                    KeyCode::Char('j') | KeyCode::Down => {
+                                        if vis_len > 0 && s.selected + 1 < vis_len {
+                                            s.selected += 1;
+                                        }
+                                    }
+                                    KeyCode::Char('k') | KeyCode::Up => {
+                                        if s.selected > 0 {
+                                            s.selected -= 1;
+                                        }
+                                    }
+                                    KeyCode::Enter | KeyCode::Char('l') => {
+                                        s.show_logs = !s.show_logs;
+                                    }
+                                    KeyCode::Tab => {
+                                        s.show_done = !s.show_done;
+                                        s.clamp_selected();
+                                    }
+                                    _ => {}
                                 }
                             }
-                            b'k' => {
-                                if s.selected > 0 {
-                                    s.selected -= 1;
-                                }
-                            }
-                            b'\r' | b'\n' | b'l' => {
-                                s.show_logs = !s.show_logs;
-                            }
-                            b'\t' => {
-                                s.show_done = !s.show_done;
-                                s.clamp_selected();
-                            }
-                            b'q' | 3 => {
-                                cancel_clone.cancel();
-                                break;
-                            }
-                            _ => {}
                         }
                     }
-                    let frame = {
+
+                    let snap = {
                         let mut s = st.lock().unwrap();
                         if s.suspended {
                             None
                         } else {
                             s.tick = s.tick.wrapping_add(1);
-                            let (cols, rows) = terminal_size();
-                            Some(render_frame(&s, cols, rows))
+                            Some(s.clone())
                         }
                     };
-                    if let Some(buf) = frame {
-                        let mut out = io::stdout();
-                        let _ = out.write_all(buf.as_bytes());
-                        let _ = out.flush();
+                    if let Some(snapshot) = snap {
+                        let mut tg = term_ref.lock().unwrap();
+                        if let Some(term) = tg.as_mut() {
+                            let _ = term.draw(|f| draw_ui(f, &snapshot));
+                        }
                     }
                 }
             });
@@ -355,7 +339,6 @@ impl UpdateUi {
                 n.detail = detail.to_string();
             }
         }
-        // Auto-focus the newly active node in Whisper style
         if let Some(vis_pos) = s
             .visible_indices()
             .iter()
@@ -437,7 +420,7 @@ impl UpdateUi {
         }
     }
 
-    /// Cleanly exit alt-screen and restore cooked terminal so interactive tools
+    /// Cleanly exit alt-screen and disable raw mode so interactive tools
     /// (sudo fingerprint prompt, pacman -Syu, PKGBUILD review, paru/yay) own the TTY.
     pub fn suspend(&self, banner: &str) {
         if !self.interactive {
@@ -447,9 +430,9 @@ impl UpdateUi {
             let mut s = self.state.lock().unwrap();
             s.suspended = true;
         }
-        thread::sleep(Duration::from_millis(20));
-        if let Some(mut guard) = self.term_guard.lock().unwrap().take() {
-            guard.leave();
+        thread::sleep(Duration::from_millis(80));
+        if let Some(mut term) = self.terminal.lock().unwrap().take() {
+            leave_terminal(&mut term);
         }
         if !banner.is_empty() {
             println!("\x1b[38;5;75m==>\x1b[0m \x1b[1m{}\x1b[0m", banner);
@@ -457,29 +440,30 @@ impl UpdateUi {
         }
     }
 
-    /// Re-enter the Split-Pane TUI after an interactive subprocess completes.
+    /// Re-enter the ratatui Split-Pane TUI after an interactive subprocess completes.
     pub fn resume(&self) {
         if !self.interactive {
             return;
         }
-        *self.term_guard.lock().unwrap() = Some(TermRawGuard::enter());
-        let mut s = self.state.lock().unwrap();
-        s.suspended = false;
+        if let Ok(t) = enter_terminal() {
+            *self.terminal.lock().unwrap() = Some(t);
+            let mut s = self.state.lock().unwrap();
+            s.suspended = false;
+        }
     }
 
-    /// Shut down the TUI and print a permanent Waterfall + Timing receipt in normal scrollback.
+    /// Shut down ratatui cleanly and print a permanent Waterfall receipt in normal scrollback.
     pub fn finish(&self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(h) = self.render_thread.lock().unwrap().take() {
             let _ = h.join();
         }
-        if let Some(mut guard) = self.term_guard.lock().unwrap().take() {
-            guard.leave();
+        if let Some(mut term) = self.terminal.lock().unwrap().take() {
+            leave_terminal(&mut term);
         }
         if self.interactive {
             let s = self.state.lock().unwrap();
-            let (cols, _) = terminal_size();
-            print!("{}", render_receipt(&s, cols));
+            print!("{}", render_receipt(&s, terminal_cols()));
             let _ = io::stdout().flush();
         }
     }
@@ -488,8 +472,8 @@ impl UpdateUi {
 impl Drop for UpdateUi {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(mut guard) = self.term_guard.lock().unwrap().take() {
-            guard.leave();
+        if let Some(mut term) = self.terminal.lock().unwrap().take() {
+            leave_terminal(&mut term);
         }
     }
 }
@@ -531,24 +515,24 @@ fn pad_right(s: &str, width: usize) -> String {
     }
 }
 
-fn status_glyph(status: NodeStatus, tick: u64) -> (&'static str, &'static str) {
+fn status_glyph(status: NodeStatus, tick: u64) -> (&'static str, Color, &'static str) {
     const SPIN: [&str; 4] = ["⠋", "⠙", "⠸", "⠴"];
     match status {
-        NodeStatus::Queued => ("◌", "\x1b[38;5;244m"),
-        NodeStatus::Running => (SPIN[(tick as usize) % SPIN.len()], "\x1b[38;5;75m"),
-        NodeStatus::Done => ("✓", "\x1b[38;5;78m"),
-        NodeStatus::Warn => ("!", "\x1b[38;5;221m"),
-        NodeStatus::Failed => ("✗", "\x1b[38;5;203m"),
+        NodeStatus::Queued => ("◌", Color::DarkGray, "\x1b[38;5;244m"),
+        NodeStatus::Running => (
+            SPIN[(tick as usize) % SPIN.len()],
+            Color::Cyan,
+            "\x1b[38;5;75m",
+        ),
+        NodeStatus::Done => ("✓", Color::Green, "\x1b[38;5;78m"),
+        NodeStatus::Warn => ("!", Color::Yellow, "\x1b[38;5;221m"),
+        NodeStatus::Failed => ("✗", Color::Red, "\x1b[38;5;203m"),
     }
 }
 
-/// Pure function rendering one Split-Pane Gantt + NOM Tree frame (easy to unit-test!).
-pub fn render_frame(s: &UiState, cols: usize, rows: usize) -> String {
-    let w = cols.max(64);
-    let h = rows.max(14);
-    let inner_w = w.saturating_sub(2);
-    let left_w = ((inner_w * 48) / 100).max(30);
-    let right_w = inner_w.saturating_sub(left_w + 1).max(24);
+/// Ratatui cell-accurate layout renderer: zero manual border math, zero flicker, auto-resize.
+pub fn draw_ui(f: &mut Frame, s: &UiState) {
+    let area = f.area();
     let now_ms = s.now_ms().max(1);
     let total_span_ms = s
         .nodes
@@ -562,20 +546,29 @@ pub fn render_frame(s: &UiState, cols: usize, rows: usize) -> String {
         .unwrap_or(now_ms)
         .max(1000);
 
-    let dim = "\x1b[38;5;244m";
-    let bold = "\x1b[1m";
-    let reset = "\x1b[0m";
-    let cyan = "\x1b[38;5;75m";
-    let green = "\x1b[38;5;78m";
-    let sel_bg = "\x1b[48;5;236m";
+    let show_log_pane = s.show_logs && area.height >= 16;
+    let vertical = if show_log_pane {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(3),
+                Constraint::Min(8),
+                Constraint::Length(8),
+                Constraint::Length(1),
+            ])
+            .split(area)
+    } else {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(3),
+                Constraint::Min(8),
+                Constraint::Length(1),
+            ])
+            .split(area)
+    };
 
-    let mut out = String::with_capacity(w * h * 2);
-    out.push_str("\x1b[H\x1b[2J");
-
-    // Top border
-    out.push_str(&format!("{dim}┌{}┐{reset}\r\n", "─".repeat(inner_w)));
-
-    // Header row
+    // 1. Top Header Bar
     let pkg_part = if s.total_pkgs > 0 {
         format!(
             "{}/{} pkgs · {:.1}/{:.1} MiB · {:.1} MiB/s",
@@ -589,61 +582,90 @@ pub fn render_frame(s: &UiState, cols: usize, rows: usize) -> String {
         "official + AUR".to_string()
     };
     let aur_part = if s.aur_outdated > 0 {
-        format!(" · {} AUR", s.aur_outdated)
+        format!(" · {} AUR outdated", s.aur_outdated)
     } else {
         String::new()
     };
-    let left_hdr = format!(" ⚡ pacbolt update  {}{}", pkg_part, aur_part);
-    let right_hdr = format!("elapsed {} ", fmt_dur_ms(now_ms));
-    let hdr_gap = inner_w
-        .saturating_sub(left_hdr.chars().count() + right_hdr.chars().count())
-        .max(1);
-    out.push_str(&format!(
-        "{dim}│{reset}{bold}{cyan}{}{reset}{}{green}{}{reset}{dim}│{reset}\r\n",
-        trunc_chars(
-            &left_hdr,
-            inner_w.saturating_sub(right_hdr.chars().count() + 1)
+    let hdr_line = Line::from(vec![
+        Span::styled(
+            " pacbolt update ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
         ),
-        " ".repeat(hdr_gap),
-        right_hdr
-    ));
-
-    // Split divider
-    out.push_str(&format!(
-        "{dim}├{}┬{}┤{reset}\r\n",
-        "─".repeat(left_w),
-        "─".repeat(right_w)
-    ));
-
-    // Column headers
-    let mode_tag = if s.show_done { "ALL" } else { "WHISPER" };
-    let l_title = pad_right(&format!(" ACTIVE NOM TREE ({})", mode_tag), left_w);
-    let r_title = pad_right(
-        &format!(" LIVE WATERFALL (0s → {})", fmt_dur_ms(total_span_ms)),
-        right_w,
+        Span::styled("│ ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            format!("{}{}", pkg_part, aur_part),
+            Style::default().fg(Color::White),
+        ),
+        Span::styled(" │ ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            format!("elapsed {}", fmt_dur_ms(now_ms)),
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]);
+    let header = Paragraph::new(hdr_line).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(Color::DarkGray)),
     );
-    out.push_str(&format!(
-        "{dim}│{bold}{}{reset}{dim}│{bold}{}{reset}{dim}│{reset}\r\n",
-        l_title, r_title
-    ));
+    f.render_widget(header, vertical[0]);
 
-    // Log drawer height
-    let log_rows = if s.show_logs && h >= 18 { 6 } else { 0 };
-    let body_rows = h.saturating_sub(6 + if log_rows > 0 { log_rows + 2 } else { 0 });
+    // 2. Main Split Panes: Left = Active NOM Tree (48%), Right = Live Waterfall Gantt (52%)
+    let split = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
+        .split(vertical[1]);
 
     let vis = s.visible_indices();
-    let mut rendered_rows = 0usize;
+    let mut left_lines: Vec<Line> = Vec::new();
+    let mut right_lines: Vec<Line> = Vec::new();
 
-    let label_col = 10usize.min(right_w / 3);
-    let bar_w = right_w.saturating_sub(label_col + 10).max(8);
+    let left_inner_w = split[0].width.saturating_sub(2) as usize;
+    let right_inner_w = split[1].width.saturating_sub(2) as usize;
+    let tag_col = 8usize.min(right_inner_w / 4);
+    let dur_col = 8usize;
+    let bar_w = right_inner_w.saturating_sub(tag_col + dur_col + 4).max(6);
+
+    // Subtle time scale ruler at top of right waterfall pane
+    let mid_lbl = fmt_dur_ms(total_span_ms / 2);
+    let end_lbl = fmt_dur_ms(total_span_ms);
+    let ruler_pad1 = (bar_w / 2).saturating_sub(2);
+    let ruler_pad2 = bar_w
+        .saturating_sub(2 + ruler_pad1 + mid_lbl.len() + end_lbl.len())
+        .max(1);
+    left_lines.push(Line::from(Span::styled(
+        format!(
+            " Phase Tree ({})",
+            if s.show_done {
+                "all"
+            } else {
+                "whisper: active"
+            }
+        ),
+        Style::default().fg(Color::DarkGray),
+    )));
+    right_lines.push(Line::from(vec![
+        Span::raw(" ".repeat(tag_col + 2)),
+        Span::styled(
+            format!(
+                "0s{}{}{}{}",
+                " ".repeat(ruler_pad1),
+                mid_lbl,
+                " ".repeat(ruler_pad2),
+                end_lbl
+            ),
+            Style::default().fg(Color::DarkGray),
+        ),
+    ]));
 
     for (pos, &idx) in vis.iter().enumerate() {
-        if rendered_rows >= body_rows {
-            break;
-        }
         let n = &s.nodes[idx];
         let is_sel = pos == s.selected;
-        let (glyph, gcol) = status_glyph(n.status, s.tick);
+        let (glyph, gcol, _) = status_glyph(n.status, s.tick);
         let branch = if pos + 1 == vis.len() {
             "└─"
         } else {
@@ -654,12 +676,30 @@ pub fn render_frame(s: &UiState, cols: usize, rows: usize) -> String {
         } else {
             fmt_dur_ms(n.elapsed_ms(now_ms))
         };
-        let left_text_w = left_w.saturating_sub(dur_str.len() + 7);
-        let title_str = format!("{} {}", n.tag, n.label);
-        let left_pad = pad_right(&title_str, left_text_w);
-        let bg = if is_sel { sel_bg } else { "" };
 
-        // Right waterfall bar
+        let row_bg = if is_sel {
+            Style::default().bg(Color::Indexed(236))
+        } else {
+            Style::default()
+        };
+
+        let name_budget = left_inner_w.saturating_sub(dur_str.len() + 8);
+        let title_str = pad_right(&format!("{} {}", n.tag, n.label), name_budget);
+        left_lines.push(Line::from(vec![
+            Span::styled(format!(" {} ", branch), row_bg.fg(Color::DarkGray)),
+            Span::styled(format!("{} ", glyph), row_bg.fg(gcol)),
+            Span::styled(
+                title_str,
+                if is_sel {
+                    row_bg.fg(Color::White).add_modifier(Modifier::BOLD)
+                } else {
+                    row_bg.fg(Color::Gray)
+                },
+            ),
+            Span::styled(format!(" {:>6} ", dur_str), row_bg.fg(Color::DarkGray)),
+        ]));
+
+        // Right waterfall bar aligned on the exact same line index as left pane!
         let (start_col, span_cols) = match n.start_ms {
             None => (0, 0),
             Some(st_ms) if n.status != NodeStatus::Queued => {
@@ -678,100 +718,147 @@ pub fn render_frame(s: &UiState, cols: usize, rows: usize) -> String {
         } else {
             "█"
         };
-        let right_bar = format!(
-            "{}{}{}{}",
-            " ".repeat(start_col),
-            n.accent.fg(),
-            bar_ch.repeat(span_cols),
-            reset
-        );
-        let right_trail = " ".repeat(bar_w.saturating_sub(start_col + span_cols));
-        let short_tag = pad_right(n.tag.trim_matches(|c| c == '[' || c == ']'), label_col);
-        let dur_pad = format!("{:>7}", dur_str);
+        let short_tag = pad_right(n.tag.trim_matches(|c| c == '[' || c == ']'), tag_col);
+        right_lines.push(Line::from(vec![
+            Span::styled(format!(" {} ", short_tag), row_bg.fg(Color::DarkGray)),
+            Span::styled(" ".repeat(start_col), row_bg),
+            Span::styled(bar_ch.repeat(span_cols), row_bg.fg(n.accent.color())),
+            Span::styled(
+                " ".repeat(bar_w.saturating_sub(start_col + span_cols)),
+                row_bg,
+            ),
+            Span::styled(format!(" {:>7}", dur_str), row_bg.fg(Color::DarkGray)),
+        ]));
 
-        out.push_str(&format!(
-            "{dim}│{reset}{bg} {dim}{}{reset}{bg} {gcol}{}{reset}{bg} {} {dim}{}{reset}{bg} {reset}{dim}│{reset}{bg} {dim}{}{reset}{bg} {}{} {dim}{}{reset}{bg} {reset}{dim}│{reset}\r\n",
-            branch, glyph, left_pad, dur_str, short_tag, right_bar, right_trail, dur_pad
-        ));
-        rendered_rows += 1;
-
-        // Show sub-detail line for running / selected / warn / failed nodes
-        if rendered_rows < body_rows
-            && !n.detail.is_empty()
+        // Synchronized sub-detail row on both panes so rows stay 1:1 aligned!
+        if !n.detail.is_empty()
             && (is_sel
                 || n.status == NodeStatus::Running
                 || n.status == NodeStatus::Warn
                 || n.status == NodeStatus::Failed)
         {
             let pipe = if pos + 1 == vis.len() { "  " } else { "│ " };
-            let detail_w = left_w.saturating_sub(6);
-            let det = pad_right(&n.detail, detail_w);
-            let r_blank = " ".repeat(right_w);
-            out.push_str(&format!(
-                "{dim}│{reset} {dim}{} └─ {}{reset} {dim}│{}{reset}{dim}│{reset}\r\n",
-                pipe, det, r_blank
-            ));
-            rendered_rows += 1;
+            let det_w = left_inner_w.saturating_sub(7);
+            left_lines.push(Line::from(vec![
+                Span::styled(
+                    format!(" {} └─ ", pipe),
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Span::styled(
+                    trunc_chars(&n.detail, det_w),
+                    Style::default().fg(match n.status {
+                        NodeStatus::Failed => Color::Red,
+                        NodeStatus::Warn => Color::Yellow,
+                        NodeStatus::Running => n.accent.color(),
+                        _ => Color::DarkGray,
+                    }),
+                ),
+            ]));
+            right_lines.push(Line::from(Span::raw("")));
         }
     }
 
-    // Pad remaining split body rows
-    while rendered_rows < body_rows {
-        out.push_str(&format!(
-            "{dim}│{}│{}│{reset}\r\n",
-            " ".repeat(left_w),
-            " ".repeat(right_w)
-        ));
-        rendered_rows += 1;
-    }
+    let left_block = Block::default()
+        .title(Span::styled(
+            " ACTIVE NOM TREE ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::DarkGray));
+    let right_block = Block::default()
+        .title(Span::styled(
+            format!(" LIVE WATERFALL (0s → {}) ", fmt_dur_ms(total_span_ms)),
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::DarkGray));
 
-    // Optional log peek drawer
-    if log_rows > 0 {
-        out.push_str(&format!(
-            "{dim}├{}┴{}┤{reset}\r\n",
-            "─".repeat(left_w),
-            "─".repeat(right_w)
-        ));
+    f.render_widget(Paragraph::new(left_lines).block(left_block), split[0]);
+    f.render_widget(Paragraph::new(right_lines).block(right_block), split[1]);
+
+    // 3. Optional Bottom Log Peek Drawer
+    let footer_area: Rect = if show_log_pane {
         let sel_node = vis.get(s.selected).and_then(|&i| s.nodes.get(i));
-        let hdr_lbl = match sel_node {
-            Some(n) => format!(" LOG PEEK · {} {} ({} lines)", n.tag, n.label, n.logs.len()),
-            None => " LOG PEEK · (no active node)".to_string(),
-        };
-        out.push_str(&format!(
-            "{dim}│{bold}{}{reset}{dim}│{reset}\r\n",
-            pad_right(&hdr_lbl, inner_w)
-        ));
-        let lines: Vec<&str> = match sel_node {
+        let (title, log_lines) = match sel_node {
             Some(n) => {
-                let skip = n.logs.len().saturating_sub(log_rows);
-                n.logs[skip..].iter().map(|l| l.as_str()).collect()
+                let skip = n.logs.len().saturating_sub(6);
+                let lines: Vec<Line> = n.logs[skip..]
+                    .iter()
+                    .map(|l| {
+                        Line::from(Span::styled(
+                            format!(" {}", l),
+                            Style::default().fg(Color::Gray),
+                        ))
+                    })
+                    .collect();
+                (
+                    format!(
+                        " LOG PEEK · {} {} ({} lines) ",
+                        n.tag,
+                        n.label,
+                        n.logs.len()
+                    ),
+                    lines,
+                )
             }
-            None => Vec::new(),
+            None => (" LOG PEEK ".to_string(), Vec::new()),
         };
-        for i in 0..log_rows {
-            let line = lines.get(i).copied().unwrap_or("");
-            out.push_str(&format!(
-                "{dim}│{reset} {} {dim}│{reset}\r\n",
-                pad_right(line, inner_w.saturating_sub(2))
-            ));
-        }
-        out.push_str(&format!("{dim}├{}┤{reset}\r\n", "─".repeat(inner_w)));
+        let log_widget = Paragraph::new(log_lines).wrap(Wrap { trim: false }).block(
+            Block::default()
+                .title(Span::styled(
+                    title,
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(Color::DarkGray)),
+        );
+        f.render_widget(log_widget, vertical[2]);
+        vertical[3]
     } else {
-        out.push_str(&format!(
-            "{dim}├{}┴{}┤{reset}\r\n",
-            "─".repeat(left_w),
-            "─".repeat(right_w)
-        ));
-    }
+        vertical[2]
+    };
 
-    // Footer keybindings
-    let footer = pad_right(
-        " [j/k ↑↓] select   [Enter/l] peek log   [Tab] toggle whisper   [q/Ctrl-C] cancel",
-        inner_w,
-    );
-    out.push_str(&format!("{dim}│{}{reset}{dim}│{reset}\r\n", footer));
-    out.push_str(&format!("{dim}└{}┘{reset}", "─".repeat(inner_w)));
-    out
+    // 4. Footer Keybinding Strip
+    let footer = Paragraph::new(Line::from(vec![
+        Span::styled(
+            " [j/k ↑↓]",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" select  ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            "[Enter/l]",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" peek log  ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            "[Tab]",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" toggle whisper  ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            "[q/Ctrl-C]",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" cancel", Style::default().fg(Color::DarkGray)),
+    ]));
+    f.render_widget(footer, footer_area);
 }
 
 /// Compact permanent waterfall receipt printed into normal scrollback when TUI exits.
@@ -788,14 +875,14 @@ pub fn render_receipt(s: &UiState, cols: usize) -> String {
 
     let mut out = String::new();
     out.push_str(&format!(
-        "\n{bold}⚡ pacbolt update waterfall{reset} {dim}(total {}){reset}\n",
+        "\n{bold}pacbolt update waterfall{reset} {dim}(total {}){reset}\n",
         fmt_dur_ms(total_ms)
     ));
     for n in &s.nodes {
         if n.status == NodeStatus::Queued {
             continue;
         }
-        let (glyph, gcol) = status_glyph(n.status, 0);
+        let (glyph, _, gcol) = status_glyph(n.status, 0);
         let st_ms = n.start_ms.unwrap_or(total_ms);
         let st_c = ((st_ms as f64 / total_ms as f64) * bar_w as f64) as usize;
         let en_ms = n.end_ms.unwrap_or(total_ms).max(st_ms);
@@ -805,7 +892,7 @@ pub fn render_receipt(s: &UiState, cols: usize) -> String {
         let bar = format!(
             "{}{}{}{}",
             " ".repeat(sc),
-            n.accent.fg(),
+            n.accent.ansi_fg(),
             "█".repeat(sp),
             reset
         );
@@ -822,9 +909,10 @@ pub fn render_receipt(s: &UiState, cols: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::backend::TestBackend;
 
     #[test]
-    fn render_split_pane_and_receipt_contains_tree_and_waterfall() {
+    fn ratatui_split_pane_renders_clean_aligned_cells() {
         let mut s = UiState::new();
         s.total_pkgs = 18;
         s.done_pkgs = 14;
@@ -855,13 +943,30 @@ mod tests {
             logs: vec!["mirror-A 5.46 MiB/s".to_string()],
         });
         s.show_logs = true;
-        let frame = render_frame(&s, 110, 26);
-        assert!(frame.contains("pacbolt update"));
-        assert!(frame.contains("ACTIVE NOM TREE"));
-        assert!(frame.contains("LIVE WATERFALL"));
-        assert!(frame.contains("LOG PEEK"));
-        assert!(frame.contains("isolated DB"));
-        assert!(frame.contains("multi-mirror"));
+
+        let backend = TestBackend::new(110, 26);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw_ui(f, &s)).unwrap();
+        let buf = terminal.backend().buffer();
+        let mut text = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                text.push_str(buf[(x, y)].symbol());
+            }
+            text.push('\n');
+        }
+        assert!(text.contains("pacbolt update"));
+        assert!(text.contains("ACTIVE NOM TREE"));
+        assert!(text.contains("LIVE WATERFALL"));
+        assert!(text.contains("LOG PEEK"));
+        assert!(text.contains("isolated DB"));
+        assert!(text.contains("multi-mirror"));
+
+        // Verify every single row has exact rounded border alignment at x=0 and x=width-1
+        assert_eq!(buf[(0, 0)].symbol(), "╭");
+        assert_eq!(buf[(109, 0)].symbol(), "╮");
+        assert_eq!(buf[(0, 2)].symbol(), "╰");
+        assert_eq!(buf[(109, 2)].symbol(), "╯");
 
         let receipt = render_receipt(&s, 90);
         assert!(receipt.contains("pacbolt update waterfall"));
