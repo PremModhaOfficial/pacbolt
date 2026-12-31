@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 
@@ -12,6 +12,11 @@ pub struct Repo {
     pub name: String,
     pub servers: Vec<String>,
     pub includes: Vec<String>,
+    pub includes_resolved: bool,
+}
+
+pub fn is_official_repo(name: &str) -> bool {
+    matches!(name, "core" | "extra" | "multilib")
 }
 
 #[derive(Clone, Debug)]
@@ -151,8 +156,15 @@ pub fn parse_pacman_conf(path: &str) -> Result<PacmanConfig, String> {
         ..Default::default()
     };
     let mut repo_index: HashMap<String, usize> = HashMap::new();
-    let mut seen_files: HashSet<String> = HashSet::new();
-    parse_pacman_file(path, &mut cfg, &mut repo_index, "", &mut seen_files)?;
+    let mut active_stack: Vec<String> = Vec::new();
+    let mut section = String::new();
+    parse_pacman_file(
+        path,
+        &mut cfg,
+        &mut repo_index,
+        &mut section,
+        &mut active_stack,
+    )?;
     if cfg.cache_dirs.is_empty() {
         cfg.cache_dirs.push("/var/cache/pacman/pkg".to_string());
     }
@@ -180,22 +192,33 @@ fn get_or_add_repo(
     idx
 }
 
+const MAX_INCLUDE_DEPTH: usize = 10;
+
 fn parse_pacman_file(
     path: &str,
     cfg: &mut PacmanConfig,
     repo_index: &mut HashMap<String, usize>,
-    inherited_section: &str,
-    seen_files: &mut HashSet<String>,
+    section: &mut String,
+    active_stack: &mut Vec<String>,
 ) -> Result<(), String> {
     let clean = clean_path(path);
-    if seen_files.contains(&clean) {
+    if active_stack.contains(&clean) || active_stack.len() > MAX_INCLUDE_DEPTH {
         return Ok(());
     }
-    seen_files.insert(clean.clone());
-
     let lines = read_lines(&clean)?;
-    let mut section = inherited_section.to_string();
+    active_stack.push(clean);
+    parse_pacman_lines(&lines, cfg, repo_index, section, active_stack);
+    active_stack.pop();
+    Ok(())
+}
 
+fn parse_pacman_lines(
+    lines: &[String],
+    cfg: &mut PacmanConfig,
+    repo_index: &mut HashMap<String, usize>,
+    section: &mut String,
+    active_stack: &mut Vec<String>,
+) {
     for raw_line in lines {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -203,15 +226,15 @@ fn parse_pacman_file(
         }
         if line.starts_with('[') && line.ends_with(']') {
             let name = line[1..line.len() - 1].trim().to_string();
-            section = name.clone();
-            if section != "options" && !section.is_empty() {
-                get_or_add_repo(cfg, repo_index, &section);
+            *section = name.clone();
+            if *section != "options" && !section.is_empty() {
+                get_or_add_repo(cfg, repo_index, section);
             }
             continue;
         }
         let (key, val_raw, has_val) = split_option(line);
         let val = strip_inline_comment(val_raw);
-        if section == "options" {
+        if *section == "options" {
             match key {
                 "ParallelDownloads" => {
                     if has_val {
@@ -247,13 +270,13 @@ fn parse_pacman_file(
                     let mut matches = glob_expand(val);
                     matches.sort();
                     for m in matches {
-                        let _ = parse_pacman_file(&m, cfg, repo_index, "options", seen_files);
+                        let _ = parse_pacman_file(&m, cfg, repo_index, section, active_stack);
                     }
                 }
                 _ => {}
             }
         } else if !section.is_empty() {
-            let idx = get_or_add_repo(cfg, repo_index, &section);
+            let idx = get_or_add_repo(cfg, repo_index, section);
             match key {
                 "Server" => {
                     if has_val && !val.is_empty() {
@@ -262,12 +285,17 @@ fn parse_pacman_file(
                 }
                 "Include" if has_val && !val.is_empty() => {
                     cfg.repos[idx].includes.push(val.to_string());
+                    cfg.repos[idx].includes_resolved = true;
+                    let mut matches = glob_expand(val);
+                    matches.sort();
+                    for m in matches {
+                        let _ = parse_pacman_file(&m, cfg, repo_index, section, active_stack);
+                    }
                 }
                 _ => {}
             }
         }
     }
-    Ok(())
 }
 
 pub fn parse_mirrorlist(path: &str) -> Result<Mirrorlist, String> {
@@ -549,11 +577,36 @@ pub fn parse_mkinitcpio_conf(
     Ok(cfg)
 }
 
+pub fn split_url_query_fragment(raw: &str) -> (&str, &str) {
+    match raw.find(['?', '#']) {
+        Some(i) => (&raw[..i], &raw[i..]),
+        None => (raw, ""),
+    }
+}
+
+pub fn append_url_path(base: &str, segment: &str) -> String {
+    let (main, suffix) = split_url_query_fragment(base);
+    let trimmed = main.trim_end_matches('/');
+    if segment.is_empty() {
+        format!("{}{}", trimmed, suffix)
+    } else if segment.starts_with('/') {
+        format!("{}{}{}", trimmed, segment, suffix)
+    } else {
+        format!("{}/{}{}", trimmed, segment, suffix)
+    }
+}
+
+pub fn append_before_query_fragment(raw: &str, suffix: &str) -> String {
+    let (main, tail) = split_url_query_fragment(raw);
+    format!("{}{}{}", main, suffix, tail)
+}
+
 pub fn expand_repo_url(server_template: &str, repo: &str, arch: &str) -> String {
     let s = server_template
         .replace("$repo", repo)
         .replace("$arch", arch);
-    s.trim_end_matches('/').to_string()
+    let (main, suffix) = split_url_query_fragment(&s);
+    format!("{}{}", main.trim_end_matches('/'), suffix)
 }
 
 #[cfg(test)]
@@ -794,5 +847,107 @@ mod tests {
         // BUILDENV+=(!ccache) appends without resetting, disables ccache.
         assert!(!mk.ccache_enabled);
         assert!(mk.ccache_disabled);
+    }
+
+    #[test]
+    fn include_rex_section_propagates_and_preheader_inherits() {
+        let dir = temp_dir("rex");
+        let child = dir.join("child.conf");
+        fs::write(
+            &child,
+            "Server = https://pre.example/$repo/os/$arch\n[rex]\nServer = https://rex.example/$repo/os/$arch\n",
+        )
+        .unwrap();
+        let pc_path = dir.join("pacman.conf");
+        fs::write(
+            &pc_path,
+            format!(
+                "[core]\nServer = https://core.example/$repo/os/$arch\nInclude = {}\nServer = https://after.example/$repo/os/$arch\n",
+                child.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let pc = parse_pacman_conf(pc_path.to_str().unwrap()).unwrap();
+        assert_eq!(pc.repos.len(), 2);
+        let core = pc.repos.iter().find(|r| r.name == "core").unwrap();
+        let rex = pc.repos.iter().find(|r| r.name == "rex").unwrap();
+        assert_eq!(
+            core.servers,
+            vec![
+                "https://core.example/$repo/os/$arch",
+                "https://pre.example/$repo/os/$arch"
+            ]
+        );
+        assert_eq!(
+            rex.servers,
+            vec![
+                "https://rex.example/$repo/os/$arch",
+                "https://after.example/$repo/os/$arch"
+            ]
+        );
+        assert_eq!(core.includes, vec![child.to_string_lossy().to_string()]);
+        assert!(core.includes_resolved);
+    }
+
+    #[test]
+    fn multi_repo_can_reuse_mirrorlist_and_raw_includes_retained() {
+        let dir = temp_dir("multirepo");
+        let ml = dir.join("mirrorlist");
+        fs::write(
+            &ml,
+            "Server = https://a.example/$repo/os/$arch\nServer = https://b.example/$repo/os/$arch\n",
+        )
+        .unwrap();
+        let pc_path = dir.join("pacman.conf");
+        fs::write(
+            &pc_path,
+            format!(
+                "[core]\nInclude = {m}\n[extra]\nInclude = {m}\n[multilib]\nInclude = {m}\n",
+                m = ml.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let pc = parse_pacman_conf(pc_path.to_str().unwrap()).unwrap();
+        assert_eq!(pc.repos.len(), 3);
+        for name in ["core", "extra", "multilib"] {
+            let r = pc.repos.iter().find(|r| r.name == name).unwrap();
+            assert_eq!(r.servers.len(), 2, "repo {} servers={:?}", name, r.servers);
+            assert_eq!(r.includes, vec![ml.to_string_lossy().to_string()]);
+            assert!(r.includes_resolved);
+        }
+        assert!(
+            is_official_repo("core") && is_official_repo("extra") && is_official_repo("multilib")
+        );
+        assert!(!is_official_repo("rex"));
+    }
+
+    #[test]
+    fn include_depth_cap_is_ten_nested_levels() {
+        let dir = temp_dir("depth");
+        let total = 13usize;
+        for i in 0..total {
+            let body = if i == 0 {
+                format!(
+                    "[core]\nInclude = {}\nServer = https://d{}.example/$repo/os/$arch\n",
+                    dir.join(format!("f{}.conf", i + 1)).to_string_lossy(),
+                    i
+                )
+            } else if i + 1 < total {
+                format!(
+                    "Include = {}\nServer = https://d{}.example/$repo/os/$arch\n",
+                    dir.join(format!("f{}.conf", i + 1)).to_string_lossy(),
+                    i
+                )
+            } else {
+                format!("Server = https://d{}.example/$repo/os/$arch\n", i)
+            };
+            fs::write(dir.join(format!("f{}.conf", i)), body).unwrap();
+        }
+        let pc = parse_pacman_conf(dir.join("f0.conf").to_str().unwrap()).unwrap();
+        let core = pc.repos.iter().find(|r| r.name == "core").unwrap();
+        assert_eq!(core.servers.len(), 11, "servers={:?}", core.servers);
+        assert!(core.servers.iter().any(|s| s.contains("d10.example")));
+        assert!(!core.servers.iter().any(|s| s.contains("d11.example")));
+        assert!(!core.servers.iter().any(|s| s.contains("d12.example")));
     }
 }

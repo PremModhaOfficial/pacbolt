@@ -760,7 +760,7 @@ fn analyze(rep: &Report) -> Vec<Finding> {
     }
 
     for repo in &rep.pacman.repos {
-        if repo.name == "core" || repo.name == "extra" || repo.name == "multilib" {
+        if config::is_official_repo(&repo.name) {
             continue;
         }
         if !repo.servers.is_empty() {

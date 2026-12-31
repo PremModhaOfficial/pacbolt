@@ -31,11 +31,15 @@ pub struct SpanRecord {
     pub duration_ms: u64,
     #[serde(default)]
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct MirrorMetric {
     pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_repo: Option<String>,
     pub downloads: usize,
     pub failures: usize,
     pub bytes: i64,
@@ -55,6 +59,8 @@ pub struct AurPkgMetric {
     pub kind: String,   // "src" | "bin" | "vcs"
     pub status: String, // "built" | "cached" | "failed" | "skipped"
     pub duration_ms: u64,
+    #[serde(default)]
+    pub fetch_ms: u64,
     pub pkg_files: usize,
     #[serde(default)]
     pub error: String,
@@ -67,6 +73,8 @@ pub struct HookMetric {
     pub duration_ms: u64,
     #[serde(default)]
     pub start_offset_ms: u64,
+    #[serde(default)]
+    pub source: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -274,6 +282,7 @@ pub fn parse_pacman_log_delta(
             phase: hook.phase.to_string(),
             duration_ms: dur_ms,
             start_offset_ms,
+            source: String::new(),
         });
     };
 
@@ -712,6 +721,8 @@ pub fn load_runs(path: &str) -> Result<Vec<RunRecord>, String> {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct MirrorAggregate {
     pub host: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_repo: Option<String>,
     pub downloads: usize,
     pub failures: usize,
     pub bytes: i64,
@@ -836,6 +847,90 @@ fn is_child_span_id(id: &str) -> bool {
     id.starts_with("alpm:") || id.starts_with("hook:")
 }
 
+fn mirror_subject(host: &str, custom_repo: Option<&str>) -> String {
+    match custom_repo.filter(|r| !r.is_empty()) {
+        Some(repo) => format!("{} [custom:{}]", host, repo),
+        None => host.to_string(),
+    }
+}
+
+fn mirror_advice(custom_repo: Option<&str>) -> String {
+    if custom_repo.is_some() {
+        "inspect custom repo server availability/configuration".to_string()
+    } else {
+        "sudo pacbolt mirrors --apply".to_string()
+    }
+}
+
+fn truncate_chars_plain(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let mut out: String = s.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+fn mirror_column(host: &str, custom_repo: Option<&str>, width: usize) -> String {
+    let raw = match custom_repo.filter(|r| !r.is_empty()) {
+        Some(repo) => {
+            let badge = format!(" [custom:{}]", repo);
+            let bw = badge.chars().count();
+            if bw >= width {
+                truncate_chars_plain(badge.trim_start(), width)
+            } else {
+                let hw = width.saturating_sub(bw);
+                format!("{}{}", truncate_chars_plain(host, hw), badge)
+            }
+        }
+        None => truncate_chars_plain(host, width),
+    };
+    let len = raw.chars().count();
+    if len < width {
+        format!("{}{}", raw, " ".repeat(width - len))
+    } else {
+        raw
+    }
+}
+
+fn merge_intervals_ms(intervals: &mut [(u64, u64)]) -> u64 {
+    if intervals.is_empty() {
+        return 0;
+    }
+    intervals.sort_unstable_by_key(|&(s, e)| (s, e));
+    let mut total: u64 = 0;
+    let mut cur_s = 0u64;
+    let mut cur_e = 0u64;
+    let mut has_cur = false;
+    for &(s, e) in intervals.iter() {
+        if e <= s {
+            continue;
+        }
+        if !has_cur {
+            cur_s = s;
+            cur_e = e;
+            has_cur = true;
+        } else if s <= cur_e {
+            cur_e = cur_e.max(e);
+        } else {
+            total = total.saturating_add(cur_e.saturating_sub(cur_s));
+            cur_s = s;
+            cur_e = e;
+        }
+    }
+    if has_cur {
+        total = total.saturating_add(cur_e.saturating_sub(cur_s));
+    }
+    total
+}
+
 pub fn summarize_runs(runs: &[RunRecord], ledger_path: &str) -> AggregateReport {
     let mut rep = AggregateReport {
         ledger_path: ledger_path.to_string(),
@@ -850,6 +945,8 @@ pub fn summarize_runs(runs: &[RunRecord], ledger_path: &str) -> AggregateReport 
     let mut sum_dur: u128 = 0;
     let mut phase_ms: HashMap<String, u128> = HashMap::new();
     let mut total_span_ms: u128 = 0;
+    let mut official_failovers: usize = 0;
+    let mut custom_failovers: usize = 0;
 
     // Mirror lifetime accumulators
     #[derive(Default)]
@@ -862,12 +959,13 @@ pub fn summarize_runs(runs: &[RunRecord], ledger_path: &str) -> AggregateReport 
         ewma_series: Vec<f64>,
         error_counts: BTreeMap<String, usize>,
     }
-    let mut mirror_map: HashMap<String, MirrorHist> = HashMap::new();
+    let mut mirror_map: HashMap<(String, Option<String>), MirrorHist> = HashMap::new();
 
     // Recent mirror window accumulators (flaky check)
+    type MirrorKey = (String, Option<String>);
+    type RecentMirrorAcc = (usize, usize, BTreeMap<String, usize>);
     let recent_start = runs.len().saturating_sub(RECENT_MIRROR_WINDOW);
-    let mut recent_mirrors: HashMap<String, (usize, usize, BTreeMap<String, usize>)> =
-        HashMap::new();
+    let mut recent_mirrors: HashMap<MirrorKey, RecentMirrorAcc> = HashMap::new();
 
     // AUR accumulators
     #[derive(Default)]
@@ -910,23 +1008,47 @@ pub fn summarize_runs(runs: &[RunRecord], ledger_path: &str) -> AggregateReport 
             rep.peak_rss_kib = r.peak_rss_kib;
         }
 
+        let mut run_intervals: HashMap<String, Vec<(u64, u64)>> = HashMap::new();
         for sp in &r.spans {
             if is_child_span_id(&sp.id) {
                 continue;
             }
-            let bucket = if sp.id.starts_with("aur-") {
+            let bucket = if sp.id == "aur-review" {
+                "review".to_string()
+            } else if sp.id.starts_with("aur-") {
                 "aur".to_string()
             } else {
                 sp.id.clone()
             };
-            *phase_ms.entry(bucket).or_insert(0) += sp.duration_ms as u128;
-            total_span_ms += sp.duration_ms as u128;
+            let interval = if sp.end_ms > sp.start_ms {
+                Some((sp.start_ms, sp.end_ms))
+            } else if sp.duration_ms > 0 {
+                Some((sp.start_ms, sp.start_ms.saturating_add(sp.duration_ms)))
+            } else {
+                None
+            };
+            if let Some(iv) = interval {
+                run_intervals.entry(bucket).or_default().push(iv);
+            }
+        }
+        for (bucket, mut intervals) in run_intervals {
+            let merged = merge_intervals_ms(&mut intervals) as u128;
+            *phase_ms.entry(bucket).or_insert(0) += merged;
+            total_span_ms += merged;
         }
         for m in &r.mirrors {
-            let entry = mirror_map.entry(m.host.clone()).or_default();
+            let key = (m.host.clone(), m.custom_repo.clone());
+            let entry = mirror_map.entry(key.clone()).or_default();
             entry.downloads += m.downloads;
             entry.failures += m.failures;
             entry.bytes += m.bytes;
+            if m.failures > 0 {
+                if m.custom_repo.is_some() {
+                    custom_failovers = custom_failovers.saturating_add(m.failures);
+                } else {
+                    official_failovers = official_failovers.saturating_add(m.failures);
+                }
+            }
             if m.ewma_mbs > 0.0 {
                 entry.sum_spd += m.ewma_mbs;
                 entry.spd_cnt += 1;
@@ -938,7 +1060,7 @@ pub fn summarize_runs(runs: &[RunRecord], ledger_path: &str) -> AggregateReport 
             }
             if ridx >= recent_start {
                 let re = recent_mirrors
-                    .entry(m.host.clone())
+                    .entry(key)
                     .or_insert_with(|| (0, 0, BTreeMap::new()));
                 re.0 += m.downloads;
                 re.1 += m.failures;
@@ -996,7 +1118,7 @@ pub fn summarize_runs(runs: &[RunRecord], ledger_path: &str) -> AggregateReport 
 
     // Anomaly detection
     let mut anomalies: Vec<Anomaly> = Vec::new();
-    for (host, (dl, fail, errs)) in &recent_mirrors {
+    for ((host, custom_repo), (dl, fail, errs)) in &recent_mirrors {
         let total = dl + fail;
         if total >= 3 && (*fail as f64 / total as f64) > 0.15 {
             let rate = (*fail as f64 / total as f64) * 100.0;
@@ -1008,16 +1130,16 @@ pub fn summarize_runs(runs: &[RunRecord], ledger_path: &str) -> AggregateReport 
             anomalies.push(Anomaly {
                 severity: "WARN".to_string(),
                 kind: "mirror_flaky".to_string(),
-                subject: host.clone(),
+                subject: mirror_subject(host, custom_repo.as_deref()),
                 message: format!(
                     "{}/{} attempts failed ({:.0}%){}",
                     fail, total, rate, err_desc
                 ),
-                action: "sudo pacbolt mirrors --apply".to_string(),
+                action: mirror_advice(custom_repo.as_deref()),
             });
         }
     }
-    for (host, mh) in &mirror_map {
+    for ((host, custom_repo), mh) in &mirror_map {
         if mh.ewma_series.len() >= 3 {
             let latest = *mh.ewma_series.last().unwrap();
             let prior_med = median_f64(&mh.ewma_series[..mh.ewma_series.len() - 1]);
@@ -1026,12 +1148,12 @@ pub fn summarize_runs(runs: &[RunRecord], ledger_path: &str) -> AggregateReport 
                 anomalies.push(Anomaly {
                     severity: "WARN".to_string(),
                     kind: "mirror_degraded".to_string(),
-                    subject: host.clone(),
+                    subject: mirror_subject(host, custom_repo.as_deref()),
                     message: format!(
                         "EWMA dropped {:.0}% ({:.2} -> {:.2} MiB/s vs prior median)",
                         drop_pct, prior_med, latest
                     ),
-                    action: "sudo pacbolt mirrors --apply".to_string(),
+                    action: mirror_advice(custom_repo.as_deref()),
                 });
             }
         }
@@ -1174,7 +1296,15 @@ pub fn summarize_runs(runs: &[RunRecord], ledger_path: &str) -> AggregateReport 
     if let Some(&fetch_ms) = phase_ms.get("fetch") {
         let fetch_ms = fetch_ms as u64;
         if fetch_ms > 0 {
-            let action = if rep.total_mirror_failovers > 0 {
+            let action = if rep.total_mirror_failovers > 0
+                && official_failovers == 0
+                && custom_failovers > 0
+            {
+                "inspect custom repo server availability/configuration".to_string()
+            } else if rep.total_mirror_failovers > 0 && custom_failovers > 0 {
+                "sudo pacbolt mirrors --apply (official) and inspect custom repo server availability"
+                    .to_string()
+            } else if rep.total_mirror_failovers > 0 {
                 "sudo pacbolt mirrors --apply".to_string()
             } else {
                 "increase -j or refresh mirrors with sudo pacbolt mirrors --apply".to_string()
@@ -1197,7 +1327,7 @@ pub fn summarize_runs(runs: &[RunRecord], ledger_path: &str) -> AggregateReport 
     if costs.len() < 3 {
         let mut fallback_phases: Vec<(&String, &u128)> = phase_ms
             .iter()
-            .filter(|(k, _)| k.as_str() != "fetch" && k.as_str() != "aur")
+            .filter(|(k, _)| k.as_str() != "fetch" && k.as_str() != "aur" && k.as_str() != "review")
             .collect();
         fallback_phases.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
         for (phase, &ms) in fallback_phases {
@@ -1232,8 +1362,9 @@ pub fn summarize_runs(runs: &[RunRecord], ledger_path: &str) -> AggregateReport 
 
     let mut mirrors: Vec<MirrorAggregate> = mirror_map
         .into_iter()
-        .map(|(host, mh)| MirrorAggregate {
+        .map(|((host, custom_repo), mh)| MirrorAggregate {
             host,
+            custom_repo,
             downloads: mh.downloads,
             failures: mh.failures,
             bytes: mh.bytes,
@@ -1249,6 +1380,8 @@ pub fn summarize_runs(runs: &[RunRecord], ledger_path: &str) -> AggregateReport 
         b.bytes
             .cmp(&a.bytes)
             .then_with(|| b.downloads.cmp(&a.downloads))
+            .then_with(|| a.host.cmp(&b.host))
+            .then_with(|| a.custom_repo.cmp(&b.custom_repo))
     });
     mirrors.truncate(6);
     rep.top_mirrors = mirrors;
@@ -1431,9 +1564,10 @@ pub fn format_report_with_summary(
             } else {
                 format!("  [{}]", format_error_counts(&m.error_counts))
             };
+            let host_col = mirror_column(&m.host, m.custom_repo.as_deref(), 39);
             out.push_str(&format!(
-                "  {:<39} {:>3}  {:>4}   {:>6.1} MiB {:>6.2} MiB/s{}\n",
-                m.host,
+                "  {} {:>3}  {:>4}   {:>6.1} MiB {:>6.2} MiB/s{}\n",
+                host_col,
                 m.downloads,
                 m.failures,
                 m.bytes as f64 / (1024.0 * 1024.0),
@@ -1504,11 +1638,26 @@ pub fn export_chrome_trace(rec: &RunRecord) -> String {
     }
 
     let mut events = Vec::new();
-    for (i, sp) in rec.spans.iter().enumerate() {
-        let (cat, tid) = if is_child_span_id(&sp.id) {
-            ("alpm", 10)
+    for sp in rec.spans.iter() {
+        let resolved_parent = sp.parent_id.clone().or_else(|| {
+            if is_child_span_id(&sp.id) {
+                Some("syu".to_string())
+            } else {
+                None
+            }
+        });
+        let (cat, tid) = if sp.id == "aur-review" {
+            ("review", stable_lane(100, &sp.id))
+        } else if is_child_span_id(&sp.id) {
+            let parent = resolved_parent.as_deref().unwrap_or("syu");
+            let lane = if parent == "syu" {
+                10
+            } else {
+                stable_lane(1000, parent)
+            };
+            ("alpm", lane)
         } else if sp.id.starts_with("aur-") {
-            ("aur", 2 + (i as u32 % 8))
+            ("aur", stable_lane(100, &sp.id))
         } else {
             ("pacman", 1)
         };
@@ -1522,6 +1671,7 @@ pub fn export_chrome_trace(rec: &RunRecord) -> String {
             tid,
             args: serde_json::json!({
                 "id": sp.id,
+                "parentId": resolved_parent,
                 "status": sp.status,
                 "detail": sp.detail,
             }),
@@ -1574,6 +1724,11 @@ fn deterministic_span_id(rec: &RunRecord, idx: usize, id: &str) -> String {
     format!("{:016x}", out)
 }
 
+fn stable_lane(base: u32, key: &str) -> u32 {
+    let h = fnv1a_64(0xcbf2_9ce4_8422_2325, key.as_bytes());
+    base + (splitmix64(h) % 800) as u32
+}
+
 fn otlp_attr_str(key: &str, val: &str) -> serde_json::Value {
     serde_json::json!({
         "key": key,
@@ -1599,7 +1754,8 @@ fn otlp_attr_double(key: &str, val: f64) -> serde_json::Value {
 pub fn export_otlp_json(rec: &RunRecord) -> String {
     let trace_id = deterministic_trace_id(rec);
     let root_span_id = deterministic_span_id(rec, usize::MAX, &format!("root:{}", rec.command));
-    let base_ns = (rec.timestamp_unix as u128) * 1_000_000_000u128;
+    let base_ns =
+        (rec.timestamp_unix.saturating_sub(rec.duration_ms / 1000) as u128) * 1_000_000_000u128;
     let root_end_ns = base_ns + (rec.duration_ms.max(1) as u128) * 1_000_000u128;
 
     let mut mirror_err_totals: BTreeMap<String, usize> = BTreeMap::new();
@@ -1637,12 +1793,13 @@ pub fn export_otlp_json(rec: &RunRecord) -> String {
         serde_json::json!({ "code": 2, "message": rec.error })
     };
 
-    let syu_span_id = rec
-        .spans
-        .iter()
-        .enumerate()
-        .find(|(_, sp)| sp.id == "syu")
-        .map(|(idx, sp)| deterministic_span_id(rec, idx, &sp.id));
+    let mut id_to_span_id: HashMap<&str, String> = HashMap::new();
+    for (idx, sp) in rec.spans.iter().enumerate() {
+        id_to_span_id
+            .entry(sp.id.as_str())
+            .or_insert_with(|| deterministic_span_id(rec, idx, &sp.id));
+    }
+    let syu_span_id = id_to_span_id.get("syu").cloned();
 
     let mut spans = Vec::with_capacity(1 + rec.spans.len());
     spans.push(serde_json::json!({
@@ -1658,10 +1815,15 @@ pub fn export_otlp_json(rec: &RunRecord) -> String {
 
     for (idx, sp) in rec.spans.iter().enumerate() {
         let span_id = deterministic_span_id(rec, idx, &sp.id);
-        let parent_id = if is_child_span_id(&sp.id) {
-            syu_span_id.as_deref().unwrap_or(&root_span_id)
+        let parent_id = if let Some(pid) = sp.parent_id.as_deref() {
+            id_to_span_id
+                .get(pid)
+                .cloned()
+                .unwrap_or_else(|| root_span_id.clone())
+        } else if is_child_span_id(&sp.id) {
+            syu_span_id.clone().unwrap_or_else(|| root_span_id.clone())
         } else {
-            &root_span_id
+            root_span_id.clone()
         };
         let st_ns = base_ns + (sp.start_ms as u128) * 1_000_000u128;
         let en_ms = sp.end_ms.max(sp.start_ms + 1);
@@ -1747,9 +1909,11 @@ mod tests {
                 phase: "post".to_string(),
                 duration_ms: 9_000,
                 start_offset_ms: 600,
+                source: "syu".to_string(),
             }],
             mirrors: vec![MirrorMetric {
                 host: "geo.mirror.pkgbuild.com".to_string(),
+                custom_repo: None,
                 downloads: 4,
                 failures: 1,
                 bytes: 20 * 1024 * 1024,
@@ -1766,6 +1930,7 @@ mod tests {
                 kind: "bin".to_string(),
                 status: "built".to_string(),
                 duration_ms: aur_ms,
+                fetch_ms: 0,
                 pkg_files: 1,
                 error: String::new(),
             }],
@@ -1779,6 +1944,7 @@ mod tests {
                     end_ms: 400,
                     duration_ms: 400,
                     detail: "3 repos".to_string(),
+                    parent_id: None,
                 },
                 SpanRecord {
                     id: "syu".to_string(),
@@ -1789,6 +1955,7 @@ mod tests {
                     end_ms: 10_000,
                     duration_ms: 9_600,
                     detail: "2 pkgs".to_string(),
+                    parent_id: None,
                 },
                 SpanRecord {
                     id: "hook:0:90-mkinitcpio-install.hook".to_string(),
@@ -1799,6 +1966,7 @@ mod tests {
                     end_ms: 10_000,
                     duration_ms: 9_000,
                     detail: "post hook".to_string(),
+                    parent_id: None,
                 },
                 SpanRecord {
                     id: "aur-pkg:paru-bin".to_string(),
@@ -1809,6 +1977,7 @@ mod tests {
                     end_ms: 10_000 + aur_ms,
                     duration_ms: aur_ms,
                     detail: "built".to_string(),
+                    parent_id: None,
                 },
             ],
         }
@@ -1968,6 +2137,7 @@ mod tests {
             mirror_failovers: fail,
             mirrors: vec![MirrorMetric {
                 host: "flaky.example".to_string(),
+                custom_repo: None,
                 downloads: 2,
                 failures: fail,
                 bytes: 1024,
@@ -2002,6 +2172,7 @@ mod tests {
                 phase: "post".to_string(),
                 duration_ms: 10_000,
                 start_offset_ms: 100,
+                source: "syu".to_string(),
             }],
             spans: vec![SpanRecord {
                 id: "fetch".to_string(),
@@ -2012,6 +2183,7 @@ mod tests {
                 end_ms: 3_000,
                 duration_ms: 3_000,
                 detail: String::new(),
+                parent_id: None,
             }],
             ..Default::default()
         };
@@ -2172,5 +2344,437 @@ mod tests {
     fn proc_readers_return_sane_values() {
         assert!(current_rss_kib() > 0);
         assert!(system_load_1m() >= 0.0);
+    }
+
+    #[test]
+    fn merge_intervals_unions_overlapping_disjoint_and_touching() {
+        assert_eq!(merge_intervals_ms(&mut []), 0);
+        assert_eq!(
+            merge_intervals_ms(&mut [(0, 100), (50, 150), (100, 200)]),
+            200
+        );
+        assert_eq!(merge_intervals_ms(&mut [(0, 10), (20, 30)]), 20);
+        assert_eq!(merge_intervals_ms(&mut [(0, 10), (10, 20)]), 20);
+        assert_eq!(merge_intervals_ms(&mut [(0, 10), (5, 20), (30, 40)]), 30);
+    }
+
+    #[test]
+    fn phase_union_per_run_isolates_runs_and_parallel_aur_spans() {
+        let mk = |offset: u64| RunRecord {
+            timestamp_unix: 1_767_100_000,
+            version: "0.3.0".to_string(),
+            command: "update".to_string(),
+            mode: "full".to_string(),
+            success: true,
+            duration_ms: 2_000,
+            spans: vec![
+                SpanRecord {
+                    id: "fetch".to_string(),
+                    tag: "[fetch]".to_string(),
+                    label: "mirrors".to_string(),
+                    status: "done".to_string(),
+                    start_ms: offset,
+                    end_ms: offset + 200,
+                    duration_ms: 200,
+                    ..Default::default()
+                },
+                SpanRecord {
+                    id: "aur-pkg:a".to_string(),
+                    tag: "[L1:aur]".to_string(),
+                    label: "a [src]".to_string(),
+                    status: "done".to_string(),
+                    start_ms: offset,
+                    end_ms: offset + 1_000,
+                    duration_ms: 1_000,
+                    ..Default::default()
+                },
+                SpanRecord {
+                    id: "aur-pkg:b".to_string(),
+                    tag: "[L1:aur]".to_string(),
+                    label: "b [src]".to_string(),
+                    status: "done".to_string(),
+                    start_ms: offset + 200,
+                    end_ms: offset + 1_200,
+                    duration_ms: 1_000,
+                    ..Default::default()
+                },
+                SpanRecord {
+                    id: "aur-pkg:c".to_string(),
+                    tag: "[L1:aur]".to_string(),
+                    label: "c [src]".to_string(),
+                    status: "done".to_string(),
+                    start_ms: offset + 400,
+                    end_ms: offset + 1_400,
+                    duration_ms: 1_000,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        // Three parallel AUR spans overlap: union is 1400ms, not 3000ms.
+        let one = mk(0);
+        let rep = summarize_runs(std::slice::from_ref(&one), "/tmp/m.jsonl");
+        let aur = *rep.phase_share_pct.get("aur").unwrap();
+        let fetch = *rep.phase_share_pct.get("fetch").unwrap();
+        assert!((aur - (1400.0 / 1600.0 * 100.0)).abs() < 0.1, "aur={}", aur);
+        assert!(
+            (fetch - (200.0 / 1600.0 * 100.0)).abs() < 0.1,
+            "fetch={}",
+            fetch
+        );
+
+        // Two identical-timeline runs accumulate per-run unions (2x1400), never merge across runs.
+        let two = mk(0);
+        let mut run2 = two.clone();
+        for sp in &mut run2.spans {
+            if sp.id == "fetch" {
+                sp.start_ms = 300;
+                sp.end_ms = 500;
+            }
+        }
+        let rep2 = summarize_runs(&[one, run2], "/tmp/m.jsonl");
+        let aur2 = *rep2.phase_share_pct.get("aur").unwrap();
+        let fetch2 = *rep2.phase_share_pct.get("fetch").unwrap();
+        assert!(
+            (aur2 - (2800.0 / 3200.0 * 100.0)).abs() < 0.1,
+            "aur2={}",
+            aur2
+        );
+        assert!(
+            (fetch2 - (400.0 / 3200.0 * 100.0)).abs() < 0.1,
+            "fetch2={}",
+            fetch2
+        );
+    }
+
+    #[test]
+    fn legacy_end_le_start_falls_back_to_start_plus_duration() {
+        let run = RunRecord {
+            timestamp_unix: 1_767_100_000,
+            version: "0.3.0".to_string(),
+            command: "update".to_string(),
+            mode: "full".to_string(),
+            success: true,
+            duration_ms: 900,
+            spans: vec![
+                SpanRecord {
+                    id: "legacy".to_string(),
+                    tag: "[legacy]".to_string(),
+                    label: "legacy span".to_string(),
+                    status: "done".to_string(),
+                    start_ms: 100,
+                    end_ms: 50,
+                    duration_ms: 500,
+                    ..Default::default()
+                },
+                SpanRecord {
+                    id: "fetch".to_string(),
+                    tag: "[fetch]".to_string(),
+                    label: "mirrors".to_string(),
+                    status: "done".to_string(),
+                    start_ms: 0,
+                    end_ms: 400,
+                    duration_ms: 400,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let rep = summarize_runs(&[run], "/tmp/m.jsonl");
+        let legacy = *rep.phase_share_pct.get("legacy").unwrap();
+        assert!(
+            (legacy - (500.0 / 900.0 * 100.0)).abs() < 0.1,
+            "legacy={}",
+            legacy
+        );
+    }
+
+    #[test]
+    fn aur_review_bucket_is_review_and_excluded_from_top_time_costs() {
+        let mut run = RunRecord {
+            timestamp_unix: 1_767_100_000,
+            version: "0.3.0".to_string(),
+            command: "update".to_string(),
+            mode: "full".to_string(),
+            success: true,
+            duration_ms: 6_000,
+            spans: vec![SpanRecord {
+                id: "aur-review".to_string(),
+                tag: "[aur:rev]".to_string(),
+                label: "PKGBUILD review".to_string(),
+                status: "done".to_string(),
+                start_ms: 0,
+                end_ms: 5_000,
+                duration_ms: 5_000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let rep = summarize_runs(std::slice::from_ref(&run), "/tmp/m.jsonl");
+        assert!(rep.phase_share_pct.contains_key("review"));
+        assert!(!rep.phase_share_pct.contains_key("aur"));
+        assert!(rep.top_time_costs.is_empty(), "{:?}", rep.top_time_costs);
+        assert!(!rep.top_time_costs.iter().any(|c| c.category == "review"));
+
+        // Ensure fallback phases never pick up review even when slots are free.
+        run.spans.push(SpanRecord {
+            id: "fetch".to_string(),
+            tag: "[fetch]".to_string(),
+            label: "mirrors".to_string(),
+            status: "done".to_string(),
+            start_ms: 0,
+            end_ms: 1_000,
+            duration_ms: 1_000,
+            ..Default::default()
+        });
+        let rep2 = summarize_runs(&[run], "/tmp/m.jsonl");
+        assert!(rep2.top_time_costs.iter().any(|c| c.category == "fetch"));
+        assert!(!rep2
+            .top_time_costs
+            .iter()
+            .any(|c| c.subject.contains("aur-review") || c.category == "review"));
+    }
+
+    #[test]
+    fn mirror_custom_repo_serde_grouping_badge_and_advice_suppression() {
+        // Legacy JSON without custom_repo still deserializes (Option defaults to None).
+        let legacy: MirrorMetric = serde_json::from_str(
+            r#"{"host":"m.example","downloads":1,"failures":0,"bytes":10,"ewma_mbs":1.0,"cooldown":false}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.custom_repo, None);
+
+        let run = RunRecord {
+            timestamp_unix: 1_767_100_000,
+            version: "0.3.0".to_string(),
+            command: "update".to_string(),
+            mode: "full".to_string(),
+            success: true,
+            duration_ms: 2_000,
+            mirror_failovers: 2,
+            mirrors: vec![
+                MirrorMetric {
+                    host: "mirror.example".to_string(),
+                    custom_repo: None,
+                    downloads: 3,
+                    failures: 0,
+                    bytes: 30,
+                    ewma_mbs: 10.0,
+                    cooldown: false,
+                    error_counts: BTreeMap::new(),
+                },
+                MirrorMetric {
+                    host: "mirror.example".to_string(),
+                    custom_repo: Some("rex".to_string()),
+                    downloads: 2,
+                    failures: 2,
+                    bytes: 50,
+                    ewma_mbs: 4.0,
+                    cooldown: false,
+                    error_counts: BTreeMap::from([("http_5xx".to_string(), 2)]),
+                },
+            ],
+            ..Default::default()
+        };
+        let rep = summarize_runs(std::slice::from_ref(&run), "/tmp/m.jsonl");
+        assert_eq!(rep.top_mirrors.len(), 2);
+        let official = rep
+            .top_mirrors
+            .iter()
+            .find(|m| m.custom_repo.is_none())
+            .unwrap();
+        let custom = rep
+            .top_mirrors
+            .iter()
+            .find(|m| m.custom_repo.as_deref() == Some("rex"))
+            .unwrap();
+        assert_eq!(official.downloads, 3);
+        assert_eq!(custom.downloads, 2);
+        assert_eq!(custom.failures, 2);
+
+        let flaky = rep
+            .anomalies
+            .iter()
+            .find(|a| a.kind == "mirror_flaky" && a.subject.contains("[custom:rex]"))
+            .expect("custom flaky anomaly");
+        assert!(
+            !flaky.action.contains("mirrors --apply"),
+            "custom repo must not advise reflector: {}",
+            flaky.action
+        );
+        let rendered = format_report(&[run], 5, "/tmp/m.jsonl");
+        assert!(rendered.contains("[custom:rex]"), "{}", rendered);
+        assert!(rendered
+            .lines()
+            .any(|l| l.contains("mirror.example [custom:rex]") && l.contains("MiB")));
+        let col = mirror_column("very-long-host-name-example.example.com", Some("rex"), 39);
+        assert_eq!(col.chars().count(), 39);
+        assert!(col.contains("[custom:rex]"), "{}", col);
+    }
+
+    #[test]
+    fn otlp_parent_lookup_legacy_fallback_run_start_and_chrome_lanes() {
+        let rec = RunRecord {
+            timestamp_unix: 1_767_100_000,
+            version: "0.3.0".to_string(),
+            command: "update".to_string(),
+            mode: "full".to_string(),
+            success: true,
+            duration_ms: 10_000,
+            spans: vec![
+                SpanRecord {
+                    id: "aur-review".to_string(),
+                    tag: "[aur:rev]".to_string(),
+                    label: "PKGBUILD review".to_string(),
+                    status: "done".to_string(),
+                    start_ms: 0,
+                    end_ms: 1_000,
+                    duration_ms: 1_000,
+                    ..Default::default()
+                },
+                SpanRecord {
+                    id: "syu".to_string(),
+                    tag: "[syu]".to_string(),
+                    label: "sudo pacman -Syu".to_string(),
+                    status: "done".to_string(),
+                    start_ms: 1_000,
+                    end_ms: 5_000,
+                    duration_ms: 4_000,
+                    ..Default::default()
+                },
+                SpanRecord {
+                    id: "hook:0:test.hook".to_string(),
+                    tag: "[hook]".to_string(),
+                    label: "test.hook".to_string(),
+                    status: "done".to_string(),
+                    start_ms: 1_000,
+                    end_ms: 2_000,
+                    duration_ms: 1_000,
+                    ..Default::default()
+                },
+                SpanRecord {
+                    id: "aur-install-L1".to_string(),
+                    tag: "[aur:U]".to_string(),
+                    label: "pacman -U L1".to_string(),
+                    status: "done".to_string(),
+                    start_ms: 5_000,
+                    end_ms: 7_000,
+                    duration_ms: 2_000,
+                    ..Default::default()
+                },
+                SpanRecord {
+                    id: "alpm:txn:L1".to_string(),
+                    tag: "[alpm]".to_string(),
+                    label: "ALPM unpack L1".to_string(),
+                    status: "done".to_string(),
+                    start_ms: 5_000,
+                    end_ms: 6_500,
+                    duration_ms: 1_500,
+                    detail: "2 pkg(s)".to_string(),
+                    parent_id: Some("aur-install-L1".to_string()),
+                },
+                SpanRecord {
+                    id: "hook:L1:0:test28.hook".to_string(),
+                    tag: "[hook]".to_string(),
+                    label: "test28.hook".to_string(),
+                    status: "done".to_string(),
+                    start_ms: 6_000,
+                    end_ms: 6_400,
+                    duration_ms: 400,
+                    detail: "post hook".to_string(),
+                    parent_id: Some("aur-install-L1".to_string()),
+                },
+                SpanRecord {
+                    id: "aur-pkg:a".to_string(),
+                    tag: "[L1:aur]".to_string(),
+                    label: "a [src]".to_string(),
+                    status: "done".to_string(),
+                    start_ms: 7_000,
+                    end_ms: 8_000,
+                    duration_ms: 1_000,
+                    ..Default::default()
+                },
+                SpanRecord {
+                    id: "aur-pkg:b".to_string(),
+                    tag: "[L1:aur]".to_string(),
+                    label: "b [src]".to_string(),
+                    status: "done".to_string(),
+                    start_ms: 7_500,
+                    end_ms: 8_500,
+                    duration_ms: 1_000,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let json = export_otlp_json(&rec);
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let spans = v["resourceSpans"][0]["scopeSpans"][0]["spans"]
+            .as_array()
+            .unwrap();
+        let root = &spans[0];
+        let expected_base = (1_767_100_000u128 - 10) * 1_000_000_000u128;
+        let expected_end = 1_767_100_000u128 * 1_000_000_000u128;
+        assert_eq!(root["startTimeUnixNano"], expected_base.to_string());
+        assert_eq!(root["endTimeUnixNano"], expected_end.to_string());
+        let syu = spans
+            .iter()
+            .find(|s| s["name"].as_str().unwrap().contains("[syu]"))
+            .unwrap();
+        let legacy_hook = spans
+            .iter()
+            .find(|s| s["name"].as_str().unwrap().contains("test.hook"))
+            .unwrap();
+        assert_eq!(legacy_hook["parentSpanId"], syu["spanId"]);
+        let install = spans
+            .iter()
+            .find(|s| s["name"].as_str().unwrap().contains("pacman -U L1"))
+            .unwrap();
+        let alpm_child = spans
+            .iter()
+            .find(|s| s["name"].as_str().unwrap().contains("ALPM unpack L1"))
+            .unwrap();
+        let hook_child = spans
+            .iter()
+            .find(|s| s["name"].as_str().unwrap().contains("test28.hook"))
+            .unwrap();
+        assert_eq!(alpm_child["parentSpanId"], install["spanId"]);
+        assert_eq!(hook_child["parentSpanId"], install["spanId"]);
+
+        let trace = export_chrome_trace(&rec);
+        let parsed: serde_json::Value = serde_json::from_str(&trace).unwrap();
+        let evs = parsed["traceEvents"].as_array().unwrap();
+        let review_ev = evs
+            .iter()
+            .find(|e| e["args"]["id"] == "aur-review")
+            .unwrap();
+        assert_eq!(review_ev["cat"], "review");
+        let alpm_ev = evs
+            .iter()
+            .find(|e| e["args"]["id"] == "alpm:txn:L1")
+            .unwrap();
+        let hook_child_ev = evs
+            .iter()
+            .find(|e| e["args"]["id"] == "hook:L1:0:test28.hook")
+            .unwrap();
+        assert_eq!(alpm_ev["args"]["parentId"], "aur-install-L1");
+        assert_eq!(hook_child_ev["args"]["parentId"], "aur-install-L1");
+        assert_eq!(alpm_ev["tid"], hook_child_ev["tid"]);
+        let a_ev = evs.iter().find(|e| e["args"]["id"] == "aur-pkg:a").unwrap();
+        let b_ev = evs.iter().find(|e| e["args"]["id"] == "aur-pkg:b").unwrap();
+        assert!(a_ev["tid"].as_u64().unwrap() >= 100);
+        assert!(a_ev["tid"].as_u64().unwrap() < 900);
+        assert!(b_ev["tid"].as_u64().unwrap() >= 100);
+        assert!(b_ev["tid"].as_u64().unwrap() < 900);
+        let trace2 = export_chrome_trace(&rec);
+        let parsed2: serde_json::Value = serde_json::from_str(&trace2).unwrap();
+        let a_ev2 = parsed2["traceEvents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["args"]["id"] == "aur-pkg:a")
+            .unwrap();
+        assert_eq!(a_ev["tid"], a_ev2["tid"]);
     }
 }

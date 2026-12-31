@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use flate2::read::MultiGzDecoder;
@@ -14,7 +15,7 @@ use crate::aur_meta::{
     parse_srcinfo_dir, probe_vcs_remotes, recv_and_verify_pgp_keys, run_git_hardened,
     sanitize_terminal_text, update_devel_state, DevelState, VcsRef,
 };
-use crate::metrics::AurPkgMetric;
+use crate::metrics::{self, AurPkgMetric, HookMetric, PacmanLogCursor};
 use crate::net::{read_limited, status_line, status_u16, HttpClient, RequestOptions};
 use crate::tui::{Accent, NodeStatus, UpdateUi};
 use crate::util::{
@@ -156,6 +157,7 @@ pub struct BuildOptions {
     pub prechecked_outdated: Vec<OutdatedPkg>,
     pub has_prechecked: bool,
     pub pre_synced: Option<SyncResult>,
+    pub log_file: String,
     pub ui: Option<Arc<UpdateUi>>,
 }
 
@@ -169,6 +171,9 @@ pub struct BuildResult {
     pub cached_count: usize,
     pub layers_count: usize,
     pub pkg_metrics: Vec<AurPkgMetric>,
+    pub pacman_pkg_ops: usize,
+    pub pacman_txn_ms: u64,
+    pub hooks: Vec<HookMetric>,
     pub elapsed_ns: i64,
 }
 
@@ -2133,8 +2138,11 @@ pub fn run(cancel: &Cancel, opts: BuildOptions) -> Result<BuildResult, String> {
         };
 
     // Recursively resolve any uninstalled transitive AUR dependencies (BFS) BEFORE syncing repos!
+    // Prechecked runs already resolved transitives in the update prefetch thread.
     let mut outdated = if initial_outdated.is_empty() {
         Vec::new()
+    } else if opts.has_prechecked {
+        initial_outdated.clone()
     } else {
         if let Some(u) = ui_ref {
             u.update_detail("aur-check", "resolving transitive AUR dependencies...");
@@ -2194,6 +2202,22 @@ pub fn run(cancel: &Cancel, opts: BuildOptions) -> Result<BuildResult, String> {
             merged.paths.extend(extra.paths);
             merged.prev_commits.extend(extra.prev_commits);
             merged.errors.extend(extra.errors);
+            if let Some(u) = ui_ref {
+                let status = if merged.errors.is_empty() {
+                    NodeStatus::Done
+                } else {
+                    NodeStatus::Warn
+                };
+                u.finish_node(
+                    "aur-check",
+                    status,
+                    &format!(
+                        "{} cloned · {} err",
+                        merged.paths.len(),
+                        merged.errors.len()
+                    ),
+                );
+            }
         }
         merged
     } else {
@@ -2413,6 +2437,15 @@ pub fn run(cancel: &Cancel, opts: BuildOptions) -> Result<BuildResult, String> {
     if let Some(u) = ui_ref {
         u.set_aur_outdated(outdated.len());
         u.set_aur_progress(0, layers.len(), 0, 0, res.failed.len(), 0);
+        if !opts.no_confirm_aur {
+            u.add_node(
+                "aur-review",
+                "[aur:rev]",
+                "PKGBUILD review",
+                Accent::Amber,
+                NodeStatus::Queued,
+            );
+        }
         let mut reg_bases: HashSet<String> = HashSet::new();
         for (li, layer) in layers.iter().enumerate() {
             for p in layer {
@@ -2449,6 +2482,10 @@ pub fn run(cancel: &Cancel, opts: BuildOptions) -> Result<BuildResult, String> {
         synced.paths.keys().cloned().collect()
     } else {
         if let Some(u) = ui_ref {
+            u.start_node(
+                "aur-review",
+                &format!("reviewing {} PKGBUILD diff(s)...", synced.paths.len()),
+            );
             u.suspend(&format!(
                 "[AUR] Reviewing PKGBUILD diffs for {} package(s)...",
                 synced.paths.len()
@@ -2457,8 +2494,25 @@ pub fn run(cancel: &Cancel, opts: BuildOptions) -> Result<BuildResult, String> {
         let rev = review_pkgbuilds(cancel, &ordered_for_review, &synced);
         if let Some(u) = ui_ref {
             u.resume();
+            match &rev {
+                Ok(approved) => {
+                    u.finish_node(
+                        "aur-review",
+                        NodeStatus::Done,
+                        &format!("{} approved", approved.len()),
+                    );
+                }
+                Err(e) => {
+                    u.push_log("aur-review", e);
+                    u.finish_node("aur-review", NodeStatus::Failed, e);
+                }
+            }
         }
-        rev?
+        #[allow(clippy::question_mark)]
+        match rev {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        }
     };
 
     // Mark user-declined bases AND seed failed_tokens so dependents never build without declined deps!
@@ -2487,6 +2541,7 @@ pub fn run(cancel: &Cancel, opts: BuildOptions) -> Result<BuildResult, String> {
                         kind: aur_pkg_kind(p).to_string(),
                         status: "skipped".to_string(),
                         duration_ms: 0,
+                        fetch_ms: 0,
                         pkg_files: 0,
                         error: "skipped in review".to_string(),
                     });
@@ -2528,6 +2583,7 @@ pub fn run(cancel: &Cancel, opts: BuildOptions) -> Result<BuildResult, String> {
                     kind: aur_pkg_kind(p).to_string(),
                     status: "failed".to_string(),
                     duration_ms: 0,
+                    fetch_ms: 0,
                     pkg_files: 0,
                     error: err_s.clone(),
                 });
@@ -2591,18 +2647,24 @@ pub fn run(cancel: &Cancel, opts: BuildOptions) -> Result<BuildResult, String> {
         }
     }
 
-    // Fail-closed sudo invalidation BEFORE cross-layer untrusted `makepkg --verifysource`!
+    // Fail-closed sudo invalidation BEFORE any untrusted `makepkg` invocation!
     drop_sudo_ticket()?;
 
-    // Cross-layer parallel source prefetch across ALL approved bases in ALL layers with per-base SRCDEST!
-    prefetch_sources(
-        cancel,
-        &all_reachable_bases,
-        &synced.paths,
-        &opts.pkg_dest,
-        opts.concurrency.max(4) as usize,
-        ui_ref,
-    );
+    let gate = Arc::new(MakepkgGate::new(opts.concurrency.max(1) as usize));
+    let shared_active = Arc::new(AtomicUsize::new(0));
+    let verify_results: Arc<Mutex<HashMap<String, VerifyOutcome>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let background_bases: Vec<String> = {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut bases = Vec::new();
+        for p in reachable_by_layer.iter().skip(1).flatten() {
+            if seen.insert(p.package_base.clone()) {
+                bases.push(p.package_base.clone());
+            }
+        }
+        bases
+    };
+    let mut prefetch: Option<BackgroundPrefetch> = None;
 
     let mut wanted_by_base: HashMap<String, HashSet<String>> = HashMap::new();
     let mut dep_subpkgs: HashSet<String> = HashSet::new();
@@ -2622,7 +2684,13 @@ pub fn run(cancel: &Cancel, opts: BuildOptions) -> Result<BuildResult, String> {
     let mut devel_updates: DevelState = HashMap::new();
 
     for (li, planned_layer) in reachable_by_layer.iter().enumerate() {
+        if li > 0 {
+            if let Some(pf) = prefetch.as_mut() {
+                pf.stop_and_join();
+            }
+        }
         let mut to_build: Vec<OutdatedPkg> = Vec::new();
+        let mut preverified: HashMap<String, u64> = HashMap::new();
         for p in planned_layer {
             if has_failed_dep(p, &failed_tokens) {
                 let err_s = "skipped due to failed AUR dependency".to_string();
@@ -2639,6 +2707,7 @@ pub fn run(cancel: &Cancel, opts: BuildOptions) -> Result<BuildResult, String> {
                     kind: aur_pkg_kind(p).to_string(),
                     status: "failed".to_string(),
                     duration_ms: 0,
+                    fetch_ms: 0,
                     pkg_files: 0,
                     error: err_s.clone(),
                 });
@@ -2649,6 +2718,41 @@ pub fn run(cancel: &Cancel, opts: BuildOptions) -> Result<BuildResult, String> {
                 });
                 failed_total += 1;
                 continue;
+            }
+            let outcome = verify_results.lock().unwrap().remove(&p.package_base);
+            match outcome {
+                Some(VerifyOutcome::Failed { err, fetch_ms }) => {
+                    mark_base_failed_tokens(&p.package_base, &outdated, &mut failed_tokens);
+                    emit_ui(
+                        ui_ref,
+                        &aur_node_id(&p.package_base),
+                        &format!("    [FAIL] {}: {}", p.name, err),
+                    );
+                    res.pkg_metrics.push(AurPkgMetric {
+                        name: p.name.clone(),
+                        package_base: p.package_base.clone(),
+                        old_version: p.installed_version.clone(),
+                        new_version: p.aur_version.clone(),
+                        layer: li + 1,
+                        kind: aur_pkg_kind(p).to_string(),
+                        status: "failed".to_string(),
+                        duration_ms: 0,
+                        fetch_ms,
+                        pkg_files: 0,
+                        error: err.clone(),
+                    });
+                    res.failed.push(BuildFailure {
+                        name: p.name.clone(),
+                        package_base: p.package_base.clone(),
+                        err,
+                    });
+                    failed_total += 1;
+                    continue;
+                }
+                Some(VerifyOutcome::Ok { fetch_ms }) => {
+                    preverified.insert(p.package_base.clone(), fetch_ms);
+                }
+                None => {}
             }
             to_build.push(p.clone());
         }
@@ -2663,7 +2767,7 @@ pub fn run(cancel: &Cancel, opts: BuildOptions) -> Result<BuildResult, String> {
                 built_total,
                 cached_total,
                 failed_total,
-                0,
+                shared_active.load(Ordering::SeqCst),
             );
         }
 
@@ -2685,6 +2789,22 @@ pub fn run(cancel: &Cancel, opts: BuildOptions) -> Result<BuildResult, String> {
 
         // Fail-closed sudo invalidation BEFORE EVERY layer's untrusted `makepkg` builds!
         drop_sudo_ticket()?;
+
+        gate.begin_foreground(to_build.len());
+        if li == 0 && opts.concurrency > 1 && !background_bases.is_empty() {
+            let pf_workers = ((opts.concurrency / 2).max(1) as usize).min(background_bases.len());
+            prefetch = Some(BackgroundPrefetch::start(
+                cancel.clone(),
+                background_bases.clone(),
+                synced.paths.clone(),
+                opts.pkg_dest.clone(),
+                pf_workers,
+                gate.clone(),
+                shared_active.clone(),
+                verify_results.clone(),
+                ui_ref.cloned(),
+            ));
+        }
 
         let mut build_workers = opts.concurrency.min(to_build.len() as i64);
         if build_workers < 1 {
@@ -2722,8 +2842,12 @@ pub fn run(cancel: &Cancel, opts: BuildOptions) -> Result<BuildResult, String> {
             built_total,
             cached_total,
             failed_total,
+            &gate,
+            &shared_active,
+            &preverified,
             ui_ref,
         );
+        gate.end_foreground();
         built_total += layer_out.built_count;
         cached_total += layer_out.cached_count;
         failed_total += layer_out.fails.len();
@@ -2756,11 +2880,16 @@ pub fn run(cancel: &Cancel, opts: BuildOptions) -> Result<BuildResult, String> {
                 built_total,
                 cached_total,
                 failed_total,
-                0,
+                shared_active.load(Ordering::SeqCst),
             );
         }
 
         if !layer_files.is_empty() && !opts.no_install {
+            // DESIGN Invariant 2 shutdown gate: stop/kill/reap all in-flight verifysource
+            // process groups BEFORE any sudo call (pacman -U / pacman -D / repo deps).
+            if let Some(pf) = prefetch.as_mut() {
+                pf.stop_and_join();
+            }
             // Snapshot already-installed package names (fail-closed!) so `--asdeps` is applied ONLY
             // to genuinely new transitive dependencies (never demoting an already-explicit package!).
             let installed_before = list_installed_pkg_names()?;
@@ -2802,7 +2931,62 @@ pub fn run(cancel: &Cancel, opts: BuildOptions) -> Result<BuildResult, String> {
                 .stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit());
+            let log_path = PacmanLogCursor::resolve_path(&opts.log_file);
+            let cursor = PacmanLogCursor::capture(&log_path);
+            let txn_start_ms = ui_ref.map(|u| u.elapsed_ms()).unwrap_or(0);
             let status_res = u_cmd.status();
+            let txn_end_ms = ui_ref.map(|u| u.elapsed_ms()).unwrap_or(txn_start_ms);
+            let txn_end_unix = metrics::now_unix_secs() as i64;
+            let mut delta = match &status_res {
+                Ok(st) if st.success() => {
+                    cursor.read_delta(txn_end_ms.saturating_sub(txn_start_ms), txn_end_unix)
+                }
+                _ => metrics::PacmanDeltaAttribution::default(),
+            };
+            let layer_source = format!("aur-L{}", li + 1);
+            for h in &mut delta.hooks {
+                h.source = layer_source.clone();
+            }
+            res.pacman_pkg_ops = res.pacman_pkg_ops.saturating_add(delta.pkg_ops);
+            res.pacman_txn_ms = res.pacman_txn_ms.saturating_add(delta.txn_ms);
+            res.hooks.extend(delta.hooks.clone());
+            if let Some(u) = ui_ref {
+                if delta.pkg_ops > 0 || delta.txn_ms >= 500 {
+                    let st = txn_start_ms
+                        .saturating_add(delta.txn_start_offset_ms)
+                        .min(txn_end_ms);
+                    let en = st.saturating_add(delta.txn_ms).min(txn_end_ms);
+                    u.add_child_span_after(
+                        &inst_id,
+                        &aur_alpm_txn_span_id(li + 1),
+                        "[alpm]",
+                        &format!("ALPM unpack L{}", li + 1),
+                        Accent::Orange,
+                        NodeStatus::Done,
+                        st,
+                        en,
+                        &format!("{} pkg(s)", delta.pkg_ops),
+                    );
+                }
+                for i in slow_hook_indices(&delta.hooks, 8) {
+                    let h = &delta.hooks[i];
+                    let st = txn_start_ms
+                        .saturating_add(h.start_offset_ms)
+                        .min(txn_end_ms);
+                    let en = st.saturating_add(h.duration_ms).min(txn_end_ms);
+                    u.add_child_span_after(
+                        &inst_id,
+                        &aur_hook_span_id(li + 1, i, &h.name),
+                        "[hook]",
+                        &h.name,
+                        Accent::Amber,
+                        NodeStatus::Done,
+                        st,
+                        en,
+                        &format!("{} hook", h.phase),
+                    );
+                }
+            }
 
             // Mark only newly-installed transitive dep subpackages as `--asdeps` while sudo is active.
             let mut asdeps_err: Option<String> = None;
@@ -2932,12 +3116,18 @@ fn review_pkgbuilds(
     outdated: &[OutdatedPkg],
     synced: &SyncResult,
 ) -> Result<HashSet<String>, String> {
+    if cancel.is_cancelled() {
+        return Err("context canceled".to_string());
+    }
     let mut approved: HashSet<String> = HashSet::new();
     let mut seen: HashSet<String> = HashSet::new();
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
 
     for p in outdated {
+        if cancel.is_cancelled() {
+            return Err("context canceled".to_string());
+        }
         let base = p.package_base.clone();
         if !seen.insert(base.clone()) {
             continue;
@@ -3032,7 +3222,6 @@ fn review_pkgbuilds(
                 println!("    Skipped {}", base);
             }
         }
-        let _ = cancel;
     }
     Ok(approved)
 }
@@ -3417,66 +3606,441 @@ fn filter_unmodified_preexisting(
     out
 }
 
-fn prefetch_sources(
-    cancel: &Cancel,
-    pkgs: &[OutdatedPkg],
-    repo_paths: &HashMap<String, String>,
-    pkg_dest: &str,
-    concurrency: usize,
-    ui: Option<&Arc<UpdateUi>>,
-) {
-    if pkgs.is_empty() {
-        return;
+#[derive(Clone, Debug)]
+enum VerifyOutcome {
+    Ok { fetch_ms: u64 },
+    Failed { err: String, fetch_ms: u64 },
+}
+
+struct GateState {
+    active: usize,
+    pending_foreground: usize,
+}
+
+struct MakepkgGate {
+    limit: usize,
+    state: Mutex<GateState>,
+    cv: Condvar,
+}
+
+impl MakepkgGate {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit: limit.max(1),
+            state: Mutex::new(GateState {
+                active: 0,
+                pending_foreground: 0,
+            }),
+            cv: Condvar::new(),
+        }
     }
-    let concurrency = if concurrency == 0 { 4 } else { concurrency };
-    let workers = concurrency.min(pkgs.len());
-    let next = AtomicUsize::new(0);
-    let is_tui = ui.map(|u| u.is_interactive()).unwrap_or(false);
-    std::thread::scope(|scope| {
+
+    fn begin_foreground(&self, count: usize) {
+        let mut g = self.state.lock().unwrap();
+        g.pending_foreground = count;
+        self.cv.notify_all();
+    }
+
+    fn end_foreground(&self) {
+        let mut g = self.state.lock().unwrap();
+        g.pending_foreground = 0;
+        self.cv.notify_all();
+    }
+
+    fn acquire_foreground(&self, cancel: &Cancel) -> bool {
+        let mut g = self.state.lock().unwrap();
+        loop {
+            if cancel.is_cancelled() {
+                return false;
+            }
+            if g.active < self.limit {
+                g.active += 1;
+                g.pending_foreground = g.pending_foreground.saturating_sub(1);
+                self.cv.notify_all();
+                return true;
+            }
+            let (ng, _) = self.cv.wait_timeout(g, Duration::from_millis(25)).unwrap();
+            g = ng;
+        }
+    }
+
+    fn acquire_prefetch(&self, cancel: &Cancel, stop: &AtomicBool) -> bool {
+        let mut g = self.state.lock().unwrap();
+        loop {
+            if cancel.is_cancelled() || stop.load(Ordering::SeqCst) {
+                return false;
+            }
+            if g.active < self.limit && g.pending_foreground == 0 {
+                g.active += 1;
+                self.cv.notify_all();
+                return true;
+            }
+            let (ng, _) = self.cv.wait_timeout(g, Duration::from_millis(25)).unwrap();
+            g = ng;
+        }
+    }
+
+    fn release(&self) {
+        let mut g = self.state.lock().unwrap();
+        g.active = g.active.saturating_sub(1);
+        self.cv.notify_all();
+    }
+}
+
+struct PrefetchPoolState {
+    stopping: bool,
+    pids: HashSet<libc::pid_t>,
+}
+
+struct PrefetchPool {
+    stop: AtomicBool,
+    state: Mutex<PrefetchPoolState>,
+}
+
+impl PrefetchPool {
+    fn new() -> Self {
+        Self {
+            stop: AtomicBool::new(false),
+            state: Mutex::new(PrefetchPoolState {
+                stopping: false,
+                pids: HashSet::new(),
+            }),
+        }
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.stop.load(Ordering::SeqCst) || self.state.lock().unwrap().stopping
+    }
+
+    fn spawn_child(&self, cmd: &mut Command) -> Result<Child, String> {
+        let mut st = self.state.lock().unwrap();
+        if st.stopping {
+            return Err("verifysource prefetch stopped".to_string());
+        }
+        configure_process_group(cmd);
+        let child = cmd.spawn().map_err(|e| e.to_string())?;
+        st.pids.insert(child.id() as libc::pid_t);
+        Ok(child)
+    }
+
+    fn unregister(&self, pid: libc::pid_t) {
+        self.state.lock().unwrap().pids.remove(&pid);
+    }
+
+    fn request_stop(&self) {
+        let initial_pids = {
+            let mut st = self.state.lock().unwrap();
+            st.stopping = true;
+            self.stop.store(true, Ordering::SeqCst);
+            st.pids.iter().copied().collect::<Vec<_>>()
+        };
+        for pid in &initial_pids {
+            kill_process_group(*pid, libc::SIGTERM);
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        let mut all: HashSet<libc::pid_t> = initial_pids.into_iter().collect();
+        {
+            let st = self.state.lock().unwrap();
+            all.extend(st.pids.iter().copied());
+        }
+        for pid in all {
+            kill_process_group(pid, libc::SIGKILL);
+        }
+    }
+}
+
+struct BackgroundPrefetch {
+    pool: Arc<PrefetchPool>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl BackgroundPrefetch {
+    #[allow(clippy::too_many_arguments)]
+    fn start(
+        cancel: Cancel,
+        bases: Vec<String>,
+        repo_paths: HashMap<String, String>,
+        pkg_dest: String,
+        workers: usize,
+        gate: Arc<MakepkgGate>,
+        active_workers: Arc<AtomicUsize>,
+        verify_results: Arc<Mutex<HashMap<String, VerifyOutcome>>>,
+        ui: Option<Arc<UpdateUi>>,
+    ) -> Self {
+        let pool = Arc::new(PrefetchPool::new());
+        let next = Arc::new(AtomicUsize::new(0));
+        let mut threads = Vec::new();
+        let workers = workers.min(bases.len());
         for _ in 0..workers {
-            let next = &next;
-            scope.spawn(move || loop {
-                if cancel.is_cancelled() {
+            let cancel = cancel.clone();
+            let bases = bases.clone();
+            let repo_paths = repo_paths.clone();
+            let pkg_dest = pkg_dest.clone();
+            let pool = pool.clone();
+            let next = next.clone();
+            let gate = gate.clone();
+            let active_workers = active_workers.clone();
+            let verify_results = verify_results.clone();
+            let ui = ui.clone();
+            threads.push(std::thread::spawn(move || loop {
+                if cancel.is_cancelled() || pool.is_stopping() {
                     break;
                 }
                 let idx = next.fetch_add(1, Ordering::SeqCst);
-                if idx >= pkgs.len() {
+                if idx >= bases.len() {
                     break;
                 }
-                let p = &pkgs[idx];
-                let dir = match repo_paths.get(&p.package_base) {
-                    Some(d) if !d.is_empty() => d,
+                let base = &bases[idx];
+                let dir = match repo_paths.get(base) {
+                    Some(d) if !d.is_empty() => d.as_str(),
                     _ => continue,
                 };
-                let nid = aur_node_id(&p.package_base);
-                if let Some(u) = ui {
-                    u.set_node_accent(&nid, Accent::Amber);
-                    u.start_node(&nid, "verifysource · fetching & verifying sources...");
+                if !gate.acquire_prefetch(&cancel, &pool.stop) {
+                    break;
                 }
-                let mut cmd = Command::new("makepkg");
-                cmd.args(["--verifysource", "--nodeps", "--noconfirm"])
-                    .current_dir(dir)
-                    .env("SRCDEST", dir)
-                    .env("PKGDEST", pkg_dest)
-                    .env("PKGEXT", ".pkg.tar")
-                    .stdin(Stdio::null());
-                if is_tui {
-                    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-                    if let Ok(out) = cmd.output() {
-                        if let Some(u) = ui {
-                            let combined = combined_output(&out);
-                            if !combined.trim().is_empty() {
-                                u.push_log(&nid, &combined);
+                if cancel.is_cancelled() || pool.is_stopping() {
+                    gate.release();
+                    break;
+                }
+                let nid = aur_node_id(base);
+                if let Some(u) = ui.as_ref() {
+                    u.set_node_accent(&nid, Accent::Amber);
+                    u.update_detail(&nid, "verifysource · fetching & verifying sources...");
+                }
+                let act = active_workers.fetch_add(1, Ordering::SeqCst) + 1;
+                if let Some(u) = ui.as_ref() {
+                    u.set_active_workers(act);
+                }
+                let fetch_start = Instant::now();
+                let res = run_verifysource(dir, &pkg_dest, Some(&pool), ui.as_ref(), Some(&nid));
+                let fetch_ms = fetch_start.elapsed().as_millis() as u64;
+                let act_after = active_workers
+                    .fetch_sub(1, Ordering::SeqCst)
+                    .saturating_sub(1);
+                if let Some(u) = ui.as_ref() {
+                    u.set_active_workers(act_after);
+                }
+                gate.release();
+                if cancel.is_cancelled() || pool.is_stopping() {
+                    break;
+                }
+                match res {
+                    Ok(()) => {
+                        if let Some(u) = ui.as_ref() {
+                            u.update_detail(
+                                &nid,
+                                &format!("verifysource ok ({}ms) · queued for build", fetch_ms),
+                            );
+                        }
+                        verify_results
+                            .lock()
+                            .unwrap()
+                            .insert(base.clone(), VerifyOutcome::Ok { fetch_ms });
+                    }
+                    Err(e) => {
+                        if let Some(u) = ui.as_ref() {
+                            u.push_log(&nid, &e);
+                            u.finish_node(&nid, NodeStatus::Failed, &e);
+                        }
+                        verify_results
+                            .lock()
+                            .unwrap()
+                            .insert(base.clone(), VerifyOutcome::Failed { err: e, fetch_ms });
+                    }
+                }
+            }));
+        }
+        Self { pool, threads }
+    }
+
+    fn stop_and_join(&mut self) {
+        if self.threads.is_empty() {
+            return;
+        }
+        self.pool.request_stop();
+        for h in self.threads.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for BackgroundPrefetch {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+fn configure_process_group(cmd: &mut Command) {
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+fn kill_process_group(pid: libc::pid_t, sig: libc::c_int) {
+    unsafe {
+        libc::kill(-pid, sig);
+        libc::kill(pid, sig);
+    }
+}
+
+const OUTPUT_TAIL_LINES: usize = 40;
+const ERROR_TAIL_CHARS: usize = 400;
+
+fn push_bounded_tail_line(tail: &Mutex<Vec<String>>, line: &str) {
+    let mut g = tail.lock().unwrap();
+    if g.len() >= OUTPUT_TAIL_LINES {
+        g.remove(0);
+    }
+    g.push(line.to_string());
+}
+
+fn spawn_stream_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    ui: Option<Arc<UpdateUi>>,
+    nid: Option<String>,
+    tail: Arc<Mutex<Vec<String>>>,
+    update_phase: bool,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        if let Some(s) = pipe {
+            let mut reader = BufReader::new(s);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let trimmed = line.trim_end();
+                if !trimmed.is_empty() {
+                    if let (Some(u), Some(n)) = (ui.as_ref(), nid.as_deref()) {
+                        u.push_log(n, trimmed);
+                        if update_phase {
+                            if let Some(phase) = parse_makepkg_phase(trimmed) {
+                                u.update_detail(n, phase);
                             }
-                            u.update_detail(&nid, "verifysource ok · queued for build");
                         }
                     }
-                } else {
-                    let _ = cmd.stdout(Stdio::null()).stderr(Stdio::null()).status();
+                    push_bounded_tail_line(&tail, trimmed);
                 }
-            });
+                line.clear();
+            }
         }
-    });
+    })
+}
+
+fn stream_child_to_tail(
+    mut child: Child,
+    ui: Option<&Arc<UpdateUi>>,
+    nid: Option<&str>,
+    update_phase: bool,
+) -> Result<(ExitStatus, String), String> {
+    let tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let h_out = spawn_stream_reader(
+        child.stdout.take(),
+        ui.cloned(),
+        nid.map(str::to_string),
+        tail.clone(),
+        update_phase,
+    );
+    let h_err = spawn_stream_reader(
+        child.stderr.take(),
+        ui.cloned(),
+        nid.map(str::to_string),
+        tail.clone(),
+        update_phase,
+    );
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let _ = h_out.join();
+    let _ = h_err.join();
+    let joined = tail.lock().unwrap().join("\n");
+    Ok((status, joined))
+}
+
+fn bound_error_tail(text: &str) -> String {
+    let mut tail = text.trim().to_string();
+    if tail.len() > ERROR_TAIL_CHARS {
+        let mut cut = tail.len() - ERROR_TAIL_CHARS;
+        while !tail.is_char_boundary(cut) {
+            cut += 1;
+        }
+        tail = tail[cut..].to_string();
+    }
+    tail
+}
+
+fn format_process_failure(status: ExitStatus, output_text: &str) -> String {
+    let pgp_hint = extract_unknown_pgp_key(output_text)
+        .map(|k| format!(" (hint: import signing key with: gpg --recv-keys {})", k))
+        .unwrap_or_default();
+    let tail = bound_error_tail(output_text);
+    let status_msg = exit_status_message(status);
+    if !tail.is_empty() {
+        format!("{}: {}{}", status_msg, tail, pgp_hint)
+    } else {
+        format!("{}{}", status_msg, pgp_hint)
+    }
+}
+
+fn run_verifysource(
+    dir: &str,
+    pkg_dest: &str,
+    pool: Option<&PrefetchPool>,
+    ui: Option<&Arc<UpdateUi>>,
+    nid: Option<&str>,
+) -> Result<(), String> {
+    let mut cmd = Command::new("makepkg");
+    cmd.args(["--verifysource", "--nodeps", "--noconfirm"])
+        .current_dir(dir)
+        .env("SRCDEST", dir)
+        .env("PKGDEST", pkg_dest)
+        .env("PKGEXT", ".pkg.tar")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = match pool {
+        Some(pool) => pool.spawn_child(&mut cmd)?,
+        None => {
+            configure_process_group(&mut cmd);
+            cmd.spawn().map_err(|e| e.to_string())?
+        }
+    };
+    let pid = child.id() as libc::pid_t;
+    let streamed = stream_child_to_tail(child, ui, nid, false);
+    if let Some(pool) = pool {
+        pool.unregister(pid);
+    }
+    let (status, tail) = streamed?;
+    if !status.success() {
+        return Err(format!(
+            "verifysource failed: {}",
+            format_process_failure(status, &tail)
+        ));
+    }
+    Ok(())
+}
+
+fn aur_alpm_txn_span_id(layer: usize) -> String {
+    format!("alpm:txn:L{}", layer)
+}
+
+fn aur_hook_span_id(layer: usize, idx: usize, name: &str) -> String {
+    format!("hook:L{}:{}:{}", layer, idx, name)
+}
+
+fn slow_hook_indices(hooks: &[HookMetric], cap: usize) -> Vec<usize> {
+    let mut slow: Vec<usize> = hooks
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| h.duration_ms >= 1000)
+        .map(|(i, _)| i)
+        .collect();
+    if slow.len() > cap {
+        slow.sort_by(|&a, &b| hooks[b].duration_ms.cmp(&hooks[a].duration_ms));
+        slow.truncate(cap);
+        slow.sort_unstable();
+    }
+    slow
 }
 
 struct LayerBuildOutput {
@@ -3501,10 +4065,12 @@ fn build_layer_parallel(
     prior_built: usize,
     prior_cached: usize,
     prior_failed: usize,
+    gate: &Arc<MakepkgGate>,
+    shared_active: &Arc<AtomicUsize>,
+    preverified: &HashMap<String, u64>,
     ui: Option<&Arc<UpdateUi>>,
 ) -> LayerBuildOutput {
     let next = AtomicUsize::new(0);
-    let active_workers = AtomicUsize::new(0);
     let built_cnt = AtomicUsize::new(0);
     let cached_cnt = AtomicUsize::new(0);
     let failed_cnt = AtomicUsize::new(0);
@@ -3516,7 +4082,6 @@ fn build_layer_parallel(
     std::thread::scope(|scope| {
         for _ in 0..workers {
             let next = &next;
-            let active_workers = &active_workers;
             let built_cnt = &built_cnt;
             let cached_cnt = &cached_cnt;
             let failed_cnt = &failed_cnt;
@@ -3530,6 +4095,9 @@ fn build_layer_parallel(
                 if idx >= to_build.len() {
                     break;
                 }
+                if !gate.acquire_foreground(cancel) {
+                    break;
+                }
                 let p = &to_build[idx];
                 let dir = repo_paths.get(&p.package_base).cloned().unwrap_or_default();
                 let wanted = wanted_by_base
@@ -3538,10 +4106,8 @@ fn build_layer_parallel(
                     .unwrap_or_default();
                 let pkg_jobs = if p.is_bin { 1 } else { per_worker_jobs };
                 let nid = aur_node_id(&p.package_base);
-                let act = active_workers.fetch_add(1, Ordering::SeqCst) + 1;
+                let act = shared_active.fetch_add(1, Ordering::SeqCst) + 1;
                 if let Some(u) = ui {
-                    u.set_node_accent(&nid, Accent::Magenta);
-                    u.start_node(&nid, &format!("build · makepkg -j{}...", pkg_jobs));
                     u.set_aur_progress(
                         layer_num,
                         total_layers,
@@ -3550,6 +4116,63 @@ fn build_layer_parallel(
                         prior_failed + failed_cnt.load(Ordering::SeqCst),
                         act,
                     );
+                }
+                let fetch_ms = if let Some(ms) = preverified.get(&p.package_base).copied() {
+                    ms
+                } else {
+                    if let Some(u) = ui {
+                        u.set_node_accent(&nid, Accent::Amber);
+                        u.start_node(&nid, "verifysource · fetching & verifying sources...");
+                    }
+                    let fetch_start = Instant::now();
+                    let vres = run_verifysource(dir.as_str(), pkg_dest, None, ui, Some(&nid));
+                    let ms = fetch_start.elapsed().as_millis() as u64;
+                    match vres {
+                        Ok(()) => ms,
+                        Err(e) => {
+                            failed_cnt.fetch_add(1, Ordering::SeqCst);
+                            let act_after = shared_active
+                                .fetch_sub(1, Ordering::SeqCst)
+                                .saturating_sub(1);
+                            if let Some(u) = ui {
+                                u.push_log(&nid, &e);
+                                u.finish_node(&nid, NodeStatus::Failed, &e);
+                                u.set_aur_progress(
+                                    layer_num,
+                                    total_layers,
+                                    prior_built + built_cnt.load(Ordering::SeqCst),
+                                    prior_cached + cached_cnt.load(Ordering::SeqCst),
+                                    prior_failed + failed_cnt.load(Ordering::SeqCst),
+                                    act_after,
+                                );
+                            }
+                            let mut st = state.lock().unwrap();
+                            st.2.push(AurPkgMetric {
+                                name: p.name.clone(),
+                                package_base: p.package_base.clone(),
+                                old_version: p.installed_version.clone(),
+                                new_version: p.aur_version.clone(),
+                                layer: layer_num,
+                                kind: aur_pkg_kind(p).to_string(),
+                                status: "failed".to_string(),
+                                duration_ms: 0,
+                                fetch_ms: ms,
+                                pkg_files: 0,
+                                error: e.clone(),
+                            });
+                            st.1.push(BuildFailure {
+                                name: p.name.clone(),
+                                package_base: p.package_base.clone(),
+                                err: e,
+                            });
+                            gate.release();
+                            continue;
+                        }
+                    }
+                };
+                if let Some(u) = ui {
+                    u.set_node_accent(&nid, Accent::Magenta);
+                    u.start_node(&nid, &format!("build · makepkg -j{}...", pkg_jobs));
                 }
                 let pkg_start = Instant::now();
                 let result = build_one(
@@ -3562,7 +4185,7 @@ fn build_layer_parallel(
                     ui.map(|u| (u, nid.as_str())),
                 );
                 let dur_ms = pkg_start.elapsed().as_millis() as u64;
-                let act_after = active_workers
+                let act_after = shared_active
                     .fetch_sub(1, Ordering::SeqCst)
                     .saturating_sub(1);
                 match result {
@@ -3602,6 +4225,7 @@ fn build_layer_parallel(
                             kind: aur_pkg_kind(p).to_string(),
                             status: if from_cache { "cached" } else { "built" }.to_string(),
                             duration_ms: dur_ms,
+                            fetch_ms,
                             pkg_files: files.len(),
                             error: String::new(),
                         });
@@ -3631,6 +4255,7 @@ fn build_layer_parallel(
                             kind: aur_pkg_kind(p).to_string(),
                             status: "failed".to_string(),
                             duration_ms: dur_ms,
+                            fetch_ms,
                             pkg_files: 0,
                             error: e.clone(),
                         });
@@ -3641,6 +4266,7 @@ fn build_layer_parallel(
                         });
                     }
                 }
+                gate.release();
             });
         }
     });
@@ -3684,105 +4310,28 @@ fn build_one(
         .env("MAKEFLAGS", &makeflags);
 
     let live_tui = tui_hook.map(|(u, _)| u.is_interactive()).unwrap_or(false);
-    let (status, output_buf) = if live_tui {
+    let (status, output_buf) = if stream_to_tty && !live_tui {
+        // Keep single-worker --plain builds in the terminal's foreground process group for Ctrl-C.
+        cmd.stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        let status = cmd.status().map_err(|e| e.to_string())?;
+        (status, Vec::new())
+    } else {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let tail_buf: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let (u_arc, nid_str) = tui_hook.unwrap();
-        let u1 = u_arc.clone();
-        let nid1 = nid_str.to_string();
-        let tb1 = tail_buf.clone();
-        let h_out = std::thread::spawn(move || {
-            if let Some(s) = stdout {
-                let mut reader = BufReader::new(s);
-                let mut line = String::new();
-                while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                    let trimmed = line.trim_end();
-                    if !trimmed.is_empty() {
-                        u1.push_log(&nid1, trimmed);
-                        if let Some(phase) = parse_makepkg_phase(trimmed) {
-                            u1.update_detail(&nid1, phase);
-                        }
-                        let mut g = tb1.lock().unwrap();
-                        if g.len() >= 40 {
-                            g.remove(0);
-                        }
-                        g.push(trimmed.to_string());
-                    }
-                    line.clear();
-                }
-            }
-        });
-        let u2 = u_arc.clone();
-        let nid2 = nid_str.to_string();
-        let tb2 = tail_buf.clone();
-        let h_err = std::thread::spawn(move || {
-            if let Some(s) = stderr {
-                let mut reader = BufReader::new(s);
-                let mut line = String::new();
-                while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                    let trimmed = line.trim_end();
-                    if !trimmed.is_empty() {
-                        u2.push_log(&nid2, trimmed);
-                        if let Some(phase) = parse_makepkg_phase(trimmed) {
-                            u2.update_detail(&nid2, phase);
-                        }
-                        let mut g = tb2.lock().unwrap();
-                        if g.len() >= 40 {
-                            g.remove(0);
-                        }
-                        g.push(trimmed.to_string());
-                    }
-                    line.clear();
-                }
-            }
-        });
-        let status = child.wait().map_err(|e| e.to_string())?;
-        let _ = h_out.join();
-        let _ = h_err.join();
-        let joined = tail_buf.lock().unwrap().join("\n").into_bytes();
-        (status, joined)
-    } else {
-        if stream_to_tty {
-            cmd.stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit());
-        } else {
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-        }
-        let output = cmd.output().map_err(|e| e.to_string())?;
-        let mut buf: Vec<u8> = Vec::new();
-        if !stream_to_tty {
-            buf.extend_from_slice(&output.stdout);
-            buf.extend_from_slice(&output.stderr);
-        }
-        (output.status, buf)
+        configure_process_group(&mut cmd);
+        let child = cmd.spawn().map_err(|e| e.to_string())?;
+        let ui_ref = tui_hook.map(|(u, _)| u);
+        let nid = tui_hook.map(|(_, n)| n);
+        let (status, joined) = stream_child_to_tail(child, ui_ref, nid, true)?;
+        (status, joined.into_bytes())
     };
 
     if !status.success() && status.code() != Some(13) {
         let full_text = String::from_utf8_lossy(&output_buf);
-        let pgp_hint = extract_unknown_pgp_key(&full_text)
-            .map(|k| format!(" (hint: import signing key with: gpg --recv-keys {})", k))
-            .unwrap_or_default();
-        let mut tail = full_text.trim().to_string();
-        if tail.len() > 400 {
-            let mut cut = tail.len() - 400;
-            while !tail.is_char_boundary(cut) {
-                cut += 1;
-            }
-            tail = tail[cut..].to_string();
-        }
-        let status_msg = exit_status_message(status);
-        if !tail.is_empty() {
-            return Err(format!("{}: {}{}", status_msg, tail, pgp_hint));
-        }
-        return Err(format!("{}{}", status_msg, pgp_hint));
+        return Err(format_process_failure(status, &full_text));
     }
 
     let from_cache = status.code() == Some(13);
@@ -3814,12 +4363,14 @@ fn list_built_matching_packages(
     wanted: &HashSet<String>,
     makeflags: &str,
 ) -> Result<Vec<String>, String> {
-    let output = Command::new("makepkg")
-        .arg("--packagelist")
+    let mut cmd = Command::new("makepkg");
+    cmd.arg("--packagelist")
         .current_dir(dir)
         .env("PKGDEST", clean_dest)
         .env("PKGEXT", ".pkg.tar")
-        .env("MAKEFLAGS", makeflags)
+        .env("MAKEFLAGS", makeflags);
+    configure_process_group(&mut cmd);
+    let output = cmd
         .output()
         .map_err(|e| format!("makepkg --packagelist: {}", e))?;
     if !output.status.success() {
@@ -5019,5 +5570,393 @@ mod tests {
             read_bounded_regular_file(target.to_str().unwrap()).unwrap(),
             "secret"
         );
+    }
+
+    static FAKE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct EnvRestore {
+        old_path: Option<std::ffi::OsString>,
+        old_log: Option<std::ffi::OsString>,
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.old_path {
+                Some(v) => std::env::set_var("PATH", v),
+                None => std::env::remove_var("PATH"),
+            }
+            match &self.old_log {
+                Some(v) => std::env::set_var("FAKE_MAKEPKG_LOG", v),
+                None => std::env::remove_var("FAKE_MAKEPKG_LOG"),
+            }
+        }
+    }
+
+    fn write_exec_file(path: &std::path::Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(path, body).unwrap();
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[test]
+    fn verifysource_failure_skips_dependents_and_does_not_retry_build() {
+        let _lock = FAKE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let bin = temp_dir("fake-makepkg-bin");
+        let log_root = temp_dir("fake-makepkg-log");
+        let log_path = log_root.join("calls.log");
+        let log_str = log_path.to_string_lossy().into_owned();
+        let script = format!(
+            "#!/bin/sh\nprintf '%s %s\\n' \"${{PWD##*/}}\" \"$*\" >> \"{}\"\nif [ \"$1\" = \"--verifysource\" ]; then\n  echo \"==> Retrieving sources...\" >&2\n  echo \"error: unknown public key DEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEF\" >&2\n  exit 1\nfi\nexit 0\n",
+            log_str
+        );
+        write_exec_file(&bin.join("makepkg"), &script);
+        write_exec_file(&bin.join("sudo"), "#!/bin/sh\nexit 0\n");
+        let old_path = std::env::var_os("PATH");
+        let old_log = std::env::var_os("FAKE_MAKEPKG_LOG");
+        let new_path = match &old_path {
+            Some(p) => format!("{}:{}", bin.display(), p.to_string_lossy()),
+            None => bin.display().to_string(),
+        };
+        std::env::set_var("PATH", new_path);
+        std::env::set_var("FAKE_MAKEPKG_LOG", &log_str);
+        let _guard = EnvRestore { old_path, old_log };
+
+        let cache = temp_dir("aur-verify-cache");
+        let pkg_dest = temp_dir("aur-verify-pkgdest");
+        let fail_dir = temp_dir("repo-failbase");
+        fs::write(fail_dir.join("PKGBUILD"), "pkgname=failbase\n").unwrap();
+        let dep_dir = temp_dir("repo-dependentbase");
+        fs::write(dep_dir.join("PKGBUILD"), "pkgname=dependentbase\n").unwrap();
+        let mut pre = SyncResult::default();
+        pre.paths.insert(
+            "failbase".to_string(),
+            fail_dir.to_string_lossy().into_owned(),
+        );
+        pre.paths.insert(
+            "dependentbase".to_string(),
+            dep_dir.to_string_lossy().into_owned(),
+        );
+        let cancel = Cancel::new();
+        let opts = BuildOptions {
+            cache_dir: cache.to_string_lossy().into_owned(),
+            pkg_dest: pkg_dest.to_string_lossy().into_owned(),
+            concurrency: 1,
+            no_install: true,
+            no_confirm_aur: true,
+            has_prechecked: true,
+            prechecked_outdated: vec![
+                OutdatedPkg {
+                    name: "failbase".to_string(),
+                    package_base: "failbase".to_string(),
+                    installed_version: "1.0-1".to_string(),
+                    aur_version: "2.0-1".to_string(),
+                    ..Default::default()
+                },
+                OutdatedPkg {
+                    name: "dependentbase".to_string(),
+                    package_base: "dependentbase".to_string(),
+                    installed_version: "1.0-1".to_string(),
+                    aur_version: "2.0-1".to_string(),
+                    depends: vec!["failbase".to_string()],
+                    ..Default::default()
+                },
+            ],
+            pre_synced: Some(pre),
+            ..Default::default()
+        };
+        let res = run(&cancel, opts).unwrap();
+        let fail_metric = res
+            .pkg_metrics
+            .iter()
+            .find(|m| m.package_base == "failbase")
+            .expect("missing failbase metric");
+        assert_eq!(fail_metric.status, "failed");
+        assert!(
+            fail_metric.error.contains("verifysource failed"),
+            "err={}",
+            fail_metric.error
+        );
+        assert!(
+            fail_metric.error.contains("exit status 1"),
+            "err={}",
+            fail_metric.error
+        );
+        assert!(
+            fail_metric.error.contains("gpg --recv-keys"),
+            "err={}",
+            fail_metric.error
+        );
+        let dep_metric = res
+            .pkg_metrics
+            .iter()
+            .find(|m| m.package_base == "dependentbase")
+            .expect("missing dependentbase metric");
+        assert_eq!(dep_metric.status, "failed");
+        assert!(
+            dep_metric
+                .error
+                .contains("skipped due to failed AUR dependency"),
+            "err={}",
+            dep_metric.error
+        );
+        assert!(res.failed.iter().any(|f| f.package_base == "failbase"));
+        assert!(res.failed.iter().any(|f| f.package_base == "dependentbase"));
+        let calls = fs::read_to_string(&log_path).unwrap_or_default();
+        let lines: Vec<&str> = calls.lines().collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "verifysource failure must not retry build or touch dependents: {:?}",
+            lines
+        );
+        assert!(lines[0].contains("failbase"), "{:?}", lines);
+        assert!(
+            lines[0].contains("--verifysource --nodeps --noconfirm"),
+            "{:?}",
+            lines
+        );
+    }
+
+    #[test]
+    fn has_prechecked_skips_duplicate_resolution_and_preserves_aur_check_detail() {
+        let cache = temp_dir("prechecked-cache");
+        let pkg_dest = temp_dir("prechecked-pkgdest");
+        let cancel = Cancel::new();
+        let ui = UpdateUi::start_titled(&cancel, false, "prechecked-test");
+        ui.add_node(
+            "aur-check",
+            "[aur:rpc]",
+            "AUR RPC v5 + clone",
+            Accent::Amber,
+            NodeStatus::Running,
+        );
+        ui.finish_node("aur-check", NodeStatus::Done, "7 foreign · 2 outdated");
+        let mut pre = SyncResult::default();
+        pre.errors
+            .insert("app".to_string(), "sync boom".to_string());
+        let opts = BuildOptions {
+            cache_dir: cache.to_string_lossy().into_owned(),
+            pkg_dest: pkg_dest.to_string_lossy().into_owned(),
+            concurrency: 1,
+            no_install: true,
+            no_confirm_aur: true,
+            has_prechecked: true,
+            rpc_url: "http://127.0.0.1:9/rpc".to_string(),
+            prechecked_outdated: vec![OutdatedPkg {
+                name: "app".to_string(),
+                package_base: "app".to_string(),
+                installed_version: "1.0-1".to_string(),
+                aur_version: "2.0-1".to_string(),
+                depends: vec!["nonexistent-aur-dep>=1.0".to_string()],
+                ..Default::default()
+            }],
+            pre_synced: Some(pre),
+            ui: Some(ui.clone()),
+            ..Default::default()
+        };
+        let res = run(&cancel, opts).unwrap();
+        assert_eq!(res.failed.len(), 1);
+        let spans = ui.snapshot_spans();
+        let check = spans.iter().find(|s| s.id == "aur-check").unwrap();
+        assert_eq!(check.detail, "7 foreign · 2 outdated");
+        assert_eq!(check.status, "done");
+    }
+
+    #[test]
+    fn pre_synced_transitive_branch_replaces_intermediate_detail() {
+        if crate::util::which("git").is_none() {
+            return;
+        }
+        let cache = temp_dir("presync-cache");
+        let pkg_dest = temp_dir("presync-pkgdest");
+        let git_base = temp_dir("presync-git-base-empty");
+        let cancel = Cancel::new();
+        let ui = UpdateUi::start_titled(&cancel, false, "presync-test");
+        ui.add_node(
+            "aur-check",
+            "[aur:rpc]",
+            "AUR RPC v5 + clone",
+            Accent::Amber,
+            NodeStatus::Running,
+        );
+        ui.finish_node("aur-check", NodeStatus::Done, "1 foreign · 1 outdated");
+        let opts = BuildOptions {
+            cache_dir: cache.to_string_lossy().into_owned(),
+            pkg_dest: pkg_dest.to_string_lossy().into_owned(),
+            concurrency: 1,
+            no_install: true,
+            no_confirm_aur: true,
+            has_prechecked: true,
+            git_base_url: git_base.to_string_lossy().into_owned(),
+            prechecked_outdated: vec![OutdatedPkg {
+                name: "app".to_string(),
+                package_base: "app".to_string(),
+                installed_version: "1.0-1".to_string(),
+                aur_version: "2.0-1".to_string(),
+                ..Default::default()
+            }],
+            pre_synced: Some(SyncResult::default()),
+            ui: Some(ui.clone()),
+            ..Default::default()
+        };
+        let res = run(&cancel, opts).unwrap();
+        assert!(res.failed.iter().any(|f| f.package_base == "app"));
+        let spans = ui.snapshot_spans();
+        let check = spans.iter().find(|s| s.id == "aur-check").unwrap();
+        assert_eq!(check.status, "warn");
+        assert!(
+            check.detail.contains("0 cloned · 1 err"),
+            "detail={}",
+            check.detail
+        );
+        assert!(
+            !check.detail.contains("cloning "),
+            "detail={}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn aur_review_span_fails_on_error_and_is_registered_before_packages() {
+        let cache = temp_dir("review-span-cache");
+        let pkg_dest = temp_dir("review-span-pkgdest");
+        let repo_dir = temp_dir("review-span-repo");
+        fs::write(repo_dir.join("PKGBUILD"), "pkgname=app\n").unwrap();
+        let mut pre = SyncResult::default();
+        pre.paths
+            .insert("app".to_string(), repo_dir.to_string_lossy().into_owned());
+        let cancel = Cancel::new();
+        cancel.cancel();
+        let ui = UpdateUi::start_titled(&cancel, false, "review-span-test");
+        ui.add_node(
+            "aur-check",
+            "[aur:rpc]",
+            "AUR RPC v5 + clone",
+            Accent::Amber,
+            NodeStatus::Running,
+        );
+        ui.finish_node("aur-check", NodeStatus::Done, "1 foreign · 1 outdated");
+        let opts = BuildOptions {
+            cache_dir: cache.to_string_lossy().into_owned(),
+            pkg_dest: pkg_dest.to_string_lossy().into_owned(),
+            concurrency: 1,
+            no_install: true,
+            no_confirm_aur: false,
+            has_prechecked: true,
+            prechecked_outdated: vec![OutdatedPkg {
+                name: "app".to_string(),
+                package_base: "app".to_string(),
+                installed_version: "1.0-1".to_string(),
+                aur_version: "2.0-1".to_string(),
+                ..Default::default()
+            }],
+            pre_synced: Some(pre),
+            ui: Some(ui.clone()),
+            ..Default::default()
+        };
+        let err = run(&cancel, opts).unwrap_err();
+        assert!(err.contains("context canceled"), "err={}", err);
+        ui.finish_node("aur-pkg:app", NodeStatus::Done, "queued");
+        let spans = ui.snapshot_spans();
+        let rev_idx = spans
+            .iter()
+            .position(|s| s.id == "aur-review")
+            .expect("missing aur-review span");
+        let pkg_idx = spans
+            .iter()
+            .position(|s| s.id == "aur-pkg:app")
+            .expect("missing aur-pkg span");
+        assert!(
+            rev_idx < pkg_idx,
+            "aur-review must be registered before package nodes"
+        );
+        let rev = &spans[rev_idx];
+        assert_eq!(rev.tag, "[aur:rev]");
+        assert_eq!(rev.status, "failed");
+        assert!(
+            rev.detail.contains("context canceled"),
+            "detail={}",
+            rev.detail
+        );
+    }
+
+    #[test]
+    fn pacman_u_hook_ids_are_namespaced_and_parented() {
+        assert_eq!(aur_alpm_txn_span_id(1), "alpm:txn:L1");
+        assert_eq!(
+            aur_hook_span_id(2, 3, "90-foo.hook"),
+            "hook:L2:3:90-foo.hook"
+        );
+        assert_ne!(aur_hook_span_id(1, 0, "x"), "hook:0:x");
+
+        let hooks: Vec<HookMetric> = (0..12)
+            .map(|i| HookMetric {
+                name: format!("h{}", i),
+                phase: "post".to_string(),
+                duration_ms: 1000 + i * 100,
+                start_offset_ms: 0,
+                source: "aur-L1".to_string(),
+            })
+            .collect();
+        let idxs = slow_hook_indices(&hooks, 8);
+        assert_eq!(idxs.len(), 8);
+        let names: Vec<&str> = idxs.iter().map(|&i| hooks[i].name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["h4", "h5", "h6", "h7", "h8", "h9", "h10", "h11"]
+        );
+
+        let cancel = Cancel::new();
+        let ui = UpdateUi::start_titled(&cancel, false, "hook-ids-test");
+        ui.add_node(
+            "aur-install-L1",
+            "[aur:U]",
+            "pacman -U L1",
+            Accent::Orange,
+            NodeStatus::Running,
+        );
+        ui.add_child_span_after(
+            "aur-install-L1",
+            &aur_alpm_txn_span_id(1),
+            "[alpm]",
+            "ALPM unpack L1",
+            Accent::Orange,
+            NodeStatus::Done,
+            100,
+            200,
+            "2 pkg(s)",
+        );
+        ui.add_child_span_after(
+            "aur-install-L1",
+            &aur_hook_span_id(1, 0, "foo.hook"),
+            "[hook]",
+            "foo.hook",
+            Accent::Amber,
+            NodeStatus::Done,
+            210,
+            300,
+            "post hook",
+        );
+        let spans = ui.snapshot_spans();
+        let txn = spans
+            .iter()
+            .find(|s| s.id == "alpm:txn:L1")
+            .expect("missing txn span");
+        assert_eq!(txn.parent_id.as_deref(), Some("aur-install-L1"));
+        let hook = spans
+            .iter()
+            .find(|s| s.id == "hook:L1:0:foo.hook")
+            .expect("missing hook span");
+        assert_eq!(hook.parent_id.as_deref(), Some("aur-install-L1"));
+        let ids: Vec<&str> = spans.iter().map(|s| s.id.as_str()).collect();
+        let anchor = ids.iter().position(|&id| id == "aur-install-L1").unwrap();
+        let txn_idx = ids.iter().position(|&id| id == "alpm:txn:L1").unwrap();
+        let hook_idx = ids
+            .iter()
+            .position(|&id| id == "hook:L1:0:foo.hook")
+            .unwrap();
+        assert!(txn_idx > anchor && hook_idx > anchor);
     }
 }
