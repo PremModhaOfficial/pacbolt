@@ -766,6 +766,17 @@ fn run_aur_phase(
             res.foreign_count = ap.foreign;
         }
     }
+    telem.aur_foreign = res.foreign_count;
+    telem.aur_outdated = res.outdated.len();
+    telem.aur_built = res
+        .pkg_metrics
+        .iter()
+        .filter(|m| m.status == "built")
+        .count();
+    telem.aur_cached = res.cached_count;
+    telem.aur_failed = res.failed.len();
+    telem.aur_layers = res.layers_count;
+    telem.aur_packages = res.pkg_metrics.clone();
     if !res.failed.is_empty() {
         if let Some(ref u) = ui {
             u.info(
@@ -1037,7 +1048,35 @@ pub fn run(cancel: &Cancel, opts: Options) -> Result<(), String> {
         }
     }
 
-    ui.finish();
+    let up_to_date = result.is_ok()
+        && !opts.aur_helper
+        && telem.official_downloaded == 0
+        && telem.official_cached == 0
+        && telem.official_failed == 0
+        && telem.pacman_pkg_ops == 0
+        && telem.aur_outdated == 0
+        && telem.aur_built == 0
+        && telem.aur_cached == 0
+        && telem.aur_failed == 0;
+    let outcome = tui::FinishOutcome {
+        success: result.is_ok(),
+        up_to_date,
+        error: result.as_ref().err().cloned().unwrap_or_default(),
+        official_downloaded: telem.official_downloaded,
+        official_cached: telem.official_cached,
+        official_failed: telem.official_failed,
+        bytes_downloaded: telem.bytes_downloaded,
+        mirror_failovers: telem.mirror_failovers,
+        pacman_pkg_ops: telem.pacman_pkg_ops,
+        pacman_txn_ms: telem.pacman_txn_ms,
+        aur_foreign: telem.aur_foreign,
+        aur_outdated: telem.aur_outdated,
+        aur_built: telem.aur_built,
+        aur_cached: telem.aur_cached,
+        aur_failed: telem.aur_failed,
+        no_install: opts.no_install,
+    };
+    ui.finish_with_outcome(outcome);
     result
 }
 
