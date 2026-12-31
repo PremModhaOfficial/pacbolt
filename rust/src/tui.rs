@@ -112,6 +112,45 @@ impl TaskNode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FinishKind {
+    Complete,
+    UpToDate,
+    Failed,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FinishOutcome {
+    pub success: bool,
+    pub up_to_date: bool,
+    pub error: String,
+    pub official_downloaded: usize,
+    pub official_cached: usize,
+    pub official_failed: usize,
+    pub bytes_downloaded: i64,
+    pub mirror_failovers: usize,
+    pub pacman_pkg_ops: usize,
+    pub pacman_txn_ms: u64,
+    pub aur_foreign: usize,
+    pub aur_outdated: usize,
+    pub aur_built: usize,
+    pub aur_cached: usize,
+    pub aur_failed: usize,
+    pub no_install: bool,
+}
+
+impl FinishOutcome {
+    pub fn kind(&self) -> FinishKind {
+        if !self.success {
+            FinishKind::Failed
+        } else if self.up_to_date {
+            FinishKind::UpToDate
+        } else {
+            FinishKind::Complete
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct UiState {
     pub title: String,
@@ -148,6 +187,8 @@ pub struct UiState {
     pub show_metrics: bool,
     pub suspended: bool,
     pub tick: u64,
+    pub finished_ms: Option<u64>,
+    pub finish_outcome: Option<FinishOutcome>,
 }
 
 impl UiState {
@@ -188,11 +229,18 @@ impl UiState {
             show_metrics: true,
             suspended: false,
             tick: 0,
+            finished_ms: None,
+            finish_outcome: None,
         }
     }
 
     pub fn now_ms(&self) -> u64 {
-        self.started_at.elapsed().as_millis() as u64
+        self.finished_ms
+            .unwrap_or_else(|| self.started_at.elapsed().as_millis() as u64)
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.finished_ms.is_some() || self.finish_outcome.is_some()
     }
 
     fn visible_indices(&self) -> Vec<usize> {
@@ -259,8 +307,88 @@ fn terminal_cols() -> usize {
         .unwrap_or(100)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyAction {
+    None,
+    Redraw,
+    CancelRun,
+    ExitConfirm,
+}
+
+fn parse_env_truthy(val: Option<&str>) -> bool {
+    match val.map(str::trim) {
+        Some(v) => v == "1" || v.eq_ignore_ascii_case("true"),
+        None => false,
+    }
+}
+
+fn should_hold_on_finish(interactive: bool, cancelled: bool, no_hold_env: Option<&str>) -> bool {
+    interactive && !cancelled && !parse_env_truthy(no_hold_env)
+}
+
+fn handle_key_event(s: &mut UiState, code: KeyCode, modifiers: KeyModifiers) -> KeyAction {
+    let completed = s.is_finished();
+    let vis_len = s.visible_indices().len();
+    match code {
+        KeyCode::Char('c' | 'C') if modifiers.contains(KeyModifiers::CONTROL) => {
+            if completed {
+                KeyAction::ExitConfirm
+            } else {
+                KeyAction::CancelRun
+            }
+        }
+        KeyCode::Char('q') => {
+            if completed {
+                KeyAction::ExitConfirm
+            } else {
+                KeyAction::CancelRun
+            }
+        }
+        KeyCode::Esc if completed => KeyAction::ExitConfirm,
+        KeyCode::Enter => {
+            if completed {
+                KeyAction::ExitConfirm
+            } else {
+                s.show_logs = !s.show_logs;
+                KeyAction::Redraw
+            }
+        }
+        KeyCode::Char('j') | KeyCode::Down => {
+            if vis_len > 0 && s.selected + 1 < vis_len {
+                s.selected += 1;
+                KeyAction::Redraw
+            } else {
+                KeyAction::None
+            }
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            if s.selected > 0 {
+                s.selected -= 1;
+                KeyAction::Redraw
+            } else {
+                KeyAction::None
+            }
+        }
+        KeyCode::Char('l') => {
+            s.show_logs = !s.show_logs;
+            KeyAction::Redraw
+        }
+        KeyCode::Char('m') => {
+            s.show_metrics = !s.show_metrics;
+            KeyAction::Redraw
+        }
+        KeyCode::Tab => {
+            s.show_done = !s.show_done;
+            s.clamp_selected();
+            KeyAction::Redraw
+        }
+        _ => KeyAction::None,
+    }
+}
+
 pub struct UpdateUi {
     interactive: bool,
+    cancel: Cancel,
     state: Arc<Mutex<UiState>>,
     stop: Arc<AtomicBool>,
     terminal: Arc<Mutex<Option<RatatuiTerm>>>,
@@ -282,6 +410,7 @@ impl UpdateUi {
         let terminal = Arc::new(Mutex::new(term_opt));
         let ui = Arc::new(Self {
             interactive: active,
+            cancel: cancel.clone(),
             state: state.clone(),
             stop: stop.clone(),
             terminal: terminal.clone(),
@@ -305,39 +434,13 @@ impl UpdateUi {
                         if let Ok(Event::Key(k)) = event::read() {
                             if k.kind == KeyEventKind::Press {
                                 let mut s = st.lock().unwrap();
-                                let vis_len = s.visible_indices().len();
-                                match k.code {
-                                    KeyCode::Char('c')
-                                        if k.modifiers.contains(KeyModifiers::CONTROL) =>
-                                    {
+                                match handle_key_event(&mut s, k.code, k.modifiers) {
+                                    KeyAction::CancelRun => {
                                         cancel_clone.cancel();
                                         break;
                                     }
-                                    KeyCode::Char('q') => {
-                                        cancel_clone.cancel();
-                                        break;
-                                    }
-                                    KeyCode::Char('j') | KeyCode::Down => {
-                                        if vis_len > 0 && s.selected + 1 < vis_len {
-                                            s.selected += 1;
-                                        }
-                                    }
-                                    KeyCode::Char('k') | KeyCode::Up => {
-                                        if s.selected > 0 {
-                                            s.selected -= 1;
-                                        }
-                                    }
-                                    KeyCode::Enter | KeyCode::Char('l') => {
-                                        s.show_logs = !s.show_logs;
-                                    }
-                                    KeyCode::Char('m') => {
-                                        s.show_metrics = !s.show_metrics;
-                                    }
-                                    KeyCode::Tab => {
-                                        s.show_done = !s.show_done;
-                                        s.clamp_selected();
-                                    }
-                                    _ => {}
+                                    KeyAction::ExitConfirm => break,
+                                    KeyAction::Redraw | KeyAction::None => {}
                                 }
                             }
                         }
@@ -699,24 +802,172 @@ impl UpdateUi {
         }
     }
 
-    /// Shut down ratatui cleanly and print a permanent Waterfall + Observability receipt.
-    pub fn finish(&self) {
+    /// Transition to completed mode, optionally hold for explicit user exit confirmation
+    /// (preserving node/log inspection and resize redraws), then leave alt-screen and print
+    /// the permanent Waterfall + Observability receipt.
+    pub fn finish_with_outcome(&self, mut outcome: FinishOutcome) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(h) = self.render_thread.lock().unwrap().take() {
             let _ = h.join();
         }
+
+        let snap = {
+            let mut s = self.state.lock().unwrap();
+            let frozen = s
+                .finished_ms
+                .unwrap_or_else(|| s.started_at.elapsed().as_millis() as u64);
+            s.finished_ms = Some(frozen);
+            s.fetch_active = false;
+            s.speed_mbs = 0.0;
+            s.active_workers = 0;
+
+            let cur = current_rss_kib();
+            s.rss_kib = cur;
+            if cur > s.peak_rss_kib {
+                s.peak_rss_kib = cur;
+            }
+
+            outcome.error = sanitize_display_text(&outcome.error);
+
+            let off_done = outcome.official_downloaded + outcome.official_cached;
+            if off_done > 0 {
+                s.done_pkgs = off_done;
+                s.total_pkgs = s.total_pkgs.max(off_done + outcome.official_failed);
+                s.cached_pkgs = outcome.official_cached;
+            }
+            s.failed_cnt = s.failed_cnt.max(outcome.official_failed);
+            s.bytes_done = s.bytes_done.max(outcome.bytes_downloaded);
+            s.mirror_failovers = s.mirror_failovers.max(outcome.mirror_failovers);
+
+            if outcome.aur_outdated > 0
+                || outcome.aur_built > 0
+                || outcome.aur_cached > 0
+                || outcome.aur_failed > 0
+            {
+                s.aur_outdated = s.aur_outdated.max(outcome.aur_outdated);
+                s.aur_built = s.aur_built.max(outcome.aur_built);
+                s.aur_cached = s.aur_cached.max(outcome.aur_cached);
+                s.aur_failed = s.aur_failed.max(outcome.aur_failed);
+            } else {
+                outcome.aur_outdated = s.aur_outdated;
+                outcome.aur_built = s.aur_built;
+                outcome.aur_cached = s.aur_cached;
+                outcome.aur_failed = s.aur_failed;
+            }
+
+            if !outcome.success {
+                let vis = s.visible_indices();
+                if let Some(vis_pos) = vis
+                    .iter()
+                    .rposition(|&idx| s.nodes[idx].status == NodeStatus::Failed)
+                {
+                    s.selected = vis_pos;
+                }
+                s.show_logs = true;
+            }
+
+            s.finish_outcome = Some(outcome);
+            s.clone()
+        };
+
+        let no_hold = std::env::var("PACBOLT_NO_HOLD").ok();
+        let should_hold = should_hold_on_finish(
+            self.interactive,
+            self.cancel.is_cancelled(),
+            no_hold.as_deref(),
+        );
+
+        if should_hold && self.terminal.lock().unwrap().is_some() {
+            {
+                let mut tg = self.terminal.lock().unwrap();
+                if let Some(term) = tg.as_mut() {
+                    let _ = term.draw(|f| draw_ui(f, &snap));
+                }
+            }
+            while !self.cancel.is_cancelled() {
+                if event::poll(Duration::from_millis(100)).unwrap_or(false) {
+                    match event::read() {
+                        Ok(Event::Key(k)) if k.kind == KeyEventKind::Press => {
+                            let redraw_snap = {
+                                let mut s = self.state.lock().unwrap();
+                                match handle_key_event(&mut s, k.code, k.modifiers) {
+                                    KeyAction::ExitConfirm => break,
+                                    KeyAction::Redraw => Some(s.clone()),
+                                    KeyAction::CancelRun | KeyAction::None => None,
+                                }
+                            };
+                            if let Some(rs) = redraw_snap {
+                                let mut tg = self.terminal.lock().unwrap();
+                                if let Some(term) = tg.as_mut() {
+                                    let _ = term.draw(|f| draw_ui(f, &rs));
+                                }
+                            }
+                        }
+                        Ok(Event::Resize(_, _)) => {
+                            let rs = self.state.lock().unwrap().clone();
+                            let mut tg = self.terminal.lock().unwrap();
+                            if let Some(term) = tg.as_mut() {
+                                let _ = term.draw(|f| draw_ui(f, &rs));
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+
         if let Some(mut term) = self.terminal.lock().unwrap().take() {
             leave_terminal(&mut term);
         }
         if self.interactive {
-            let mut s = self.state.lock().unwrap();
-            let cur = current_rss_kib();
-            if cur > s.peak_rss_kib {
-                s.peak_rss_kib = cur;
-            }
+            let s = self.state.lock().unwrap();
             print!("{}", render_receipt(&s, terminal_cols()));
             let _ = io::stdout().flush();
         }
+    }
+
+    /// Shut down ratatui cleanly and print a permanent Waterfall + Observability receipt.
+    #[allow(dead_code)]
+    pub fn finish(&self) {
+        let outcome = {
+            let s = self.state.lock().unwrap();
+            let failed = s.failed_cnt > 0
+                || s.aur_failed > 0
+                || s.nodes.iter().any(|n| n.status == NodeStatus::Failed);
+            let up_to_date = !failed
+                && s.done_pkgs == 0
+                && s.cached_pkgs == 0
+                && s.aur_outdated == 0
+                && s.aur_built == 0
+                && s.aur_cached == 0;
+            let error = if failed {
+                s.nodes
+                    .iter()
+                    .rev()
+                    .find(|n| n.status == NodeStatus::Failed)
+                    .map(|n| n.detail.clone())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            FinishOutcome {
+                success: !failed,
+                up_to_date,
+                error,
+                official_downloaded: s.done_pkgs.saturating_sub(s.cached_pkgs),
+                official_cached: s.cached_pkgs,
+                official_failed: s.failed_cnt,
+                bytes_downloaded: s.bytes_done,
+                mirror_failovers: s.mirror_failovers,
+                aur_outdated: s.aur_outdated,
+                aur_built: s.aur_built,
+                aur_cached: s.aur_cached,
+                aur_failed: s.aur_failed,
+                ..Default::default()
+            }
+        };
+        self.finish_with_outcome(outcome);
     }
 }
 
@@ -1097,6 +1348,374 @@ fn build_ruler(bar_w: usize, mid_lbl: &str, end_lbl: &str) -> String {
     )
 }
 
+fn outcome_badge_style(kind: FinishKind) -> (&'static str, Color) {
+    match kind {
+        FinishKind::Complete => ("✓ COMPLETE", Color::Green),
+        FinishKind::UpToDate => ("✓ UP TO DATE", Color::Cyan),
+        FinishKind::Failed => ("✗ FAILED", Color::Red),
+    }
+}
+
+fn build_results_summary_lines(
+    s: &UiState,
+    outcome: &FinishOutcome,
+    inner_w: usize,
+    max_lines: usize,
+) -> Vec<Line<'static>> {
+    if inner_w == 0 || max_lines == 0 {
+        return Vec::new();
+    }
+    let insights = compute_run_insights(s);
+    let kind = outcome.kind();
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    if kind == FinishKind::Failed {
+        let err_txt = if outcome.error.is_empty() {
+            "operation failed".to_string()
+        } else {
+            sanitize_display_text(&outcome.error)
+        };
+        lines.push(budget_line(
+            Line::from(vec![
+                Span::styled(
+                    " error: ",
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    trunc_display(&err_txt, inner_w.saturating_sub(8)),
+                    Style::default().fg(Color::Red),
+                ),
+            ]),
+            inner_w,
+        ));
+    }
+
+    if kind == FinishKind::UpToDate {
+        let msg = if outcome.aur_foreign > 0 {
+            let full = format!(
+                " System is up to date · 0 official upgrades · {} foreign AUR checked",
+                outcome.aur_foreign
+            );
+            let compact = format!(
+                " Up to date · 0 official · {} AUR checked",
+                outcome.aur_foreign
+            );
+            let tiny = format!(" Up to date · 0 off · {} AUR", outcome.aur_foreign);
+            if disp_width(&full) <= inner_w {
+                full
+            } else if disp_width(&compact) <= inner_w {
+                compact
+            } else {
+                tiny
+            }
+        } else {
+            let full = " System is already up to date (0 upgrades)".to_string();
+            if disp_width(&full) <= inner_w {
+                full
+            } else {
+                " Up to date (0 upgrades)".to_string()
+            }
+        };
+        lines.push(budget_line(
+            Line::from(Span::styled(msg, Style::default().fg(Color::Cyan))),
+            inner_w,
+        ));
+    } else {
+        let aur_only_ops = outcome.official_downloaded == 0
+            && outcome.official_cached == 0
+            && outcome.official_failed == 0
+            && outcome.pacman_pkg_ops > 0;
+        let off_has_ops = !aur_only_ops && outcome.pacman_pkg_ops > 0;
+        let ops_suffix_full = format!(
+            " · {} ops ({})",
+            outcome.pacman_pkg_ops,
+            fmt_dur_ms(outcome.pacman_txn_ms)
+        );
+        let ops_suffix_cmp = format!(" · {}op", outcome.pacman_pkg_ops);
+
+        let off_full_txt = format!(
+            "official: {} dl · {} cached{}{}{}",
+            outcome.official_downloaded,
+            outcome.official_cached,
+            if outcome.official_failed > 0 {
+                format!(" · {} fail", outcome.official_failed)
+            } else {
+                String::new()
+            },
+            if off_has_ops {
+                ops_suffix_full.as_str()
+            } else {
+                ""
+            },
+            if outcome.no_install {
+                " (no-install)"
+            } else {
+                ""
+            }
+        );
+        let aur_full_txt = format!(
+            "AUR: {} built · {} cached · {} fail{}",
+            outcome.aur_built,
+            outcome.aur_cached,
+            outcome.aur_failed,
+            if aur_only_ops {
+                ops_suffix_full.as_str()
+            } else {
+                ""
+            }
+        );
+        let full_width = 1 + disp_width(&off_full_txt) + 3 + disp_width(&aur_full_txt);
+        if full_width <= inner_w {
+            let mut spans = vec![
+                Span::styled(" official: ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    format!("{} dl", outcome.official_downloaded),
+                    Style::default().fg(Color::Green),
+                ),
+                Span::styled(" · ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    format!("{} cached", outcome.official_cached),
+                    Style::default().fg(Color::White),
+                ),
+            ];
+            if outcome.official_failed > 0 {
+                spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+                spans.push(Span::styled(
+                    format!("{} fail", outcome.official_failed),
+                    Style::default().fg(Color::Red),
+                ));
+            }
+            if off_has_ops {
+                spans.push(Span::styled(
+                    ops_suffix_full.clone(),
+                    Style::default().fg(Color::Indexed(215)),
+                ));
+            }
+            if outcome.no_install {
+                spans.push(Span::styled(
+                    " (no-install)",
+                    Style::default().fg(Color::Yellow),
+                ));
+            }
+            spans.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled("AUR: ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(
+                format!("{} built", outcome.aur_built),
+                Style::default().fg(Color::Magenta),
+            ));
+            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(
+                format!("{} cached", outcome.aur_cached),
+                Style::default().fg(Color::White),
+            ));
+            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(
+                format!("{} fail", outcome.aur_failed),
+                Style::default().fg(if outcome.aur_failed > 0 {
+                    Color::Red
+                } else {
+                    Color::DarkGray
+                }),
+            ));
+            if aur_only_ops {
+                spans.push(Span::styled(
+                    ops_suffix_full,
+                    Style::default().fg(Color::Indexed(215)),
+                ));
+            }
+            lines.push(budget_line(Line::from(spans), inner_w));
+        } else {
+            let mut spans = vec![
+                Span::styled(" off: ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    format!("{}dl", outcome.official_downloaded),
+                    Style::default().fg(Color::Green),
+                ),
+                Span::styled("·", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    format!("{}c", outcome.official_cached),
+                    Style::default().fg(Color::White),
+                ),
+            ];
+            if outcome.official_failed > 0 {
+                spans.push(Span::styled("·", Style::default().fg(Color::DarkGray)));
+                spans.push(Span::styled(
+                    format!("{}f", outcome.official_failed),
+                    Style::default().fg(Color::Red),
+                ));
+            }
+            if off_has_ops {
+                spans.push(Span::styled(
+                    ops_suffix_cmp.clone(),
+                    Style::default().fg(Color::Indexed(215)),
+                ));
+            }
+            spans.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled("AUR: ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(
+                format!("{}b", outcome.aur_built),
+                Style::default().fg(Color::Magenta),
+            ));
+            spans.push(Span::styled("·", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(
+                format!("{}c", outcome.aur_cached),
+                Style::default().fg(Color::White),
+            ));
+            spans.push(Span::styled("·", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(
+                format!("{}f", outcome.aur_failed),
+                Style::default().fg(if outcome.aur_failed > 0 {
+                    Color::Red
+                } else {
+                    Color::DarkGray
+                }),
+            ));
+            if aur_only_ops {
+                spans.push(Span::styled(
+                    ops_suffix_cmp,
+                    Style::default().fg(Color::Indexed(215)),
+                ));
+            }
+            lines.push(budget_line(Line::from(spans), inner_w));
+        }
+    }
+
+    let failovers = s.mirror_failovers.max(outcome.mirror_failovers);
+    let cache_pct = if s.done_pkgs > 0 {
+        (s.cached_pkgs as f64 / s.done_pkgs as f64) * 100.0
+    } else {
+        0.0
+    };
+    let tp_seg = if s.peak_speed_mbs > 0.0 || failovers > 0 {
+        Some(format!(
+            "peak {:.1} MiB/s · cache {:.0}% · failovers {}",
+            s.peak_speed_mbs, cache_pct, failovers
+        ))
+    } else {
+        None
+    };
+    let bn_seg = insights
+        .bottleneck
+        .as_ref()
+        .map(|b| format!("bottleneck {} {} ({:.0}%)", b.tag, b.label, b.share_pct));
+    let rss_seg = if s.peak_rss_kib > 0 {
+        Some(format!(
+            "peak RSS {:.1} MiB",
+            s.peak_rss_kib as f64 / 1024.0
+        ))
+    } else {
+        None
+    };
+
+    let mut obs_parts: Vec<String> = Vec::new();
+    if let Some(ref tp) = tp_seg {
+        obs_parts.push(tp.clone());
+    }
+    if let Some(ref bn) = bn_seg {
+        obs_parts.push(bn.clone());
+    }
+    if let Some(ref rss) = rss_seg {
+        obs_parts.push(rss.clone());
+    }
+    if !obs_parts.is_empty() && lines.len() < max_lines {
+        let joined = format!(" {}", obs_parts.join(" · "));
+        if disp_width(&joined) <= inner_w {
+            lines.push(budget_line(
+                Line::from(Span::styled(joined, Style::default().fg(Color::Gray))),
+                inner_w,
+            ));
+        } else if lines.len() + 2 <= max_lines && obs_parts.len() >= 2 {
+            let mut row_a: Vec<String> = Vec::new();
+            if let Some(tp) = tp_seg {
+                row_a.push(tp);
+            }
+            let row_b = if let Some(bn) = bn_seg {
+                if let Some(rss) = rss_seg {
+                    row_a.push(rss);
+                }
+                Some(bn)
+            } else {
+                rss_seg
+            };
+            if !row_a.is_empty() {
+                lines.push(budget_line(
+                    Line::from(Span::styled(
+                        format!(" {}", row_a.join(" · ")),
+                        Style::default().fg(Color::Gray),
+                    )),
+                    inner_w,
+                ));
+            }
+            if let Some(b) = row_b {
+                lines.push(budget_line(
+                    Line::from(Span::styled(
+                        format!(" {}", b),
+                        Style::default().fg(Color::Gray),
+                    )),
+                    inner_w,
+                ));
+            }
+        } else {
+            let mut cmp: Vec<String> = Vec::new();
+            if s.peak_speed_mbs > 0.0 || failovers > 0 {
+                cmp.push(format!(
+                    "peak {:.1}M/s · {:.0}%c · {}fo",
+                    s.peak_speed_mbs, cache_pct, failovers
+                ));
+            }
+            if let Some(ref b) = insights.bottleneck {
+                cmp.push(format!("bn {} ({:.0}%)", b.tag, b.share_pct));
+            }
+            if s.peak_rss_kib > 0 {
+                cmp.push(format!("RSS {:.1}M", s.peak_rss_kib as f64 / 1024.0));
+            }
+            lines.push(budget_line(
+                Line::from(Span::styled(
+                    format!(" {}", cmp.join(" · ")),
+                    Style::default().fg(Color::Gray),
+                )),
+                inner_w,
+            ));
+        }
+    }
+
+    if let Some(ref tip) = insights.tip {
+        if lines.len() < max_lines {
+            lines.push(budget_line(
+                Line::from(vec![
+                    Span::styled(
+                        " tip: ",
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        trunc_display(tip, inner_w.saturating_sub(6)),
+                        Style::default().fg(Color::Yellow),
+                    ),
+                ]),
+                inner_w,
+            ));
+        }
+    }
+
+    if !s.ledger_note.is_empty() && lines.len() < max_lines {
+        lines.push(budget_line(
+            Line::from(vec![
+                Span::styled(" ledger: ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    trunc_middle(&s.ledger_note, inner_w.saturating_sub(9)),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]),
+            inner_w,
+        ));
+    }
+
+    lines.truncate(max_lines);
+    lines
+}
+
 /// Ratatui cell-accurate observability dashboard renderer.
 pub fn draw_ui(f: &mut Frame, s: &UiState) {
     let area = f.area();
@@ -1113,16 +1732,54 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
         .unwrap_or(now_ms)
         .max(1000);
 
-    let show_metrics_bar = s.show_metrics && area.height >= 18;
-    let show_log_pane = s.show_logs && area.height >= if show_metrics_bar { 22 } else { 16 };
+    let completed_outcome = s.finish_outcome.as_ref();
+    let inner_w_full = area.width.saturating_sub(2) as usize;
+    let (show_metrics_bar, results_lines, log_h, show_log_pane, main_min) =
+        if let Some(outcome) = completed_outcome {
+            let show_m = s.show_metrics && area.height >= if s.show_logs { 28 } else { 22 };
+            let max_results_inner = if area.height >= 28 {
+                5
+            } else if area.height >= 22 {
+                4
+            } else if area.height >= 16 {
+                3
+            } else if area.height >= 12 {
+                2
+            } else if area.height >= 8 {
+                1
+            } else {
+                0
+            };
+            let r_lines = if max_results_inner > 0 {
+                build_results_summary_lines(s, outcome, inner_w_full, max_results_inner)
+            } else {
+                Vec::new()
+            };
+            let r_h = if r_lines.is_empty() {
+                0u16
+            } else {
+                (r_lines.len() as u16) + 2
+            };
+            let lh = if area.height < 30 { 6u16 } else { 8u16 };
+            let show_l =
+                s.show_logs && area.height >= 3 + 1 + r_h + if show_m { 4 } else { 0 } + 6 + lh;
+            (show_m, r_lines, lh, show_l, 4u16)
+        } else {
+            let show_m = s.show_metrics && area.height >= 18;
+            let show_l = s.show_logs && area.height >= if show_m { 22 } else { 16 };
+            (show_m, Vec::new(), 8u16, show_l, 8u16)
+        };
 
     let mut constraints = vec![Constraint::Length(3)];
+    if !results_lines.is_empty() {
+        constraints.push(Constraint::Length((results_lines.len() as u16) + 2));
+    }
     if show_metrics_bar {
         constraints.push(Constraint::Length(4));
     }
-    constraints.push(Constraint::Min(8));
+    constraints.push(Constraint::Min(main_min));
     if show_log_pane {
-        constraints.push(Constraint::Length(8));
+        constraints.push(Constraint::Length(log_h));
     }
     constraints.push(Constraint::Length(1));
 
@@ -1134,6 +1791,13 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
     let mut slot = 0usize;
     let header_area = vertical[slot];
     slot += 1;
+    let results_area = if !results_lines.is_empty() {
+        let a = vertical[slot];
+        slot += 1;
+        Some(a)
+    } else {
+        None
+    };
     let metrics_area = if show_metrics_bar {
         let a = vertical[slot];
         slot += 1;
@@ -1153,112 +1817,224 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
     let footer_area = vertical[slot];
 
     // 1. Top Header Bar
-    let inner_header_w = area.width.saturating_sub(2) as usize;
-    let eta_str = if s.fetch_active {
-        compute_eta(s.bytes_done, s.bytes_total, s.speed_mbs)
-            .map(|e| format!(" · ETA {}", e))
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let pkg_part = if s.fetch_active && s.total_pkgs > 0 {
-        format!(
-            "{}/{} pkgs · {:.1}/{:.1} MiB · {:.1} MiB/s",
-            s.done_pkgs,
-            s.total_pkgs,
-            s.bytes_done as f64 / (1024.0 * 1024.0),
-            s.bytes_total as f64 / (1024.0 * 1024.0),
-            s.speed_mbs
-        )
-    } else if s.aur_outdated > 0 {
-        format!(
-            "AUR {}/{} done{}",
-            s.aur_built + s.aur_cached,
-            s.aur_outdated,
-            if s.aur_layer_total > 0 {
-                format!(" · L{}/{}", s.aur_layer_cur, s.aur_layer_total)
+    let inner_header_w = inner_w_full;
+    let header = if let Some(outcome) = completed_outcome {
+        let (badge_text, badge_color) = outcome_badge_style(outcome.kind());
+        let off_done = outcome.official_downloaded + outcome.official_cached;
+        let ctx_text = if outcome.kind() == FinishKind::UpToDate {
+            String::new()
+        } else if off_done > 0 {
+            let total = s.total_pkgs.max(off_done);
+            if s.aur_outdated > 0 {
+                format!(
+                    "{}/{} pkgs · AUR {}/{}",
+                    off_done,
+                    total,
+                    outcome.aur_built + outcome.aur_cached,
+                    s.aur_outdated
+                )
             } else {
-                String::new()
+                format!("{}/{} pkgs", off_done, total)
             }
-        )
-    } else if s.total_pkgs > 0 {
-        format!("{}/{} pkgs · complete", s.done_pkgs, s.total_pkgs)
-    } else {
-        "official + AUR".to_string()
-    };
-    let aur_badge = if s.fetch_active && s.total_pkgs > 0 && s.aur_outdated > 0 {
-        let layer = if s.aur_layer_total > 0 {
-            format!(" · L{}/{}", s.aur_layer_cur, s.aur_layer_total)
+        } else if s.aur_outdated > 0 {
+            format!(
+                "AUR {}/{}",
+                outcome.aur_built + outcome.aur_cached,
+                s.aur_outdated
+            )
         } else {
             String::new()
         };
-        format!(
-            " · AUR {}/{} done{}",
-            s.aur_built + s.aur_cached,
-            s.aur_outdated,
-            layer
+        let seps_w = 6usize; // "│ " + " │ " + trailing " "
+        let mut title_text = format!(" {} ", sanitize_display_text(&s.title));
+        let mut elapsed_text = format!("total {}", fmt_dur_ms(now_ms));
+        let badge_w = disp_width(badge_text);
+        let mut body_spans: Vec<Span> = Vec::new();
+        if inner_header_w <= badge_w + 2 {
+            body_spans.push(Span::styled(
+                trunc_display(badge_text, inner_header_w),
+                Style::default()
+                    .fg(badge_color)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            let max_title = inner_header_w
+                .saturating_sub(seps_w + badge_w + disp_width(&elapsed_text))
+                .max(4);
+            if disp_width(&title_text) > max_title {
+                title_text = trunc_display(&title_text, max_title);
+            }
+            let max_elapsed =
+                inner_header_w.saturating_sub(seps_w + badge_w + disp_width(&title_text));
+            if disp_width(&elapsed_text) > max_elapsed {
+                elapsed_text = trunc_display(&elapsed_text, max_elapsed);
+            }
+            let avail_ctx = inner_header_w.saturating_sub(
+                seps_w + disp_width(&title_text) + badge_w + disp_width(&elapsed_text),
+            );
+            let ctx_suffix = if !ctx_text.is_empty() && disp_width(&ctx_text) + 3 <= avail_ctx {
+                format!(" · {}", ctx_text)
+            } else {
+                String::new()
+            };
+            body_spans.push(Span::styled(
+                title_text,
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            body_spans.push(Span::styled("│ ", Style::default().fg(Color::DarkGray)));
+            body_spans.push(Span::styled(
+                badge_text,
+                Style::default()
+                    .fg(badge_color)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            if !ctx_suffix.is_empty() {
+                body_spans.push(Span::styled(ctx_suffix, Style::default().fg(Color::White)));
+            }
+            body_spans.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
+            body_spans.push(Span::styled(
+                elapsed_text,
+                Style::default()
+                    .fg(badge_color)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        let hdr_line = budget_line(Line::from(body_spans), inner_header_w);
+        Paragraph::new(hdr_line).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(badge_color)),
         )
     } else {
-        String::new()
-    };
-    let body_base = format!("{}{}", pkg_part, aur_badge);
-    let body_with_eta = if s.fetch_active && s.total_pkgs > 0 && !eta_str.is_empty() {
-        format!("{}{}{}", pkg_part, eta_str, aur_badge)
-    } else {
-        body_base.clone()
-    };
-    let mut title_text = format!(" {} ", sanitize_display_text(&s.title));
-    let mut elapsed_text = format!("elapsed {}", fmt_dur_ms(now_ms));
-    let seps_w = 5usize;
-    if inner_header_w <= seps_w + 4 {
-        title_text = trunc_display(&title_text, inner_header_w);
-        elapsed_text.clear();
-    } else {
-        let max_title = inner_header_w
-            .saturating_sub(seps_w + disp_width(&elapsed_text))
-            .max(4);
-        if disp_width(&title_text) > max_title {
-            title_text = trunc_display(&title_text, max_title);
+        let eta_str = if s.fetch_active {
+            compute_eta(s.bytes_done, s.bytes_total, s.speed_mbs)
+                .map(|e| format!(" · ETA {}", e))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let pkg_part = if s.fetch_active && s.total_pkgs > 0 {
+            format!(
+                "{}/{} pkgs · {:.1}/{:.1} MiB · {:.1} MiB/s",
+                s.done_pkgs,
+                s.total_pkgs,
+                s.bytes_done as f64 / (1024.0 * 1024.0),
+                s.bytes_total as f64 / (1024.0 * 1024.0),
+                s.speed_mbs
+            )
+        } else if s.aur_outdated > 0 {
+            format!(
+                "AUR {}/{} done{}",
+                s.aur_built + s.aur_cached,
+                s.aur_outdated,
+                if s.aur_layer_total > 0 {
+                    format!(" · L{}/{}", s.aur_layer_cur, s.aur_layer_total)
+                } else {
+                    String::new()
+                }
+            )
+        } else if s.total_pkgs > 0 {
+            format!("{}/{} pkgs · complete", s.done_pkgs, s.total_pkgs)
+        } else {
+            "official + AUR".to_string()
+        };
+        let aur_badge = if s.fetch_active && s.total_pkgs > 0 && s.aur_outdated > 0 {
+            let layer = if s.aur_layer_total > 0 {
+                format!(" · L{}/{}", s.aur_layer_cur, s.aur_layer_total)
+            } else {
+                String::new()
+            };
+            format!(
+                " · AUR {}/{} done{}",
+                s.aur_built + s.aur_cached,
+                s.aur_outdated,
+                layer
+            )
+        } else {
+            String::new()
+        };
+        let body_base = format!("{}{}", pkg_part, aur_badge);
+        let body_with_eta = if s.fetch_active && s.total_pkgs > 0 && !eta_str.is_empty() {
+            format!("{}{}{}", pkg_part, eta_str, aur_badge)
+        } else {
+            body_base.clone()
+        };
+        let mut title_text = format!(" {} ", sanitize_display_text(&s.title));
+        let mut elapsed_text = format!("elapsed {}", fmt_dur_ms(now_ms));
+        let seps_w = 5usize;
+        if inner_header_w <= seps_w + 4 {
+            title_text = trunc_display(&title_text, inner_header_w);
+            elapsed_text.clear();
+        } else {
+            let max_title = inner_header_w
+                .saturating_sub(seps_w + disp_width(&elapsed_text))
+                .max(4);
+            if disp_width(&title_text) > max_title {
+                title_text = trunc_display(&title_text, max_title);
+            }
+            let max_elapsed = inner_header_w.saturating_sub(seps_w + disp_width(&title_text));
+            if disp_width(&elapsed_text) > max_elapsed {
+                elapsed_text = trunc_display(&elapsed_text, max_elapsed);
+            }
         }
-        let max_elapsed = inner_header_w.saturating_sub(seps_w + disp_width(&title_text));
-        if disp_width(&elapsed_text) > max_elapsed {
-            elapsed_text = trunc_display(&elapsed_text, max_elapsed);
-        }
-    }
-    let avail_body =
-        inner_header_w.saturating_sub(disp_width(&title_text) + disp_width(&elapsed_text) + seps_w);
-    let body_text = if disp_width(&body_with_eta) <= avail_body {
-        body_with_eta
-    } else if disp_width(&body_base) <= avail_body {
-        body_base
-    } else {
-        trunc_middle(&body_base, avail_body)
+        let avail_body = inner_header_w
+            .saturating_sub(disp_width(&title_text) + disp_width(&elapsed_text) + seps_w);
+        let body_text = if disp_width(&body_with_eta) <= avail_body {
+            body_with_eta
+        } else if disp_width(&body_base) <= avail_body {
+            body_base
+        } else {
+            trunc_middle(&body_base, avail_body)
+        };
+        let hdr_line = Line::from(vec![
+            Span::styled(
+                title_text,
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("│ ", Style::default().fg(Color::DarkGray)),
+            Span::styled(body_text, Style::default().fg(Color::White)),
+            Span::styled(" │ ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                elapsed_text,
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]);
+        let hdr_line = budget_line(hdr_line, inner_header_w);
+        Paragraph::new(hdr_line).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(Color::DarkGray)),
+        )
     };
-    let hdr_line = Line::from(vec![
-        Span::styled(
-            title_text,
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("│ ", Style::default().fg(Color::DarkGray)),
-        Span::styled(body_text, Style::default().fg(Color::White)),
-        Span::styled(" │ ", Style::default().fg(Color::DarkGray)),
-        Span::styled(
-            elapsed_text,
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ]);
-    let hdr_line = budget_line(hdr_line, inner_header_w);
-    let header = Paragraph::new(hdr_line).block(
-        Block::default()
+    f.render_widget(header, header_area);
+
+    // 1b. Completed-mode Results Summary Panel
+    if let (Some(ra), Some(outcome)) = (results_area, completed_outcome) {
+        let (badge_text, outcome_color) = outcome_badge_style(outcome.kind());
+        let r_title = fit_title(
+            &format!(" RESULTS SUMMARY · {} ", badge_text),
+            ra.width.saturating_sub(2) as usize,
+        );
+        let r_block = Block::default()
+            .title(Span::styled(
+                r_title,
+                Style::default()
+                    .fg(outcome_color)
+                    .add_modifier(Modifier::BOLD),
+            ))
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::DarkGray)),
-    );
-    f.render_widget(header, header_area);
+            .border_style(Style::default().fg(outcome_color));
+        f.render_widget(Paragraph::new(results_lines).block(r_block), ra);
+    }
 
     // 2. Observability Telemetry Strip (Sparkline + Mirror/System/AUR Health)
     if let Some(ma) = metrics_area {
@@ -1624,9 +2400,19 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
         0
     };
 
+    let left_pane_title = if completed_outcome.is_some() {
+        " COMPLETED NOM TREE "
+    } else {
+        " ACTIVE NOM TREE "
+    };
+    let right_pane_title = if completed_outcome.is_some() {
+        format!(" FINAL WATERFALL (0s → {}) ", fmt_dur_ms(total_span_ms))
+    } else {
+        format!(" LIVE WATERFALL (0s → {}) ", fmt_dur_ms(total_span_ms))
+    };
     let left_block = Block::default()
         .title(Span::styled(
-            fit_title(" ACTIVE NOM TREE ", left_inner_w),
+            fit_title(left_pane_title, left_inner_w),
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
@@ -1636,10 +2422,7 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
         .border_style(Style::default().fg(Color::DarkGray));
     let right_block = Block::default()
         .title(Span::styled(
-            fit_title(
-                &format!(" LIVE WATERFALL (0s → {}) ", fmt_dur_ms(total_span_ms)),
-                right_inner_w,
-            ),
+            fit_title(&right_pane_title, right_inner_w),
             Style::default()
                 .fg(Color::Green)
                 .add_modifier(Modifier::BOLD),
@@ -1707,81 +2490,113 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
     }
 
     // 5. Footer Keybinding Strip
-    let footer_line = budget_line(
-        Line::from(vec![
-            Span::styled(
-                " [j/k ↑↓]",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" select  ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                "[Enter/l]",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" peek log  ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                "[m]",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" telemetry  ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                "[Tab]",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" whisper  ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                "[q/Ctrl-C]",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" cancel", Style::default().fg(Color::DarkGray)),
-        ]),
-        area.width as usize,
-    );
+    let footer_line = if let Some(outcome) = completed_outcome {
+        let (_, exit_color) = outcome_badge_style(outcome.kind());
+        let lead = if area.width >= 81 {
+            " [Enter/q/Esc]"
+        } else {
+            "[Enter/q/Esc]"
+        };
+        budget_line(
+            Line::from(vec![
+                Span::styled(
+                    lead,
+                    Style::default().fg(exit_color).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" exit  ", Style::default().fg(Color::White)),
+                Span::styled(
+                    "[j/k ↑↓]",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" inspect  ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    "[l]",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" peek log  ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    "[m]",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" telemetry  ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    "[Tab]",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" whisper", Style::default().fg(Color::DarkGray)),
+            ]),
+            area.width as usize,
+        )
+    } else {
+        budget_line(
+            Line::from(vec![
+                Span::styled(
+                    " [j/k ↑↓]",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" select  ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    "[Enter/l]",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" peek log  ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    "[m]",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" telemetry  ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    "[Tab]",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" whisper  ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    "[q/Ctrl-C]",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" cancel", Style::default().fg(Color::DarkGray)),
+            ]),
+            area.width as usize,
+        )
+    };
     let footer = Paragraph::new(footer_line);
     f.render_widget(footer, footer_area);
 }
 
-/// Compact permanent Waterfall + Observability receipt printed into normal scrollback on TUI exit.
-pub fn render_receipt(s: &UiState, cols: usize) -> String {
-    if s.nodes.is_empty() {
-        return String::new();
-    }
-    let w = cols.min(108);
+#[derive(Clone, Debug, PartialEq)]
+struct BottleneckInfo {
+    tag: String,
+    label: String,
+    duration_ms: u64,
+    share_pct: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct RunInsights {
+    bottleneck: Option<BottleneckInfo>,
+    tip: Option<String>,
+}
+
+fn compute_run_insights(s: &UiState) -> RunInsights {
     let total_ms = s.now_ms().max(1);
-    let dur_w = fmt_dur_ms(total_ms).chars().count().max(7);
-    let lbl_w = 28usize.min(w.saturating_sub(8 + dur_w));
-    let bar_w = if lbl_w == 28 {
-        w.saturating_sub(36 + dur_w)
-    } else {
-        w.saturating_sub(8 + lbl_w + dur_w)
-    };
-    let dim = "\x1b[38;5;244m";
-    let bold = "\x1b[1m";
-    let cyan = "\x1b[38;5;75m";
-    let yellow = "\x1b[38;5;221m";
-    let reset = "\x1b[0m";
-
-    let mut out = String::new();
-    let title_text = trunc_display(
-        &format!(
-            "{} waterfall (total {})",
-            sanitize_display_text(&s.title),
-            fmt_dur_ms(total_ms)
-        ),
-        w,
-    );
-    out.push_str(&format!("\n{bold}{title_text}{reset}\n"));
-
     let syu_dur_ms = s
         .nodes
         .iter()
@@ -1815,6 +2630,104 @@ pub fn render_receipt(s: &UiState, cols: usize) -> String {
                 slow_mkinitcpio = Some((n, dur_ms));
             }
         }
+    }
+
+    if let (Some((bn, _)), Some((hk, hd))) = (top_node, dominant_hook) {
+        if bn.id == "syu"
+            && syu_dur_ms > 0
+            && hd.saturating_mul(100) >= syu_dur_ms.saturating_mul(40)
+        {
+            top_node = Some((hk, hd));
+        }
+    }
+
+    let bottleneck = top_node.map(|(bn, d)| BottleneckInfo {
+        tag: bn.tag.clone(),
+        label: bn.label.clone(),
+        duration_ms: d,
+        share_pct: ((d as f64 / total_ms as f64) * 100.0).min(100.0),
+    });
+
+    let slowest_built_src = s
+        .aur_packages
+        .iter()
+        .filter(|p| p.status == "built" && p.kind != "bin" && p.duration_ms >= 25_000)
+        .max_by_key(|p| p.duration_ms);
+    let tip = if s.mirror_failovers >= 2 {
+        let all_custom =
+            !s.top_mirrors.is_empty() && s.top_mirrors.iter().all(|m| m.custom_repo.is_some());
+        Some(if all_custom {
+            format!(
+                "{} mirror failovers observed — check custom repo server availability (reflector manages only /etc/pacman.d/mirrorlist)",
+                s.mirror_failovers
+            )
+        } else {
+            format!(
+                "{} mirror failovers observed — run `sudo pacbolt mirrors --apply` to refresh slow/flaky mirrors",
+                s.mirror_failovers
+            )
+        })
+    } else if let Some((hk, d)) = slow_mkinitcpio {
+        Some(format!(
+            "{} spent {} — check /etc/mkinitcpio.conf (COMPRESSION=\"zstd\", COMPRESSION_OPTIONS=(-T0))",
+            hk.label,
+            fmt_dur_ms(d)
+        ))
+    } else {
+        slowest_built_src.map(|slow| {
+            let pkg_name = if slow.package_base.is_empty() {
+                slow.name.as_str()
+            } else {
+                slow.package_base.as_str()
+            };
+            format!(
+                "{} [{}] spent {} building from source — check `pacbolt aur --bin-alts` for prebuilt -bin faster updates",
+                pkg_name,
+                slow.kind,
+                fmt_dur_ms(slow.duration_ms)
+            )
+        })
+    };
+
+    RunInsights { bottleneck, tip }
+}
+
+/// Compact permanent Waterfall + Observability receipt printed into normal scrollback on TUI exit.
+pub fn render_receipt(s: &UiState, cols: usize) -> String {
+    if s.nodes.is_empty() {
+        return String::new();
+    }
+    let w = cols.min(108);
+    let total_ms = s.now_ms().max(1);
+    let dur_w = fmt_dur_ms(total_ms).chars().count().max(7);
+    let lbl_w = 28usize.min(w.saturating_sub(8 + dur_w));
+    let bar_w = if lbl_w == 28 {
+        w.saturating_sub(36 + dur_w)
+    } else {
+        w.saturating_sub(8 + lbl_w + dur_w)
+    };
+    let dim = "\x1b[38;5;244m";
+    let bold = "\x1b[1m";
+    let cyan = "\x1b[38;5;75m";
+    let yellow = "\x1b[38;5;221m";
+    let reset = "\x1b[0m";
+
+    let mut out = String::new();
+    let title_text = trunc_display(
+        &format!(
+            "{} waterfall (total {})",
+            sanitize_display_text(&s.title),
+            fmt_dur_ms(total_ms)
+        ),
+        w,
+    );
+    out.push_str(&format!("\n{bold}{title_text}{reset}\n"));
+
+    for n in &s.nodes {
+        if n.status == NodeStatus::Queued {
+            continue;
+        }
+        let dur_ms = n.elapsed_ms(total_ms);
         let (glyph, _, gcol) = status_glyph(n.status, 0);
         let st_ms = n.start_ms.unwrap_or(total_ms);
         let (sc, sp) = if bar_w > 0 {
@@ -1843,22 +2756,14 @@ pub fn render_receipt(s: &UiState, cols: usize) -> String {
         ));
     }
 
-    if let (Some((bn, _)), Some((hk, hd))) = (top_node, dominant_hook) {
-        if bn.id == "syu"
-            && syu_dur_ms > 0
-            && hd.saturating_mul(100) >= syu_dur_ms.saturating_mul(40)
-        {
-            top_node = Some((hk, hd));
-        }
-    }
+    let insights = compute_run_insights(s);
 
     // Actionable observability summary line (helps both user and developers)
     let mut parts: Vec<String> = Vec::new();
-    if let Some((bn, d)) = top_node {
-        let share = ((d as f64 / total_ms as f64) * 100.0).min(100.0);
+    if let Some(bn) = insights.bottleneck {
         parts.push(format!(
             "bottleneck {} {} ({:.0}%)",
-            bn.tag, bn.label, share
+            bn.tag, bn.label, bn.share_pct
         ));
     }
     if s.peak_speed_mbs > 0.0 {
@@ -1898,46 +2803,7 @@ pub fn render_receipt(s: &UiState, cols: usize) -> String {
             }
         }
     }
-    let slowest_built_src = s
-        .aur_packages
-        .iter()
-        .filter(|p| p.status == "built" && p.kind != "bin" && p.duration_ms >= 25_000)
-        .max_by_key(|p| p.duration_ms);
-    let mut tip_body: Option<String> = None;
-    if s.mirror_failovers >= 2 {
-        let all_custom =
-            !s.top_mirrors.is_empty() && s.top_mirrors.iter().all(|m| m.custom_repo.is_some());
-        tip_body = Some(if all_custom {
-            format!(
-                "{} mirror failovers observed — check custom repo server availability (reflector manages only /etc/pacman.d/mirrorlist)",
-                s.mirror_failovers
-            )
-        } else {
-            format!(
-                "{} mirror failovers observed — run `sudo pacbolt mirrors --apply` to refresh slow/flaky mirrors",
-                s.mirror_failovers
-            )
-        });
-    } else if let Some((hk, d)) = slow_mkinitcpio {
-        tip_body = Some(format!(
-            "{} spent {} — check /etc/mkinitcpio.conf (COMPRESSION=\"zstd\", COMPRESSION_OPTIONS=(-T0))",
-            hk.label,
-            fmt_dur_ms(d)
-        ));
-    } else if let Some(slow) = slowest_built_src {
-        let pkg_name = if slow.package_base.is_empty() {
-            slow.name.as_str()
-        } else {
-            slow.package_base.as_str()
-        };
-        tip_body = Some(format!(
-            "{} [{}] spent {} building from source — check `pacbolt aur --bin-alts` for prebuilt -bin faster updates",
-            pkg_name,
-            slow.kind,
-            fmt_dur_ms(slow.duration_ms)
-        ));
-    }
-    if let Some(tip) = tip_body {
+    if let Some(tip) = insights.tip {
         for (i, line) in wrap_text_lines(&tip, w.saturating_sub(prefix_w))
             .into_iter()
             .enumerate()
@@ -2480,5 +3346,682 @@ mod tests {
         let receipt = render_receipt(&s2, 96);
         assert!(receipt.contains("bottleneck [syu]"), "{}", receipt);
         assert!(!receipt.contains("bottleneck [aur:rev]"));
+    }
+
+    fn assert_rounded_borders_intact(buf: &ratatui::buffer::Buffer) {
+        let w = buf.area.width;
+        let h = buf.area.height;
+        assert!(w >= 2 && h >= 2);
+        // Header block corners
+        assert_eq!(buf[(0, 0)].symbol(), "╭", "header TL");
+        assert_eq!(buf[(w - 1, 0)].symbol(), "╮", "header TR");
+        assert_eq!(buf[(0, 2)].symbol(), "╰", "header BL");
+        assert_eq!(buf[(w - 1, 2)].symbol(), "╯", "header BR");
+        // Every bordered row (above footer) keeps outer borders intact
+        for y in 0..h.saturating_sub(1) {
+            let left = buf[(0, y)].symbol();
+            let right = buf[(w - 1, y)].symbol();
+            assert!(
+                matches!(left, "│" | "╭" | "╰"),
+                "corrupted left border at {}x{} y={}: {:?}",
+                w,
+                h,
+                y,
+                left
+            );
+            assert!(
+                matches!(right, "│" | "╮" | "╯"),
+                "corrupted right border at {}x{} y={}: {:?}",
+                w,
+                h,
+                y,
+                right
+            );
+        }
+        // Main split internal border stays intact
+        let rows: Vec<String> = (0..h).map(|y| buf_row(buf, y)).collect();
+        if let Some(top_row) = rows
+            .iter()
+            .position(|r| r.contains("COMPLETED NOM TREE") || r.contains("ACTIVE NOM TREE"))
+        {
+            let top_y = top_row as u16;
+            if let Some(left_border) = rows[top_row].chars().position(|c| c == '╮') {
+                let bx = left_border as u16;
+                assert_eq!(buf[(bx, top_y)].symbol(), "╮");
+                let bottom_y = (top_y..h)
+                    .find(|&y| buf[(bx, y)].symbol() == "╯")
+                    .expect("main split bottom border");
+                for y in (top_y + 1)..bottom_y {
+                    let sym = buf[(bx, y)].symbol();
+                    assert_eq!(
+                        sym, "│",
+                        "corrupted split border at {}x{} x={} y={}: {:?}",
+                        w, h, bx, y, sym
+                    );
+                }
+            }
+        }
+        // Footer fits width exactly
+        let footer = sanitize_display_text(&buf_row(buf, h - 1));
+        assert!(
+            disp_width(&footer) <= w as usize,
+            "footer overflow at {}: {} > {}",
+            w,
+            disp_width(&footer),
+            w
+        );
+    }
+
+    #[test]
+    fn completed_clock_freezes_elapsed_time() {
+        let mut s = UiState::new("pacbolt update");
+        s.finished_ms = Some(12_345);
+        assert_eq!(s.now_ms(), 12_345);
+        thread::sleep(Duration::from_millis(15));
+        assert_eq!(s.now_ms(), 12_345);
+        assert!(s.is_finished());
+
+        let cancel = Cancel::new();
+        let ui = UpdateUi::start_titled(&cancel, false, "pacbolt update");
+        ui.finish_with_outcome(FinishOutcome {
+            success: true,
+            up_to_date: true,
+            ..Default::default()
+        });
+        let frozen = ui.elapsed_ms();
+        thread::sleep(Duration::from_millis(15));
+        assert_eq!(ui.elapsed_ms(), frozen);
+        assert!(ui.state.lock().unwrap().finished_ms.is_some());
+
+        // Backwards-compatible finish() also freezes clock and infers outcome.
+        let ui2 = UpdateUi::start_titled(&cancel, false, "pacbolt aur");
+        ui2.finish();
+        let frozen2 = ui2.elapsed_ms();
+        thread::sleep(Duration::from_millis(15));
+        assert_eq!(ui2.elapsed_ms(), frozen2);
+        assert_eq!(
+            ui2.state
+                .lock()
+                .unwrap()
+                .finish_outcome
+                .as_ref()
+                .map(|o| o.kind()),
+            Some(FinishKind::UpToDate)
+        );
+    }
+
+    #[test]
+    fn key_handler_running_vs_completed_state_machine() {
+        let mut s = UiState::new("pacbolt update");
+        s.nodes = vec![
+            test_node(
+                "a",
+                "[sync]",
+                "sync",
+                NodeStatus::Done,
+                Some(0),
+                Some(1_000),
+            ),
+            test_node(
+                "b",
+                "[fetch]",
+                "fetch",
+                NodeStatus::Running,
+                Some(1_000),
+                None,
+            ),
+            test_node("c", "[syu]", "syu", NodeStatus::Queued, None, None),
+        ];
+
+        // Running mode: Enter toggles log peek; j/k/l/m/Tab mutate state; Esc ignored; q/Ctrl-C cancel.
+        assert!(!s.show_logs);
+        assert_eq!(
+            handle_key_event(&mut s, KeyCode::Enter, KeyModifiers::NONE),
+            KeyAction::Redraw
+        );
+        assert!(s.show_logs);
+        assert_eq!(
+            handle_key_event(&mut s, KeyCode::Char('l'), KeyModifiers::NONE),
+            KeyAction::Redraw
+        );
+        assert!(!s.show_logs);
+        assert_eq!(
+            handle_key_event(&mut s, KeyCode::Char('j'), KeyModifiers::NONE),
+            KeyAction::Redraw
+        );
+        assert_eq!(s.selected, 1);
+        assert_eq!(
+            handle_key_event(&mut s, KeyCode::Down, KeyModifiers::NONE),
+            KeyAction::Redraw
+        );
+        assert_eq!(s.selected, 2);
+        assert_eq!(
+            handle_key_event(&mut s, KeyCode::Down, KeyModifiers::NONE),
+            KeyAction::None
+        );
+        assert_eq!(
+            handle_key_event(&mut s, KeyCode::Char('k'), KeyModifiers::NONE),
+            KeyAction::Redraw
+        );
+        assert_eq!(s.selected, 1);
+        assert_eq!(
+            handle_key_event(&mut s, KeyCode::Up, KeyModifiers::NONE),
+            KeyAction::Redraw
+        );
+        assert_eq!(s.selected, 0);
+        assert_eq!(
+            handle_key_event(&mut s, KeyCode::Char('m'), KeyModifiers::NONE),
+            KeyAction::Redraw
+        );
+        assert!(!s.show_metrics);
+        assert_eq!(
+            handle_key_event(&mut s, KeyCode::Tab, KeyModifiers::NONE),
+            KeyAction::Redraw
+        );
+        assert!(!s.show_done);
+        assert_eq!(
+            handle_key_event(&mut s, KeyCode::Esc, KeyModifiers::NONE),
+            KeyAction::None
+        );
+        assert_eq!(
+            handle_key_event(&mut s, KeyCode::Char('q'), KeyModifiers::NONE),
+            KeyAction::CancelRun
+        );
+        assert_eq!(
+            handle_key_event(&mut s, KeyCode::Char('c'), KeyModifiers::CONTROL),
+            KeyAction::CancelRun
+        );
+        assert_eq!(
+            handle_key_event(&mut s, KeyCode::Char('C'), KeyModifiers::CONTROL),
+            KeyAction::CancelRun
+        );
+
+        // Completed mode: inspection keys keep holding; Enter/q/Esc/Ctrl-C exit without toggling logs.
+        s.show_done = true;
+        s.show_logs = false;
+        s.selected = 0;
+        s.finished_ms = Some(5_000);
+        s.finish_outcome = Some(FinishOutcome {
+            success: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            handle_key_event(&mut s, KeyCode::Char('j'), KeyModifiers::NONE),
+            KeyAction::Redraw
+        );
+        assert_eq!(s.selected, 1);
+        assert_eq!(
+            handle_key_event(&mut s, KeyCode::Char('k'), KeyModifiers::NONE),
+            KeyAction::Redraw
+        );
+        assert_eq!(s.selected, 0);
+        assert_eq!(
+            handle_key_event(&mut s, KeyCode::Char('l'), KeyModifiers::NONE),
+            KeyAction::Redraw
+        );
+        assert!(s.show_logs);
+        assert_eq!(
+            handle_key_event(&mut s, KeyCode::Char('m'), KeyModifiers::NONE),
+            KeyAction::Redraw
+        );
+        assert!(s.show_metrics);
+        assert_eq!(
+            handle_key_event(&mut s, KeyCode::Tab, KeyModifiers::NONE),
+            KeyAction::Redraw
+        );
+        assert!(!s.show_done);
+        assert_eq!(
+            handle_key_event(&mut s, KeyCode::Char('x'), KeyModifiers::NONE),
+            KeyAction::None
+        );
+
+        let logs_before = s.show_logs;
+        assert_eq!(
+            handle_key_event(&mut s, KeyCode::Enter, KeyModifiers::NONE),
+            KeyAction::ExitConfirm
+        );
+        assert_eq!(s.show_logs, logs_before);
+        assert_eq!(
+            handle_key_event(&mut s, KeyCode::Char('q'), KeyModifiers::NONE),
+            KeyAction::ExitConfirm
+        );
+        assert_eq!(
+            handle_key_event(&mut s, KeyCode::Esc, KeyModifiers::NONE),
+            KeyAction::ExitConfirm
+        );
+        assert_eq!(
+            handle_key_event(&mut s, KeyCode::Char('c'), KeyModifiers::CONTROL),
+            KeyAction::ExitConfirm
+        );
+        assert_eq!(
+            handle_key_event(&mut s, KeyCode::Char('C'), KeyModifiers::CONTROL),
+            KeyAction::ExitConfirm
+        );
+    }
+
+    #[test]
+    fn hold_on_finish_bypass_rules() {
+        assert!(should_hold_on_finish(true, false, None));
+        assert!(should_hold_on_finish(true, false, Some("0")));
+        assert!(should_hold_on_finish(true, false, Some("false")));
+        assert!(should_hold_on_finish(true, false, Some("")));
+
+        assert!(!should_hold_on_finish(false, false, None));
+        assert!(!should_hold_on_finish(true, true, None));
+        assert!(!should_hold_on_finish(true, false, Some("1")));
+        assert!(!should_hold_on_finish(true, false, Some(" 1 ")));
+        assert!(!should_hold_on_finish(true, false, Some("true")));
+        assert!(!should_hold_on_finish(true, false, Some("TRUE")));
+        assert!(!should_hold_on_finish(true, false, Some("True")));
+    }
+
+    #[test]
+    fn shared_insights_match_between_results_summary_and_receipt() {
+        let base_state = |title: &str| {
+            let mut s = UiState::new(title);
+            s.finished_ms = Some(40_000);
+            s.done_pkgs = 10;
+            s.total_pkgs = 10;
+            s.cached_pkgs = 2;
+            s.peak_speed_mbs = 24.5;
+            s.peak_rss_kib = 32 * 1024;
+            s.finish_outcome = Some(FinishOutcome {
+                success: true,
+                official_downloaded: 8,
+                official_cached: 2,
+                pacman_pkg_ops: 10,
+                pacman_txn_ms: 8_000,
+                ..Default::default()
+            });
+            s
+        };
+
+        // Case 1: mirror failovers tip
+        let mut s1 = base_state("pacbolt update");
+        s1.mirror_failovers = 3;
+        s1.nodes = vec![test_node(
+            "fetch",
+            "[fetch]",
+            "multi-mirror x12",
+            NodeStatus::Done,
+            Some(0),
+            Some(25_000),
+        )];
+        let ins1 = compute_run_insights(&s1);
+        let tip1 = ins1.tip.as_deref().expect("mirror tip");
+        let rec1 = sanitize_display_text(&render_receipt(&s1, 108));
+        let tui1 = buf_text(&render_buf(&s1, 145, 34));
+        assert!(rec1.contains("sudo pacbolt mirrors --apply"), "{}", rec1);
+        assert!(tui1.contains("sudo pacbolt mirrors --apply"), "{}", tui1);
+        assert!(tip1.contains("3 mirror failovers"));
+
+        // Case 2: slow mkinitcpio hook dominates syu and sets hook tip
+        let mut s2 = base_state("pacbolt update");
+        s2.nodes = vec![
+            test_node(
+                "syu",
+                "[syu]",
+                "sudo pacman -Syu",
+                NodeStatus::Done,
+                Some(0),
+                Some(30_000),
+            ),
+            TaskNode {
+                id: "hook:0:mkinitcpio".to_string(),
+                tag: "[hook]".to_string(),
+                label: "90-mkinitcpio-install.hook".to_string(),
+                detail: "post hook".to_string(),
+                status: NodeStatus::Done,
+                accent: Accent::Amber,
+                start_ms: Some(10_000),
+                end_ms: Some(25_000),
+                logs: Vec::new(),
+                parent_id: Some("syu".to_string()),
+            },
+        ];
+        let ins2 = compute_run_insights(&s2);
+        assert_eq!(ins2.bottleneck.as_ref().unwrap().tag, "[hook]");
+        let rec2 = sanitize_display_text(&render_receipt(&s2, 108));
+        let tui2 = buf_text(&render_buf(&s2, 145, 34));
+        assert!(rec2.contains("90-mkinitcpio-install.hook"), "{}", rec2);
+        assert!(tui2.contains("90-mkinitcpio-install.hook"), "{}", tui2);
+        assert!(rec2.contains("/etc/mkinitcpio.conf"), "{}", rec2);
+        assert!(tui2.contains("/etc/mkinitcpio.conf"), "{}", tui2);
+
+        // Case 3: slow AUR source build triggers --bin-alts tip
+        let mut s3 = base_state("pacbolt aur");
+        s3.nodes = vec![test_node(
+            "aur-pkg:heavy",
+            "[L1:aur]",
+            "heavy [src]",
+            NodeStatus::Done,
+            Some(0),
+            Some(32_000),
+        )];
+        s3.aur_packages = vec![AurPkgMetric {
+            name: "heavy".to_string(),
+            package_base: "heavy".to_string(),
+            kind: "src".to_string(),
+            status: "built".to_string(),
+            duration_ms: 32_000,
+            ..Default::default()
+        }];
+        let rec3 = sanitize_display_text(&render_receipt(&s3, 108));
+        let tui3 = buf_text(&render_buf(&s3, 145, 34));
+        assert!(rec3.contains("--bin-alts"), "{}", rec3);
+        assert!(tui3.contains("--bin-alts"), "{}", tui3);
+    }
+
+    #[test]
+    fn completed_success_renders_cleanly_at_60_80_100_145_cols_and_short() {
+        let mut s = UiState::new("pacbolt update");
+        s.finished_ms = Some(18_400);
+        s.done_pkgs = 14;
+        s.total_pkgs = 14;
+        s.cached_pkgs = 3;
+        s.bytes_done = 142 * 1024 * 1024;
+        s.bytes_total = 142 * 1024 * 1024;
+        s.peak_speed_mbs = 28.4;
+        s.mirror_failovers = 2;
+        s.peak_rss_kib = 24 * 1024;
+        s.rss_kib = 22 * 1024;
+        s.load_1m = 1.42;
+        s.cpu_cores = 8;
+        s.aur_outdated = 2;
+        s.aur_built = 1;
+        s.aur_cached = 1;
+        s.aur_failed = 0;
+        s.aur_layer_cur = 1;
+        s.aur_layer_total = 1;
+        s.ledger_note =
+            "telemetry recorded (/home/user/.local/share/pacbolt/metrics.jsonl) · inspect with `pacbolt metrics`"
+                .to_string();
+        s.nodes = vec![
+            TaskNode {
+                id: "sync".to_string(),
+                tag: "[sync]".to_string(),
+                label: "isolated DB sync".to_string(),
+                detail: "3 repo(s) synced cleanly".to_string(),
+                status: NodeStatus::Done,
+                accent: Accent::Cyan,
+                start_ms: Some(0),
+                end_ms: Some(1_100),
+                logs: vec!["synced core, extra, multilib".to_string()],
+                parent_id: None,
+            },
+            TaskNode {
+                id: "fetch".to_string(),
+                tag: "[fetch]".to_string(),
+                label: "multi-mirror ×12".to_string(),
+                detail: "11 dl · 3 cached · 142.0 MiB".to_string(),
+                status: NodeStatus::Done,
+                accent: Accent::Green,
+                start_ms: Some(1_100),
+                end_ms: Some(7_200),
+                logs: vec!["Done in 6.1s: 11 downloaded, 3 cached".to_string()],
+                parent_id: None,
+            },
+            TaskNode {
+                id: "syu".to_string(),
+                tag: "[syu]".to_string(),
+                label: "sudo pacman -Syu".to_string(),
+                detail: "14 pkg(s) · 3 hook(s)".to_string(),
+                status: NodeStatus::Done,
+                accent: Accent::Orange,
+                start_ms: Some(7_200),
+                end_ms: Some(14_600),
+                logs: vec!["atomic install complete".to_string()],
+                parent_id: None,
+            },
+            TaskNode {
+                id: "aur-pkg:paru-bin".to_string(),
+                tag: "[L1:aur]".to_string(),
+                label: "paru-bin 2.0→2.1".to_string(),
+                detail: "installed".to_string(),
+                status: NodeStatus::Done,
+                accent: Accent::Magenta,
+                start_ms: Some(14_600),
+                end_ms: Some(18_400),
+                logs: vec!["built and installed".to_string()],
+                parent_id: None,
+            },
+        ];
+        s.selected = 2;
+        s.finish_outcome = Some(FinishOutcome {
+            success: true,
+            official_downloaded: 11,
+            official_cached: 3,
+            bytes_downloaded: 142 * 1024 * 1024,
+            mirror_failovers: 2,
+            pacman_pkg_ops: 14,
+            pacman_txn_ms: 5_200,
+            aur_foreign: 12,
+            aur_outdated: 2,
+            aur_built: 1,
+            aur_cached: 1,
+            ..Default::default()
+        });
+
+        for &(w, h) in &[(60, 28), (80, 24), (80, 30), (100, 30), (145, 36)] {
+            let buf = render_buf(&s, w, h);
+            assert_rounded_borders_intact(&buf);
+            let text = buf_text(&buf);
+            assert!(
+                text.contains("✓ COMPLETE"),
+                "{}x{} missing badge:\n{}",
+                w,
+                h,
+                text
+            );
+            assert!(
+                text.contains("RESULTS SUMMARY"),
+                "{}x{} missing summary:\n{}",
+                w,
+                h,
+                text
+            );
+            assert!(
+                text.contains("AUR:"),
+                "{}x{} missing AUR totals:\n{}",
+                w,
+                h,
+                text
+            );
+            assert!(
+                text.contains("[Enter/q/Esc] exit"),
+                "{}x{} missing exit prompt:\n{}",
+                w,
+                h,
+                text
+            );
+            if w >= 80 && h >= 28 {
+                assert!(
+                    text.contains("peak 28.4 MiB/s"),
+                    "{}x{} missing throughput:\n{}",
+                    w,
+                    h,
+                    text
+                );
+                assert!(
+                    text.contains("bottleneck"),
+                    "{}x{} missing bottleneck:\n{}",
+                    w,
+                    h,
+                    text
+                );
+                assert!(text.contains("tip:"), "{}x{} missing tip:\n{}", w, h, text);
+                assert!(text.contains("RSS"), "{}x{} missing RSS:\n{}", w, h, text);
+                assert!(
+                    text.contains("pacbolt metrics"),
+                    "{}x{} missing ledger note:\n{}",
+                    w,
+                    h,
+                    text
+                );
+            }
+            if w == 100 && h == 30 && std::env::var_os("PACBOLT_PRINT_PREVIEW").is_some() {
+                println!("=== PREVIEW 100x30 ===\n{}=== END PREVIEW ===", text);
+            }
+        }
+
+        // Ultra-short terminal still renders intact borders and exit prompt.
+        let short_buf = render_buf(&s, 80, 16);
+        assert_rounded_borders_intact(&short_buf);
+        let short_text = buf_text(&short_buf);
+        assert!(short_text.contains("✓ COMPLETE"), "{}", short_text);
+        assert!(short_text.contains("RESULTS SUMMARY"), "{}", short_text);
+        assert!(short_text.contains("[Enter/q/Esc] exit"), "{}", short_text);
+    }
+
+    #[test]
+    fn completed_up_to_date_renders_cleanly_at_60_80_100_145_cols() {
+        let mut s = UiState::new("pacbolt update");
+        s.finished_ms = Some(1_800);
+        s.peak_rss_kib = 14 * 1024;
+        s.nodes = vec![
+            test_node(
+                "sync",
+                "[sync]",
+                "isolated DB sync",
+                NodeStatus::Done,
+                Some(0),
+                Some(900),
+            ),
+            test_node(
+                "plan",
+                "[plan]",
+                "upgrade plan",
+                NodeStatus::Done,
+                Some(900),
+                Some(1_400),
+            ),
+            test_node(
+                "aur-check",
+                "[aur:rpc]",
+                "AUR RPC v5 + clone",
+                NodeStatus::Done,
+                Some(0),
+                Some(1_800),
+            ),
+        ];
+        s.finish_outcome = Some(FinishOutcome {
+            success: true,
+            up_to_date: true,
+            aur_foreign: 18,
+            ..Default::default()
+        });
+
+        for &(w, h) in &[(60, 26), (80, 24), (100, 28), (145, 34)] {
+            let buf = render_buf(&s, w, h);
+            assert_rounded_borders_intact(&buf);
+            let text = buf_text(&buf);
+            assert!(
+                text.contains("✓ UP TO DATE"),
+                "{}x{} missing badge:\n{}",
+                w,
+                h,
+                text
+            );
+            assert!(
+                text.contains("Up to date") || text.contains("up to date"),
+                "{}x{} missing up-to-date text:\n{}",
+                w,
+                h,
+                text
+            );
+            assert!(
+                text.contains("[Enter/q/Esc] exit"),
+                "{}x{} missing exit footer:\n{}",
+                w,
+                h,
+                text
+            );
+        }
+    }
+
+    #[test]
+    fn completed_failure_renders_cleanly_and_sanitizes_error_at_60_80_100_145_cols() {
+        let mut s = UiState::new("pacbolt update");
+        s.finished_ms = Some(9_200);
+        s.peak_rss_kib = 19 * 1024;
+        s.aur_outdated = 2;
+        s.aur_built = 1;
+        s.aur_failed = 1;
+        s.show_logs = true;
+        s.selected = 1;
+        s.nodes = vec![
+            test_node(
+                "sync",
+                "[sync]",
+                "isolated DB sync",
+                NodeStatus::Done,
+                Some(0),
+                Some(1_000),
+            ),
+            TaskNode {
+                id: "aur-pkg:broken".to_string(),
+                tag: "[L1:aur]".to_string(),
+                label: "broken-pkg 1.0→1.1".to_string(),
+                detail: "makepkg failed".to_string(),
+                status: NodeStatus::Failed,
+                accent: Accent::Red,
+                start_ms: Some(1_000),
+                end_ms: Some(9_200),
+                logs: vec!["ERROR: A failure occurred in build().".to_string()],
+                parent_id: None,
+            },
+        ];
+        s.finish_outcome = Some(FinishOutcome {
+            success: false,
+            error: "\x1b[31m1 AUR package(s) failed\x1b[0m\x07".to_string(),
+            aur_foreign: 10,
+            aur_outdated: 2,
+            aur_built: 1,
+            aur_failed: 1,
+            ..Default::default()
+        });
+
+        for &(w, h) in &[(60, 28), (80, 24), (100, 30), (145, 36)] {
+            let buf = render_buf(&s, w, h);
+            assert_rounded_borders_intact(&buf);
+            let text = buf_text(&buf);
+            assert!(
+                text.contains("✗ FAILED"),
+                "{}x{} missing badge:\n{}",
+                w,
+                h,
+                text
+            );
+            assert!(
+                text.contains("error:"),
+                "{}x{} missing error label:\n{}",
+                w,
+                h,
+                text
+            );
+            assert!(
+                text.contains("1 AUR package(s) failed"),
+                "{}x{} missing error message:\n{}",
+                w,
+                h,
+                text
+            );
+            assert!(!text.contains('\x1b'), "{}x{} leaked ANSI escape", w, h);
+            assert!(!text.contains('\x07'), "{}x{} leaked BEL control", w, h);
+            assert!(
+                text.contains("LOG PEEK"),
+                "{}x{} missing log peek:\n{}",
+                w,
+                h,
+                text
+            );
+            assert!(
+                text.contains("[Enter/q/Esc] exit"),
+                "{}x{} missing exit footer:\n{}",
+                w,
+                h,
+                text
+            );
+        }
     }
 }

@@ -635,10 +635,51 @@ fn cmd_aur(cancel: &Cancel, args: &[String]) -> Result<(), String> {
         }
     }
 
-    if let Ok(res) = &run_res {
+    let (
+        aur_foreign,
+        aur_outdated,
+        aur_built,
+        aur_cached,
+        aur_failed,
+        pacman_pkg_ops,
+        pacman_txn_ms,
+    ) = if let Ok(res) = &run_res {
         ui.set_aur_pkg_metrics(res.pkg_metrics.clone());
-    }
-    ui.finish();
+        (
+            res.foreign_count,
+            res.outdated.len(),
+            res.pkg_metrics
+                .iter()
+                .filter(|m| m.status == "built")
+                .count(),
+            res.cached_count,
+            res.failed.len(),
+            res.pacman_pkg_ops,
+            res.pacman_txn_ms,
+        )
+    } else {
+        (0, 0, 0, 0, 0, 0, 0)
+    };
+    let up_to_date = final_res.is_ok()
+        && aur_outdated == 0
+        && aur_built == 0
+        && aur_cached == 0
+        && aur_failed == 0
+        && pacman_pkg_ops == 0;
+    ui.finish_with_outcome(tui::FinishOutcome {
+        success: final_res.is_ok(),
+        up_to_date,
+        error: final_res.as_ref().err().cloned().unwrap_or_default(),
+        pacman_pkg_ops,
+        pacman_txn_ms,
+        aur_foreign,
+        aur_outdated,
+        aur_built,
+        aur_cached,
+        aur_failed,
+        no_install,
+        ..Default::default()
+    });
     final_res
 }
 
