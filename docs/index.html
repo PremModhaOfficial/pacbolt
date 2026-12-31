@@ -3,756 +3,1391 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>pacbolt — Fast, Safe Arch Linux Updates (pacman + AUR)</title>
-<meta name="description" content="A single native CLI that diagnoses pacman & AUR bottlenecks, benchmarks geo-diverse mirrors (9× faster), prefetches packages in parallel across multiple mirrors, builds AUR layers concurrently, and hands off to atomic pacman -Syu." />
-<meta property="og:title" content="pacbolt — Fast, Safe Arch Linux Updates (pacman + AUR)" />
-<meta property="og:description" content="9× faster mirrors (0.61 → 5.46 MiB/s), multi-mirror parallel prefetch, layered AUR builds, zero partial upgrades — raced across Go, Blood, and Rust on real Arch Linux." />
-<meta property="og:image" content="https://premmodhaofficial.github.io/pacbolt/assets/hero-banner.jpg" />
-<meta property="og:type" content="article" />
+<title>pacbolt: A faster, better way to update Arch Linux</title>
+<meta name="description" content="A fast, safe Arch Linux updater built in Rust. Races mirrors in parallel, builds AUR updates across all cores, shows a live Gantt timeline, and hands off to real sudo pacman -Syu." />
+<meta property="og:title" content="pacbolt: A faster, better way to update Arch Linux" />
+<meta property="og:description" content="Parallel mirror downloads (0.61 to 5.46 MiB/s on our Arch host), parallel AUR builds, live Ratatui Gantt timeline, and real sudo pacman -Syu handoff." />
+<meta property="og:image" content="https://premmodhaofficial.github.io/pacbolt/assets/tui-demo-frame.png" />
+<meta property="og:type" content="website" />
 <meta name="twitter:card" content="summary_large_image" />
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet" />
 <style>
   :root {
-    --background: #090d16;
-    --foreground: #f8fafc;
-    --muted: #1e293b;
-    --muted-foreground: #94a3b8;
-    --card: #111827;
-    --card-foreground: #f8fafc;
-    --secondary: #1e293b;
-    --secondary-foreground: #cbd5e1;
-    --border: #263245;
-    --primary: #38bdf8;
-    --primary-foreground: #090d16;
-    --accent: #38bdf8;
-    --accent-surface: rgba(56, 189, 248, 0.14);
-    --accent-foreground: #7dd3fc;
-    --destructive: #f87171;
-    --warning: #fbbf24;
-    --success: #34d399;
-    --info: #60a5fa;
-    --code-background: #060a12;
-    --chart-1: #fb923c;
-    --chart-2: #c084fc;
-    --chart-3: #60a5fa;
-    --chart-4: #64748b;
-    --radius: 10px;
+    --bg: #07090e;
+    --bg-elevated: #0d111a;
+    --bg-card: #101622;
+    --bg-code: #080c14;
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.14);
+    --text: #f1f5f9;
+    --text-muted: #94a3b8;
+    --text-subtle: #64748b;
+    --cyan: #38bdf8;
+    --cyan-soft: rgba(56, 189, 248, 0.12);
+    --amber: #fb923c;
+    --amber-soft: rgba(251, 146, 60, 0.14);
+    --violet: #c084fc;
+    --green: #34d399;
+    --green-soft: rgba(52, 211, 153, 0.12);
+    --red: #f87171;
+    --red-soft: rgba(248, 113, 113, 0.1);
+    --yellow: #fbbf24;
+    --radius-sm: 8px;
+    --radius-md: 12px;
+    --radius-lg: 18px;
+    --font-display: "Space Grotesk", "Inter", system-ui, -apple-system, sans-serif;
     --font-sans: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   }
 
   *, *::before, *::after { box-sizing: border-box; }
-  html, body {
+  html { scroll-behavior: smooth; }
+  body {
     margin: 0;
-    padding: 0;
-    background: var(--background);
-    color: var(--foreground);
+    background: var(--bg);
+    color: var(--text);
     font-family: var(--font-sans);
-    line-height: 1.65;
+    line-height: 1.6;
     -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
   }
 
-  .page {
-    width: 100%;
-    max-width: 820px;
+  /* Subtle atmospheric stage glow */
+  .bg-glow {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: -1;
+    background:
+      radial-gradient(60% 42% at 50% -6%, rgba(56, 189, 248, 0.11), transparent 70%),
+      radial-gradient(40% 30% at 85% 18%, rgba(251, 146, 60, 0.06), transparent 70%);
+  }
+
+  /* Sticky glass nav */
+  .nav-wrap {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    background: rgba(7, 9, 14, 0.78);
+    border-bottom: 1px solid var(--border);
+  }
+  .nav {
+    max-width: 1080px;
     margin: 0 auto;
-    padding: 36px 20px 72px;
-    display: flex;
-    flex-direction: column;
-    gap: 32px;
-  }
-
-  .top-nav {
+    padding: 14px 24px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding-bottom: 16px;
-    border-bottom: 1px solid var(--border);
+    gap: 16px;
   }
   .brand {
-    font-weight: 800;
-    font-size: 16px;
-    letter-spacing: -0.02em;
-    color: var(--foreground);
-    text-decoration: none;
     display: inline-flex;
     align-items: center;
-    gap: 8px;
+    gap: 10px;
+    text-decoration: none;
+    color: var(--text);
+    font-family: var(--font-display);
+    font-weight: 700;
+    font-size: 18px;
+    letter-spacing: -0.02em;
+  }
+  .brand-mark {
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: linear-gradient(135deg, var(--cyan), #0284c7);
+    color: #04101d;
+    font-family: var(--font-mono);
+    font-size: 14px;
+    font-weight: 800;
   }
   .nav-links {
     display: flex;
     align-items: center;
-    gap: 14px;
-    font-size: 13px;
+    gap: 22px;
+    font-size: 13.5px;
   }
   .nav-links a {
-    color: var(--muted-foreground);
+    color: var(--text-muted);
     text-decoration: none;
-    font-weight: 600;
+    font-weight: 500;
+    transition: color 0.15s ease;
   }
-  .nav-links a:hover { color: var(--foreground); }
-  .nav-cta {
-    padding: 6px 12px;
-    border-radius: 7px;
-    background: var(--primary);
-    color: var(--primary-foreground) !important;
+  .nav-links a:hover { color: var(--text); }
+  .nav-gh {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 7px 14px;
+    border-radius: 999px;
+    border: 1px solid var(--border-strong);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text) !important;
+    font-weight: 600 !important;
+    font-size: 13px;
+    transition: background 0.15s ease, border-color 0.15s ease;
+  }
+  .nav-gh:hover {
+    background: rgba(255, 255, 255, 0.09);
+    border-color: rgba(255, 255, 255, 0.24);
+  }
+  @media (max-width: 720px) {
+    .nav-links a:not(.nav-gh) { display: none; }
   }
 
-  .hero-img {
-    width: 100%;
-    border-radius: 14px;
+  /* Main layout */
+  .container {
+    max-width: 1080px;
+    margin: 0 auto;
+    padding: 0 24px;
+  }
+
+  /* Hero */
+  .hero {
+    padding: 68px 0 40px;
+    text-align: center;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+  .eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 13px;
+    border-radius: 999px;
+    border: 1px solid var(--border-strong);
+    background: rgba(255, 255, 255, 0.03);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--text-muted);
+    margin-bottom: 22px;
+  }
+  .eyebrow-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--green);
+    box-shadow: 0 0 10px var(--green);
+  }
+  h1 {
+    margin: 0;
+    max-width: 780px;
+    font-family: var(--font-display);
+    font-size: clamp(36px, 5.6vw, 60px);
+    line-height: 1.06;
+    font-weight: 700;
+    letter-spacing: -0.035em;
+    background: linear-gradient(180deg, #ffffff 35%, #cbd5e1 100%);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+  }
+  .hero-sub {
+    margin: 20px auto 0;
+    max-width: 640px;
+    font-size: 17.5px;
+    line-height: 1.6;
+    color: var(--text-muted);
+  }
+  .hero-sub code {
+    font-family: var(--font-mono);
+    font-size: 15px;
+    color: var(--text);
+    background: rgba(255, 255, 255, 0.06);
+    padding: 2px 7px;
+    border-radius: 6px;
     border: 1px solid var(--border);
-    display: block;
-    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+    white-space: nowrap;
   }
-
-  .meta-row {
+  .hero-actions {
+    margin-top: 28px;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 8px;
-    font-size: 12px;
-    color: var(--muted-foreground);
-    letter-spacing: 0.02em;
-  }
-  .pill {
-    display: inline-flex;
-    align-items: center;
-    padding: 2px 9px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
-    background: var(--accent-surface);
-    color: var(--accent-foreground);
-    border: 1px solid var(--border);
-  }
-  .pill-success {
-    background: rgba(52, 211, 153, 0.14);
-    color: var(--success);
-    border-color: rgba(52, 211, 153, 0.32);
-  }
-  .dot { opacity: 0.45; }
-
-  h1.title {
-    margin: 12px 0 10px;
-    font-size: 34px;
-    line-height: 1.15;
-    font-weight: 800;
-    letter-spacing: -0.03em;
-  }
-  @media (max-width: 600px) { h1.title { font-size: 26px; } }
-  .deck {
-    margin: 0;
-    font-size: 16px;
-    color: var(--muted-foreground);
-  }
-
-  .kpi-grid {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    justify-content: center;
     gap: 12px;
   }
-  @media (max-width: 620px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-  .kpi {
-    background: var(--card);
+  .btn-primary {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 11px 22px;
+    border-radius: 10px;
+    background: var(--text);
+    color: #06090f;
+    text-decoration: none;
+    font-weight: 600;
+    font-size: 14.5px;
+    transition: transform 0.15s ease, opacity 0.15s ease;
+  }
+  .btn-primary:hover { opacity: 0.92; transform: translateY(-1px); }
+  .btn-secondary {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 11px 20px;
+    border-radius: 10px;
+    border: 1px solid var(--border-strong);
+    background: rgba(255, 255, 255, 0.03);
+    color: var(--text);
+    text-decoration: none;
+    font-weight: 600;
+    font-size: 14.5px;
+    transition: background 0.15s ease, border-color 0.15s ease;
+  }
+  .btn-secondary:hover {
+    background: rgba(255, 255, 255, 0.07);
+    border-color: rgba(255, 255, 255, 0.22);
+  }
+
+  /* Live TUI showcase stage */
+  .stage-wrap {
+    width: 100%;
+    margin-top: 44px;
+    position: relative;
+  }
+  .stage-wrap::before {
+    content: "";
+    position: absolute;
+    inset: -18px 8% auto;
+    height: 120px;
+    background: radial-gradient(ellipse at center, rgba(56, 189, 248, 0.18), transparent 72%);
+    filter: blur(24px);
+    z-index: -1;
+    pointer-events: none;
+  }
+  .window-frame {
+    background: #090d15;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-lg);
+    overflow: hidden;
+    box-shadow:
+      0 32px 90px rgba(0, 0, 0, 0.65),
+      inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  }
+  .window-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 11px 16px;
+    background: rgba(255, 255, 255, 0.025);
+    border-bottom: 1px solid var(--border);
+    gap: 12px;
+  }
+  .window-dots {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .window-dots span {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: rgba(255, 255, 255, 0.16);
+  }
+  .window-title {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+  .media-switch {
+    display: inline-flex;
+    background: rgba(255, 255, 255, 0.04);
     border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 16px;
+    border-radius: 7px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .media-btn {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 4px 10px;
+    border-radius: 5px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: all 0.15s ease;
+  }
+  @media (max-width: 600px) {
+    .window-bar { padding: 10px 12px; }
+    .window-title { display: none; }
+    .media-btn { padding: 4px 8px; font-size: 11px; }
+    .eyebrow { font-size: 11px; padding: 4px 11px; }
+  }
+  .media-btn.active {
+    background: rgba(255, 255, 255, 0.12);
+    color: var(--text);
+  }
+  .stage-video {
+    width: 100%;
+    display: block;
+    background: #05070b;
+    aspect-ratio: 16 / 9;
+    object-fit: cover;
+  }
+  .stage-caption {
+    padding: 11px 16px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--text-subtle);
+    border-top: 1px solid var(--border);
+    text-align: left;
+  }
+
+  /* Proof bar */
+  .proof-bar {
+    margin: 36px 0 0;
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--bg-elevated);
+    overflow: hidden;
+  }
+  @media (max-width: 740px) {
+    .proof-bar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  .proof-cell {
+    padding: 22px 20px;
+    border-right: 1px solid var(--border);
     display: flex;
     flex-direction: column;
     gap: 4px;
   }
-  .kpi-val {
+  .proof-cell:last-child { border-right: none; }
+  @media (max-width: 740px) {
+    .proof-cell:nth-child(2n) { border-right: none; }
+    .proof-cell:nth-child(-n+2) { border-bottom: 1px solid var(--border); }
+  }
+  @media (max-width: 560px) {
+    .proof-cell { padding: 16px 14px; }
+    .proof-num { font-size: 20px; }
+  }
+  .proof-num {
+    font-family: var(--font-display);
     font-size: 24px;
-    font-weight: 800;
-    letter-spacing: -0.02em;
-    line-height: 1.15;
+    font-weight: 700;
+    letter-spacing: -0.025em;
     font-variant-numeric: tabular-nums;
   }
-  .kpi-val.c1 { color: var(--chart-1); }
-  .kpi-val.c2 { color: var(--chart-2); }
-  .kpi-val.c3 { color: var(--success); }
-  .kpi-val.c4 { color: var(--primary); }
-  .kpi-label { font-size: 12.5px; font-weight: 700; }
-  .kpi-sub { font-size: 11.5px; color: var(--muted-foreground); font-family: var(--font-mono); }
+  .proof-num.cyan { color: var(--cyan); }
+  .proof-num.amber { color: var(--amber); }
+  .proof-num.green { color: var(--green); }
+  .proof-label {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .proof-note {
+    font-size: 12px;
+    color: var(--text-subtle);
+    font-family: var(--font-mono);
+  }
 
-  .video-card {
-    background: var(--card);
+  /* Sections */
+  section.block {
+    padding: 76px 0;
+    border-top: 1px solid var(--border);
+  }
+  .section-head {
+    max-width: 680px;
+    margin-bottom: 34px;
+  }
+  .section-label {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--cyan);
+    margin: 0 0 10px;
+  }
+  h2 {
+    margin: 0;
+    font-family: var(--font-display);
+    font-size: clamp(26px, 3.6vw, 36px);
+    line-height: 1.15;
+    font-weight: 700;
+    letter-spacing: -0.03em;
+  }
+  .section-lead {
+    margin: 12px 0 0;
+    font-size: 15.5px;
+    color: var(--text-muted);
+    line-height: 1.65;
+  }
+
+  /* Before vs After */
+  .compare-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 18px;
+  }
+  @media (max-width: 720px) {
+    .compare-grid { grid-template-columns: 1fr; }
+  }
+  .compare-card {
+    background: var(--bg-card);
     border: 1px solid var(--border);
-    border-radius: 14px;
-    padding: 16px;
+    border-radius: var(--radius-md);
+    padding: 26px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+  .compare-card.after {
+    border-color: rgba(56, 189, 248, 0.25);
+    background: linear-gradient(180deg, rgba(56, 189, 248, 0.05), var(--bg-card) 45%);
+  }
+  .compare-tag {
+    display: inline-flex;
+    align-items: center;
+    align-self: flex-start;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+  .compare-tag.before { background: var(--red-soft); color: var(--red); }
+  .compare-tag.after { background: var(--cyan-soft); color: var(--cyan); }
+  .compare-card h3 {
+    margin: 0;
+    font-family: var(--font-display);
+    font-size: 20px;
+    letter-spacing: -0.02em;
+  }
+  .clean-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .clean-list li {
+    display: flex;
+    gap: 12px;
+    font-size: 14.5px;
+    color: var(--text-muted);
+    line-height: 1.55;
+  }
+  .clean-list strong { color: var(--text); font-weight: 600; }
+  .list-mark {
+    flex-shrink: 0;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 700;
+    margin-top: 2px;
+  }
+  .list-mark.bad { background: var(--red-soft); color: var(--red); }
+  .list-mark.good { background: var(--green-soft); color: var(--green); }
+
+  /* Command explorer */
+  .explorer {
+    background: var(--bg-card);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-lg);
+    overflow: hidden;
+  }
+  .explorer-top {
+    padding: 14px 18px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    background: rgba(255, 255, 255, 0.02);
+  }
+  .tab-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .tab-btn {
+    appearance: none;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    font-weight: 500;
+    padding: 6px 12px;
+    border-radius: 8px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  .tab-btn:hover { color: var(--text); background: rgba(255, 255, 255, 0.04); }
+  .tab-btn.active {
+    background: var(--cyan-soft);
+    color: var(--cyan);
+    border-color: rgba(56, 189, 248, 0.3);
+  }
+  .tab-desc {
+    padding: 14px 20px;
+    font-size: 14px;
+    color: var(--text-muted);
+    border-bottom: 1px solid var(--border);
+    background: rgba(255, 255, 255, 0.01);
+  }
+  .tab-desc strong { color: var(--text); }
+  pre.term {
+    margin: 0;
+    padding: 20px;
+    background: var(--bg-code);
+    font-family: var(--font-mono);
+    font-size: 12.8px;
+    line-height: 1.65;
+    overflow-x: auto;
+    color: #e2e8f0;
+  }
+  .t-prompt { color: var(--cyan); font-weight: 700; }
+  .t-ok { color: var(--green); font-weight: 600; }
+  .t-warn { color: var(--yellow); font-weight: 600; }
+  .t-crit { color: var(--red); font-weight: 700; }
+  .t-dim { color: var(--text-subtle); }
+
+  /* Safety grid */
+  .safety-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+  }
+  @media (max-width: 720px) {
+    .safety-grid { grid-template-columns: 1fr; }
+  }
+  .safety-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .safety-num {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--green);
+  }
+  .safety-card h3 {
+    margin: 0;
+    font-family: var(--font-display);
+    font-size: 18px;
+    letter-spacing: -0.015em;
+  }
+  .safety-card p {
+    margin: 0;
+    font-size: 14.5px;
+    color: var(--text-muted);
+    line-height: 1.6;
+  }
+
+  /* Language race section */
+  .trial-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 24px;
+  }
+  .meta-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border-radius: 8px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    font-size: 12.5px;
+    color: var(--text-muted);
+  }
+  .meta-chip strong { color: var(--text); font-weight: 600; }
+
+  .charts-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+    margin-bottom: 20px;
+  }
+  @media (max-width: 720px) {
+    .charts-grid { grid-template-columns: 1fr; }
+  }
+  .chart-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .chart-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+  }
+  .chart-title {
+    font-weight: 600;
+    font-size: 14.5px;
+  }
+  .chart-unit {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--text-subtle);
+  }
+  .bars {
     display: flex;
     flex-direction: column;
     gap: 10px;
   }
-  .video-card video {
-    width: 100%;
-    border-radius: 10px;
-    background: #000;
-    display: block;
+  .bar-row {
+    display: grid;
+    grid-template-columns: 88px 1fr 78px;
+    align-items: center;
+    gap: 10px;
+    font-size: 12.5px;
   }
-  .video-caption {
+  .bar-label {
+    font-family: var(--font-mono);
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+  .bar-label.win { color: var(--text); font-weight: 700; }
+  .bar-track {
+    height: 10px;
+    background: rgba(255, 255, 255, 0.06);
+    border-radius: 999px;
+    overflow: hidden;
+  }
+  .bar-fill {
+    height: 100%;
+    border-radius: 999px;
+  }
+  .bar-fill.rust { background: linear-gradient(90deg, #fb923c, #f97316); }
+  .bar-fill.blood { background: linear-gradient(90deg, #c084fc, #a855f7); }
+  .bar-fill.go { background: linear-gradient(90deg, #38bdf8, #0ea5e9); }
+  .bar-fill.base { background: #64748b; }
+  .bar-val {
+    text-align: right;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .table-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    overflow-x: auto;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13.5px;
+    font-variant-numeric: tabular-nums;
+  }
+  th, td {
+    padding: 13px 16px;
+    text-align: left;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  th {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-subtle);
+    background: rgba(255, 255, 255, 0.02);
+  }
+  tr:last-child td { border-bottom: none; }
+  td.num, th.num { text-align: right; font-family: var(--font-mono); }
+  tr.win-row { background: rgba(251, 146, 60, 0.05); }
+  .win-pill {
+    display: inline-block;
+    margin-left: 7px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 700;
+    background: var(--amber-soft);
+    color: var(--amber);
+    vertical-align: middle;
+  }
+  .code-link {
+    color: var(--cyan);
+    text-decoration: none;
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+  }
+  .code-link:hover { text-decoration: underline; }
+
+  .verdict-box {
+    margin-top: 18px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 20px 22px;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 18px;
+  }
+  @media (max-width: 780px) {
+    .verdict-box { grid-template-columns: 1fr; }
+  }
+  .verdict-item h4 {
+    margin: 0 0 6px;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .verdict-item p {
+    margin: 0;
+    font-size: 13.5px;
+    color: var(--text-muted);
+    line-height: 1.55;
+  }
+  .footnote {
+    margin: 14px 0 0;
+    font-size: 12.5px;
+    color: var(--text-subtle);
+  }
+
+  /* Install section */
+  .install-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-lg);
+    overflow: hidden;
+  }
+  .install-top {
+    padding: 14px 18px;
     display: flex;
+    align-items: center;
     justify-content: space-between;
     flex-wrap: wrap;
-    gap: 8px;
-    font-size: 12px;
-    color: var(--muted-foreground);
+    gap: 12px;
+    border-bottom: 1px solid var(--border);
+    background: rgba(255, 255, 255, 0.02);
   }
-
-  .section { display: flex; flex-direction: column; gap: 14px; }
-  .kicker {
-    font-size: 11.5px;
-    font-weight: 700;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    color: var(--primary);
-    margin: 0;
+  .copy-btn {
+    appearance: none;
+    border: 1px solid var(--border-strong);
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--text);
     font-family: var(--font-mono);
+    font-size: 12px;
+    padding: 6px 12px;
+    border-radius: 7px;
+    cursor: pointer;
+    transition: background 0.15s ease;
   }
-  h2 {
-    margin: 2px 0 0;
-    font-size: 22px;
-    line-height: 1.25;
-    font-weight: 750;
-    letter-spacing: -0.02em;
-  }
-  .lead { margin: 0; font-size: 14.5px; color: var(--muted-foreground); }
-  hr.divider { border: none; border-top: 1px solid var(--border); margin: 0; }
+  .copy-btn:hover { background: rgba(255, 255, 255, 0.11); }
 
-  .two-col, .feature-grid, .safety-grid, .charts-grid {
+  .workflow-strip {
+    margin-top: 18px;
     display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 12px;
   }
-  @media (max-width: 620px) {
-    .two-col, .feature-grid, .safety-grid, .charts-grid { grid-template-columns: 1fr; }
+  @media (max-width: 780px) {
+    .workflow-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
-
-  .card, .feature-card, .chart-card, .terminal-wrap, .qs-box {
-    background: var(--card);
+  @media (max-width: 480px) {
+    .workflow-strip { grid-template-columns: 1fr; }
+  }
+  .step-card {
+    background: var(--bg-elevated);
     border: 1px solid var(--border);
-    border-radius: var(--radius);
+    border-radius: var(--radius-md);
     padding: 16px;
-  }
-  .card h3 { margin: 0 0 8px; font-size: 15px; font-weight: 700; }
-  .bullet-list {
-    margin: 0;
-    padding-left: 16px;
-    font-size: 13.5px;
-    color: var(--muted-foreground);
     display: flex;
     flex-direction: column;
     gap: 6px;
   }
-  .bullet-list strong { color: var(--foreground); }
-
-  .feature-card { display: flex; flex-direction: column; gap: 8px; }
-  .feature-card.span-2 { grid-column: 1 / -1; }
-  .feature-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
-  .feature-title { display: flex; align-items: center; gap: 8px; font-size: 14.5px; font-weight: 700; line-height: 1.3; }
-  .icon-box {
-    width: 26px; height: 26px; border-radius: 6px;
-    display: inline-flex; align-items: center; justify-content: center;
-    background: var(--accent-surface); color: var(--primary);
-    font-family: var(--font-mono); font-size: 12px; font-weight: 700; flex-shrink: 0;
+  .step-cmd {
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    color: var(--cyan);
+    font-weight: 600;
   }
-  .cmd-tag {
-    font-family: var(--font-mono); font-size: 11px; padding: 2px 8px; border-radius: 5px;
-    background: var(--code-background); color: var(--muted-foreground); border: 1px solid var(--border); white-space: nowrap;
-  }
-  .feature-desc { margin: 0; font-size: 13.5px; color: var(--muted-foreground); line-height: 1.55; }
-  .tags-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
-  .micro-tag {
-    font-size: 11px; padding: 2px 7px; border-radius: 4px;
-    background: var(--secondary); color: var(--secondary-foreground); font-family: var(--font-mono);
+  .step-desc {
+    font-size: 13px;
+    color: var(--text-muted);
+    line-height: 1.45;
   }
 
-  .terminal-wrap { display: flex; flex-direction: column; gap: 12px; }
-  .tab-bar { display: flex; flex-wrap: wrap; gap: 6px; }
-  .tab-btn {
-    appearance: none; border: 1px solid var(--border); background: var(--secondary); color: var(--muted-foreground);
-    font-family: var(--font-mono); font-size: 12px; font-weight: 600; padding: 5px 11px; border-radius: 7px; cursor: pointer;
-  }
-  .tab-btn:hover { color: var(--foreground); }
-  .tab-btn.active { background: var(--primary); color: var(--primary-foreground); border-color: var(--primary); }
-  .term-screen {
-    background: var(--code-background); border: 1px solid var(--border); border-radius: 8px;
-    padding: 14px; font-family: var(--font-mono); font-size: 12.5px; line-height: 1.58;
-    overflow-x: auto; white-space: pre; color: var(--foreground); margin: 0;
-  }
-  .t-prompt { color: var(--primary); font-weight: 700; }
-  .t-ok { color: var(--success); font-weight: 600; }
-  .t-warn { color: var(--warning); font-weight: 600; }
-  .t-crit { color: var(--destructive); font-weight: 700; }
-  .t-dim { color: var(--muted-foreground); }
-
-  .safety-item {
-    background: var(--card); border: 1px solid var(--border); border-left: 3px solid var(--success);
-    border-radius: var(--radius); padding: 16px;
-  }
-  .safety-item h4 { margin: 0 0 4px; font-size: 14px; font-weight: 700; }
-  .safety-item p { margin: 0; font-size: 13px; color: var(--muted-foreground); line-height: 1.5; }
-
-  .chart-card { display: flex; flex-direction: column; gap: 10px; }
-  .chart-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
-  .chart-title { font-size: 14px; font-weight: 700; }
-  .chart-unit { font-size: 11px; color: var(--muted-foreground); font-family: var(--font-mono); }
-  .bar-chart { height: 144px; display: flex; flex-direction: column; justify-content: space-between; }
-  .bar-row { display: grid; grid-template-columns: 96px 1fr 78px; align-items: center; gap: 8px; font-size: 12px; }
-  .bar-name { color: var(--muted-foreground); font-family: var(--font-mono); font-size: 11.5px; white-space: nowrap; }
-  .bar-name.winner { color: var(--foreground); font-weight: 700; }
-  .bar-track { height: 18px; background: var(--secondary); border-radius: 4px; overflow: hidden; }
-  .bar-fill { height: 100%; border-radius: 4px; }
-  .bar-fill.rust { background: var(--chart-1); }
-  .bar-fill.blood { background: var(--chart-2); }
-  .bar-fill.go { background: var(--chart-3); }
-  .bar-fill.base { background: var(--chart-4); opacity: 0.75; }
-  .bar-val { text-align: right; font-family: var(--font-mono); font-size: 11.5px; font-weight: 600; white-space: nowrap; }
-
-  .table-wrap { overflow-x: auto; background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; }
-  table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
-  th, td { text-align: left; padding: 8px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
-  th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted-foreground); font-weight: 700; }
-  tr:last-child td { border-bottom: none; }
-  td.num, th.num { text-align: right; font-family: var(--font-mono); }
-  tr.row-win td { font-weight: 600; }
-  .badge-win {
-    display: inline-block; font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 4px;
-    margin-left: 5px; background: rgba(251, 146, 60, 0.2); color: var(--chart-1); vertical-align: middle;
-  }
-
-  .qs-box { display: flex; flex-direction: column; gap: 10px; }
-  .qs-head { display: flex; align-items: center; justify-content: space-between; }
-  .copy-btn {
-    appearance: none; border: 1px solid var(--border); background: var(--secondary); color: var(--foreground);
-    font-family: var(--font-mono); font-size: 11px; padding: 5px 10px; border-radius: 6px; cursor: pointer;
-  }
-  .copy-btn:hover { background: var(--accent-surface); }
-
-  .footer-note {
-    font-size: 12px; color: var(--muted-foreground);
-    display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px;
-    padding-top: 12px; border-top: 1px solid var(--border);
-  }
-  .footer-note a { color: var(--primary); text-decoration: none; }
   code.inline {
-    font-family: var(--font-mono); font-size: 12px; padding: 1px 5px; border-radius: 4px;
-    background: var(--code-background); border: 1px solid var(--border);
+    font-family: var(--font-mono);
+    font-size: 0.88em;
+    padding: 2px 6px;
+    border-radius: 5px;
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--text);
+    white-space: nowrap;
   }
+
+  /* Footer */
+  footer {
+    border-top: 1px solid var(--border);
+    padding: 32px 0 48px;
+    color: var(--text-subtle);
+    font-size: 13px;
+  }
+  .footer-inner {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 14px;
+  }
+  .footer-links {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 18px;
+  }
+  .footer-links a {
+    color: var(--text-muted);
+    text-decoration: none;
+  }
+  .footer-links a:hover { color: var(--text); }
 </style>
 </head>
 <body>
-<main class="page">
+<div class="bg-glow" aria-hidden="true"></div>
 
-  <nav class="top-nav">
-    <a class="brand" href="https://github.com/PremModhaOfficial/pacbolt">⚡ pacbolt</a>
+<div class="nav-wrap">
+  <nav class="nav">
+    <a class="brand" href="#">
+      <span class="brand-mark">p</span>
+      <span>pacbolt</span>
+    </a>
     <div class="nav-links">
-      <a href="#features">Features</a>
+      <a href="#commands">Commands</a>
       <a href="#safety">Safety</a>
-      <a href="#benchmarks">Benchmarks</a>
-      <a href="#quickstart">Quickstart</a>
-      <a class="nav-cta" href="https://github.com/PremModhaOfficial/pacbolt">GitHub →</a>
+      <a href="#language-race">Go vs Rust vs Blood</a>
+      <a href="#install">Install</a>
+      <a class="nav-gh" href="https://github.com/PremModhaOfficial/pacbolt">GitHub →</a>
     </div>
   </nav>
+</div>
 
-  <img class="hero-img" src="./assets/hero-banner.jpg" alt="pacbolt — Fast, Safe Arch Linux Updates" />
+<main class="container">
 
-  <header>
-    <div class="meta-row">
-      <span class="pill">Engineering</span>
-      <span class="pill pill-success">Arch Linux · pacman + AUR</span>
-      <span class="dot">·</span>
-      <span>Dec 30, 2026</span>
-      <span class="dot">·</span>
-      <span>Authoritative Kiri E2E Verified (9/9 ×3)</span>
+  <!-- HERO -->
+  <header class="hero">
+    <div class="eyebrow">
+      <span class="eyebrow-dot"></span>
+      <span>Arch Linux · pacman + AUR · Rust</span>
     </div>
-    <h1 class="title">Introducing pacbolt: Making Arch Linux Updates Up to 9× Faster — Without Breaking Your System</h1>
-    <p class="deck">
-      A single native binary that diagnoses why <code class="inline">pacman</code> and AUR updates stall, benchmarks geo-diverse mirrors, prefetches official packages in parallel across multiple mirrors, builds AUR dependency layers concurrently, and hands off to atomic <code class="inline">pacman -Syu</code> — with zero partial upgrades.
+    <h1>A faster, better way to update Arch Linux.</h1>
+    <p class="hero-sub">
+      pacbolt benchmarks your mirrors, downloads packages in parallel, builds AUR updates across all your cores, and hands the final install to real <code>sudo pacman -Syu</code>.
     </p>
+    <div class="hero-actions">
+      <a class="btn-primary" href="#install">Install pacbolt</a>
+      <a class="btn-secondary" href="https://github.com/PremModhaOfficial/pacbolt">View source on GitHub</a>
+    </div>
+
+    <div class="stage-wrap" id="launch-video">
+      <div class="window-frame">
+        <div class="window-bar">
+          <div class="window-dots" aria-hidden="true">
+            <span></span><span></span><span></span>
+          </div>
+          <div class="window-title" id="stage-title">pacbolt update · live Ratatui Gantt TUI</div>
+          <div class="media-switch" role="tablist" aria-label="Demo video">
+            <button class="media-btn active" data-media="tui" role="tab" aria-selected="true">Live TUI</button>
+            <button class="media-btn" data-media="film" role="tab" aria-selected="false">Launch Film</button>
+          </div>
+        </div>
+        <video class="stage-video" id="hero-video" controls playsinline muted autoplay loop preload="metadata" poster="./assets/tui-demo-frame.png">
+          <source src="./assets/tui-demo.mp4" type="video/mp4" />
+        </video>
+        <div class="stage-caption">
+          <span id="stage-desc">Real pacbolt update run inside an isolated Arch container: parallel mirror prefetch, atomic pacman -Syu, and concurrent AUR build layers.</span>
+          <span>1920×1080 · muted autoplay</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="proof-bar" aria-label="Measured results">
+      <div class="proof-cell">
+        <div class="proof-num amber">5.46 MiB/s</div>
+        <div class="proof-label">Mirror speed on our host</div>
+        <div class="proof-note">up from 0.61 MiB/s (9×)</div>
+      </div>
+      <div class="proof-cell">
+        <div class="proof-num cyan">56 ms</div>
+        <div class="proof-label">Mirror response time</div>
+        <div class="proof-note">down from 1079 ms (19×)</div>
+      </div>
+      <div class="proof-cell">
+        <div class="proof-num green">2.63 MiB</div>
+        <div class="proof-label">Single Rust binary</div>
+        <div class="proof-note">No libalpm breakage</div>
+      </div>
+      <div class="proof-cell">
+        <div class="proof-num">0</div>
+        <div class="proof-label">Partial upgrades</div>
+        <div class="proof-note">Real pacman -Syu commits</div>
+      </div>
+    </div>
   </header>
 
-  <section class="kpi-grid" aria-label="Key metrics">
-    <div class="kpi">
-      <div class="kpi-val c1">9× faster</div>
-      <div class="kpi-label">Live Mirror Speed</div>
-      <div class="kpi-sub">0.61 → 5.46 MiB/s</div>
+  <!-- BEFORE VS AFTER -->
+  <section class="block" id="how-it-works">
+    <div class="section-head">
+      <p class="section-label">Why updates feel slow</p>
+      <h2>Fast fiber shouldn't crawl through a single stuck mirror</h2>
+      <p class="section-lead">
+        Most slow Arch updates come down to a handful of defaults: unbenchmarked mirrors, one-by-one downloads, single-core AUR compiles, and zero visibility while you wait.
+      </p>
     </div>
-    <div class="kpi">
-      <div class="kpi-val c2">19× lower</div>
-      <div class="kpi-label">Mirror TTFB</div>
-      <div class="kpi-sub">1079ms → 56ms</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-val c3">2.63 MiB</div>
-      <div class="kpi-label">Stripped Rust Binary</div>
-      <div class="kpi-sub">Ratatui TUI · 2.09 MiB core</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-val c4">9 / 9 ×3</div>
-      <div class="kpi-label">Real Arch E2E</div>
-      <div class="kpi-sub">12/12 Kiri runs pass</div>
-    </div>
-  </section>
 
-  <section class="video-card" id="launch-video" aria-label="Launch video">
-    <video controls playsinline preload="metadata" poster="./assets/brag.jpg">
-      <source src="./assets/brag.webm" type="video/webm" />
-      <source src="./assets/brag.mp4" type="video/mp4" />
-    </video>
-    <div class="video-caption">
-      <span>20-second launch film — 1920×1080 @ 30fps (WebM VP9 + H.264 Main@4.0)</span>
-      <span>Audio: Sascha Ende (CC BY 4.0) &amp; Kenney (CC0)</span>
-    </div>
-  </section>
-
-  <hr class="divider" />
-
-  <section class="section">
-    <div>
-      <p class="kicker">01 · The Problem</p>
-      <h2>Why Arch updates feel slow even on fast fiber</h2>
-    </div>
-    <p class="lead">
-      Most "slow Arch update" pain isn't your ISP — it's five compounding bottlenecks across <code class="inline">pacman</code> and AUR helpers that silently throttle throughput and burn CPU cycles.
-    </p>
-    <div class="two-col">
-      <div class="card">
-        <h3>Official Repos (pacman)</h3>
-        <ul class="bullet-list">
-          <li><strong>Unbenchmarked mirrors:</strong> timers like <code class="inline">reflector --sort age</code> pick fresh but slow or dead servers (on our host, 4/5 failed and #1 crawled at 0.61 MiB/s).</li>
-          <li><strong>Single-mirror stalls:</strong> stock <code class="inline">pacman</code> pins every download to mirror #1 until hard timeout instead of load-balancing across fast mirrors.</li>
-          <li><strong>Conservative defaults:</strong> low <code class="inline">ParallelDownloads</code> and un-pipelined <code class="inline">.sig</code> fetches leave bandwidth idle.</li>
+    <div class="compare-grid">
+      <div class="compare-card">
+        <span class="compare-tag before">Before</span>
+        <h3>Stock pacman + serial AUR helpers</h3>
+        <ul class="clean-list">
+          <li>
+            <span class="list-mark bad">×</span>
+            <span><strong>Stuck on mirror #1:</strong> pacman pins every file to the top mirror until timeout, even when it crawls at 0.6 MiB/s.</span>
+          </li>
+          <li>
+            <span class="list-mark bad">×</span>
+            <span><strong>Single-core AUR builds:</strong> unset build flags leave 15 of 16 CPU cores idle, and independent AUR packages compile one after another.</span>
+          </li>
+          <li>
+            <span class="list-mark bad">×</span>
+            <span><strong>Blind waiting:</strong> a quiet terminal hides whether time went to mirrors, compilation, or a slow post-install hook.</span>
+          </li>
         </ul>
       </div>
-      <div class="card">
-        <h3>AUR (makepkg &amp; helpers)</h3>
-        <ul class="bullet-list">
-          <li><strong>Single-core builds:</strong> unset <code class="inline">MAKEFLAGS</code> compiles C/C++/Rust AUR packages on 1 core out of 16.</li>
-          <li><strong>Hidden bloat:</strong> default <code class="inline">OPTIONS=(... debug)</code> emits unwanted <code class="inline">-debug</code> packages, while source packages (<code class="inline">yay</code>, <code class="inline">paru</code>) rebuild what <code class="inline">-bin</code> ships prebuilt.</li>
-          <li><strong>Serial rebuilds:</strong> independent AUR packages compile one-by-one instead of in dependency layers.</li>
+
+      <div class="compare-card after">
+        <span class="compare-tag after">With pacbolt</span>
+        <h3>Parallel everywhere, pacman still in charge</h3>
+        <ul class="clean-list">
+          <li>
+            <span class="list-mark good">✓</span>
+            <span><strong>Multi-mirror prefetch:</strong> races your fastest mirrors at the same time and fails over automatically if one starts stalling.</span>
+          </li>
+          <li>
+            <span class="list-mark good">✓</span>
+            <span><strong>Parallel AUR layers:</strong> builds independent AUR packages concurrently across all your cores and flags slow source packages with prebuilt <code class="inline">-bin</code> swaps.</span>
+          </li>
+          <li>
+            <span class="list-mark good">✓</span>
+            <span><strong>Live terminal timeline:</strong> shows every download, build layer, and install step as a live Gantt waterfall right in your terminal.</span>
+          </li>
         </ul>
       </div>
     </div>
   </section>
 
-  <hr class="divider" />
-
-  <section class="section" id="features">
-    <div>
-      <p class="kicker">02 · Capabilities</p>
-      <h2>Five focused engines in one native CLI</h2>
+  <!-- INTERACTIVE COMMAND EXPLORER -->
+  <section class="block" id="commands">
+    <div class="section-head">
+      <p class="section-label">Commands</p>
+      <h2>One CLI for diagnosing, tuning, and updating</h2>
+      <p class="section-lead">
+        Click any subcommand below to see what it outputs on a real Arch setup.
+      </p>
     </div>
 
-    <div class="feature-grid">
-      <div class="feature-card">
-        <div class="feature-head">
-          <div class="feature-title"><span class="icon-box">01</span>Bottleneck Diagnostics</div>
-          <span class="cmd-tag">pacbolt diagnose</span>
-        </div>
-        <p class="feature-desc">
-          Concurrently audits <code class="inline">pacman.conf</code>, <code class="inline">makepkg.conf.d</code>, <code class="inline">reflector.conf</code>, <code class="inline">/tmp</code> tmpfs headroom, <code class="inline">-debug</code> bloat, and <code class="inline">pacman.log</code> sync/hook timings — ranked <code class="inline">CRITICAL → OK</code>.
-        </p>
-        <div class="tags-row">
-          <span class="micro-tag">ALPM hook profiler</span>
-          <span class="micro-tag">statfs /tmp</span>
-          <span class="micro-tag">severity sorted</span>
+    <div class="explorer">
+      <div class="explorer-top">
+        <div class="tab-bar" role="tablist" aria-label="pacbolt commands">
+          <button class="tab-btn active" data-tab="update" role="tab" aria-selected="true">update</button>
+          <button class="tab-btn" data-tab="diagnose" role="tab" aria-selected="false">diagnose</button>
+          <button class="tab-btn" data-tab="mirrors" role="tab" aria-selected="false">mirrors</button>
+          <button class="tab-btn" data-tab="aur" role="tab" aria-selected="false">aur --bin-alts</button>
+          <button class="tab-btn" data-tab="tune" role="tab" aria-selected="false">tune</button>
         </div>
       </div>
-
-      <div class="feature-card">
-        <div class="feature-head">
-          <div class="feature-title"><span class="icon-box">02</span>2-Stage Mirror Benchmarker</div>
-          <span class="cmd-tag">pacbolt mirrors</span>
-        </div>
-        <p class="feature-desc">
-          Auto-detects region and runs a fast TTFB screen followed by low-concurrency throughput racing. Enforces per-country diversity, rejects HTML captive portals and HTTPS downgrades, and writes atomically with <code class="inline">fsync</code> + backup.
-        </p>
-        <div class="tags-row">
-          <span class="micro-tag">TTFB → MB/s race</span>
-          <span class="micro-tag">captive-portal guard</span>
-          <span class="micro-tag">atomic backup</span>
-        </div>
-      </div>
-
-      <div class="feature-card span-2">
-        <div class="feature-head">
-          <div class="feature-title"><span class="icon-box">03</span>Multi-Mirror Parallel Prefetcher + Atomic Handoff</div>
-          <span class="cmd-tag">pacbolt update</span>
-        </div>
-        <p class="feature-desc">
-          Syncs into a private <code class="inline">checkupdates</code>-style isolated DB (preserving exact <code class="inline">mtime</code> so HTTP <code class="inline">If-Modified-Since</code> stays accurate), then streams packages concurrently across your fastest mirrors using an EWMA + <code class="inline">1/(1+inflight)</code> scheduler with HTTP Range resume, slow-drip stall watchdogs, 503/HTML circuit breakers, and pipelined <code class="inline">.sig</code> workers. Finally hands off to real <code class="inline">sudo pacman -Syu --needed</code> while overlapping AUR RPC checks in the background.
-        </p>
-        <div class="tags-row">
-          <span class="micro-tag">EWMA mirror pool</span>
-          <span class="micro-tag">HTTP 206 resume</span>
-          <span class="micro-tag">circuit breaker</span>
-          <span class="micro-tag">pipelined .sig</span>
-          <span class="micro-tag">atomic pacman -Syu</span>
-        </div>
-      </div>
-
-      <div class="feature-card">
-        <div class="feature-head">
-          <div class="feature-title"><span class="icon-box">04</span>Layered Parallel AUR Engine</div>
-          <span class="cmd-tag">pacbolt aur</span>
-        </div>
-        <p class="feature-desc">
-          Batched AUR RPC v5 queries, pure ALPM <code class="inline">vercmp</code>, virtual <code class="inline">Provides</code> DAG layering, parallel layer builds with remainder-distributed <code class="inline">MAKEFLAGS</code>, split-package precision (never installs extra sub-packages), <code class="inline">--bin-alts</code> detection, and <code class="inline">--devel</code> VCS tracking.
-        </p>
-        <div class="tags-row">
-          <span class="micro-tag">DAG layers</span>
-          <span class="micro-tag">--bin-alts</span>
-          <span class="micro-tag">split-pkg exact</span>
-        </div>
-      </div>
-
-      <div class="feature-card">
-        <div class="feature-head">
-          <div class="feature-title"><span class="icon-box">05</span>Transactional Config Tuner</div>
-          <span class="cmd-tag">pacbolt tune</span>
-        </div>
-        <p class="feature-desc">
-          Dry-run unified diffs by default. With <code class="inline">--apply</code>, runs a 2-phase preflight/stage/validate/rollback across <code class="inline">pacman.conf</code> (<code class="inline">pacman-conf</code>), <code class="inline">/etc/makepkg.conf.d/99-pacbolt.conf</code> (<code class="inline">bash -n</code>), and token-preserving <code class="inline">reflector.conf</code> patching (keeping sibling flags &amp; inline comments).
-        </p>
-        <div class="tags-row">
-          <span class="micro-tag">2-phase rollback</span>
-          <span class="micro-tag">bash -n + pacman-conf</span>
-          <span class="micro-tag">LCS diff</span>
-        </div>
-      </div>
-    </div>
-
-    <div class="terminal-wrap">
-      <div class="tab-bar" role="tablist" aria-label="CLI examples">
-        <button class="tab-btn active" data-tab="diagnose" role="tab" aria-selected="true">diagnose</button>
-        <button class="tab-btn" data-tab="mirrors" role="tab" aria-selected="false">mirrors</button>
-        <button class="tab-btn" data-tab="update" role="tab" aria-selected="false">update</button>
-        <button class="tab-btn" data-tab="aur" role="tab" aria-selected="false">aur --bin-alts</button>
-        <button class="tab-btn" data-tab="tune" role="tab" aria-selected="false">tune</button>
-      </div>
-      <pre class="term-screen" id="term-out"></pre>
+      <div class="tab-desc" id="tab-desc"></div>
+      <pre class="term" id="term-out"></pre>
     </div>
   </section>
 
-  <hr class="divider" />
-
-  <section class="section" id="safety">
-    <div>
-      <p class="kicker">03 · Safety by Construction</p>
-      <h2>Fast means nothing if an upgrade breaks boot</h2>
+  <!-- SAFETY -->
+  <section class="block" id="safety">
+    <div class="section-head">
+      <p class="section-label">Safety guarantees</p>
+      <h2>Speed isn't worth a broken boot</h2>
+      <p class="section-lead">
+        pacbolt speeds up the slow parts around <code class="inline">pacman</code> without replacing the parts that keep your system intact. Every rule below is tested in isolated Arch containers.
+      </p>
     </div>
-    <p class="lead">
-      Every optimization in <code class="inline">pacbolt</code> sits behind four hard invariants tested against real <code class="inline">pacman</code>, <code class="inline">fakeroot</code>, GPG-signed repos, and live <code class="inline">sudo</code> tickets inside Arch Linux containers.
-    </p>
+
     <div class="safety-grid">
-      <div class="safety-item">
-        <h4>1. Zero Partial Upgrades</h4>
-        <p>Prefetch syncs only into a private <code class="inline">0700</code> temp DB. <code class="inline">/var/lib/pacman/sync</code> remains byte-identical until real <code class="inline">sudo pacman -Syu</code> commits atomically.</p>
+      <div class="safety-card">
+        <span class="safety-num">01 · ZERO PARTIAL UPGRADES</span>
+        <h3>Real <code class="inline">sudo pacman -Syu</code> owns the install</h3>
+        <p>Prefetching syncs into a private temporary folder. Your live <code class="inline">/var/lib/pacman/sync</code> database stays untouched until real <code class="inline">pacman -Syu</code> commits the transaction.</p>
       </div>
-      <div class="safety-item">
-        <h4>2. Mandatory Untrusted Code Review</h4>
-        <p>AUR builds display the full ANSI-sanitized <code class="inline">PKGBUILD</code>, <code class="inline">*.install</code>, and tracked files and abort cleanly on EOF unless explicitly approved.</p>
+
+      <div class="safety-card">
+        <span class="safety-num">02 · CODE REVIEW BEFORE BUILD</span>
+        <h3>Inspect every AUR script first</h3>
+        <p>Before running <code class="inline">makepkg</code>, pacbolt displays the full <code class="inline">PKGBUILD</code> and <code class="inline">.install</code> scripts and waits for confirmation (with opt-in <code class="inline">--noconfirm-aur</code> if you want unattended runs).</p>
       </div>
-      <div class="safety-item">
-        <h4>3. Live <code class="inline">sudo -k</code> Ticket Invalidation</h4>
-        <p>Invalidates cached <code class="inline">sudo</code> credentials before every <code class="inline">makepkg</code> invocation so untrusted <code class="inline">prepare()</code>/<code class="inline">build()</code> scripts cannot hijack a warm root ticket.</p>
+
+      <div class="safety-card">
+        <span class="safety-num">03 · PRIVILEGE BOUNDARY</span>
+        <h3>Drops <code class="inline">sudo</code> before untrusted builds</h3>
+        <p>Runs <code class="inline">sudo -k</code> before every AUR build layer so an untrusted build script can never hijack a warm root ticket. Verified by a live canary test in our Arch container suite.</p>
       </div>
-      <div class="safety-item">
-        <h4>4. Hardened Cache &amp; Atomic Writes</h4>
-        <p>Enforces <code class="inline">O_NOFOLLOW</code>, regular-file &amp; UID ownership checks on cached packages, strict HTTP <code class="inline">206 Content-Range</code> validation, and symlink-safe atomic backups.</p>
+
+      <div class="safety-card">
+        <span class="safety-num">04 · ZERO LIBALPM COUPLING</span>
+        <h3>Won't break when pacman upgrades</h3>
+        <p>The Rust binary links only <code class="inline">libc</code> and <code class="inline">libgcc_s</code> (never <code class="inline">libalpm.so</code>), so pacman library updates never break pacbolt mid-upgrade.</p>
       </div>
     </div>
   </section>
 
-  <hr class="divider" />
-
-  <section class="section" id="benchmarks">
-    <div>
-      <p class="kicker">04 · Engineering Benchmark · Go vs. Blood vs. Rust</p>
-      <h2>Three systems languages, one neutral Arch Linux Kiri harness</h2>
+  <!-- LANGUAGE RACE: GO VS RUST VS BLOOD -->
+  <section class="block" id="language-race">
+    <div class="section-head">
+      <p class="section-label">Open benchmark · Go vs. Rust vs. Blood</p>
+      <h2>We built pacbolt in 3 languages and raced them on real Arch</h2>
+      <p class="section-lead">
+        To pick the best foundation, we implemented the exact same spec in <strong>Rust</strong>, <strong>Blood 0.0.27</strong>, and <strong>Go</strong>, then raced all three across 5 contest rounds inside isolated Arch Linux containers (final scorecard: 3 rotated rounds × 4 binaries = 12 containers, 4 CPUs each, 9 real E2E tests per run).
+      </p>
     </div>
-    <p class="lead">
-      We implemented the exact same <code class="inline">pacbolt</code> spec in <strong>Go</strong>, <strong>Blood</strong>, and <strong>Rust</strong>, and raced all three against our Go v0.4.0 baseline across <strong>3 rotated rounds (12 isolated Arch containers, 4 CPUs each)</strong> covering 9 real end-to-end checks (<code class="inline">T1–T9</code>). All four passed <strong>9/9 ×3</strong> with zero safety waivers — and <strong>Rust (<code class="inline">8efcf2e</code>) won overall</strong>.
-    </p>
+
+    <div class="trial-meta" aria-label="Trial setup">
+      <span class="meta-chip"><strong>Contest rounds:</strong> 5</span>
+      <span class="meta-chip"><strong>Agent runs:</strong> Go (12) · Rust (13) · Blood (12)</span>
+      <span class="meta-chip"><strong>First E2E:</strong> all 3 failed (5/9, 5/9, 8/9) → iterated to 9/9 ×3</span>
+      <span class="meta-chip"><strong>Contestant &amp; mediator model:</strong> DeepSeek V4.1 Flash</span>
+      <span class="meta-chip"><strong>Orchestrator:</strong> Gemini Pro Orchestrator</span>
+    </div>
 
     <div class="charts-grid">
       <div class="chart-card">
         <div class="chart-head">
-          <span class="chart-title">Binary Size</span>
+          <span class="chart-title">Binary Size (Pre-TUI Core)</span>
           <span class="chart-unit">MiB · lower is better</span>
         </div>
-        <div class="bar-chart">
-          <div class="bar-row"><span class="bar-name winner">Rust 8efcf2e</span><div class="bar-track"><div class="bar-fill rust" style="width:19.3%"></div></div><span class="bar-val">2.09 MiB</span></div>
-          <div class="bar-row"><span class="bar-name">Blood dd9fdca</span><div class="bar-track"><div class="bar-fill blood" style="width:27.8%"></div></div><span class="bar-val">3.01 MiB</span></div>
-          <div class="bar-row"><span class="bar-name">Go v0.4.0</span><div class="bar-track"><div class="bar-fill base" style="width:98.5%"></div></div><span class="bar-val">10.66 MiB</span></div>
-          <div class="bar-row"><span class="bar-name">Go ff80042</span><div class="bar-track"><div class="bar-fill go" style="width:100%"></div></div><span class="bar-val">10.82 MiB</span></div>
+        <div class="bars">
+          <div class="bar-row"><span class="bar-label win">Rust</span><div class="bar-track"><div class="bar-fill rust" style="width:19.3%"></div></div><span class="bar-val">2.09 MiB</span></div>
+          <div class="bar-row"><span class="bar-label">Blood</span><div class="bar-track"><div class="bar-fill blood" style="width:27.8%"></div></div><span class="bar-val">3.01 MiB</span></div>
+          <div class="bar-row"><span class="bar-label">Go base</span><div class="bar-track"><div class="bar-fill base" style="width:98.5%"></div></div><span class="bar-val">10.66 MiB</span></div>
+          <div class="bar-row"><span class="bar-label">Go tuned</span><div class="bar-track"><div class="bar-fill go" style="width:100%"></div></div><span class="bar-val">10.82 MiB</span></div>
         </div>
       </div>
 
       <div class="chart-card">
         <div class="chart-head">
-          <span class="chart-title">Diagnose Peak RSS</span>
-          <span class="chart-unit">KiB · lower is better</span>
+          <span class="chart-title">Peak Memory (Diagnose RSS)</span>
+          <span class="chart-unit">MiB · lower is better</span>
         </div>
-        <div class="bar-chart">
-          <div class="bar-row"><span class="bar-name winner">Rust 8efcf2e</span><div class="bar-track"><div class="bar-fill rust" style="width:37.8%"></div></div><span class="bar-val">5,664 KiB</span></div>
-          <div class="bar-row"><span class="bar-name">Go ff80042</span><div class="bar-track"><div class="bar-fill go" style="width:96.3%"></div></div><span class="bar-val">14,432 KiB</span></div>
-          <div class="bar-row"><span class="bar-name">Go v0.4.0</span><div class="bar-track"><div class="bar-fill base" style="width:98.9%"></div></div><span class="bar-val">14,808 KiB</span></div>
-          <div class="bar-row"><span class="bar-name">Blood dd9fdca</span><div class="bar-track"><div class="bar-fill blood" style="width:100%"></div></div><span class="bar-val">14,980 KiB</span></div>
-        </div>
-      </div>
-
-      <div class="chart-card">
-        <div class="chart-head">
-          <span class="chart-title">Atomic Install (T6)</span>
-          <span class="chart-unit">ms median · 6 signed pkgs</span>
-        </div>
-        <div class="bar-chart">
-          <div class="bar-row"><span class="bar-name winner">Rust 8efcf2e</span><div class="bar-track"><div class="bar-fill rust" style="width:82.6%"></div></div><span class="bar-val">664 ms</span></div>
-          <div class="bar-row"><span class="bar-name">Go v0.4.0</span><div class="bar-track"><div class="bar-fill base" style="width:86.6%"></div></div><span class="bar-val">696 ms</span></div>
-          <div class="bar-row"><span class="bar-name">Go ff80042</span><div class="bar-track"><div class="bar-fill go" style="width:89.6%"></div></div><span class="bar-val">720 ms</span></div>
-          <div class="bar-row"><span class="bar-name">Blood dd9fdca</span><div class="bar-track"><div class="bar-fill blood" style="width:100%"></div></div><span class="bar-val">804 ms</span></div>
+        <div class="bars">
+          <div class="bar-row"><span class="bar-label win">Rust</span><div class="bar-track"><div class="bar-fill rust" style="width:37.8%"></div></div><span class="bar-val">5.5 MiB</span></div>
+          <div class="bar-row"><span class="bar-label">Go tuned</span><div class="bar-track"><div class="bar-fill go" style="width:96.3%"></div></div><span class="bar-val">14.1 MiB</span></div>
+          <div class="bar-row"><span class="bar-label">Go base</span><div class="bar-track"><div class="bar-fill base" style="width:98.9%"></div></div><span class="bar-val">14.5 MiB</span></div>
+          <div class="bar-row"><span class="bar-label">Blood</span><div class="bar-track"><div class="bar-fill blood" style="width:100%"></div></div><span class="bar-val">14.6 MiB</span></div>
         </div>
       </div>
 
       <div class="chart-card">
         <div class="chart-head">
-          <span class="chart-title">2-Layer AUR Build (T8)</span>
-          <span class="chart-unit">ms median · sudo-k canary</span>
+          <span class="chart-title">Atomic Install (6 signed pkgs)</span>
+          <span class="chart-unit">ms median · lower is better</span>
         </div>
-        <div class="bar-chart">
-          <div class="bar-row"><span class="bar-name winner">Blood dd9fdca</span><div class="bar-track"><div class="bar-fill blood" style="width:79.6%"></div></div><span class="bar-val">12,145 ms</span></div>
-          <div class="bar-row"><span class="bar-name">Rust 8efcf2e</span><div class="bar-track"><div class="bar-fill rust" style="width:86.7%"></div></div><span class="bar-val">13,230 ms</span></div>
-          <div class="bar-row"><span class="bar-name">Go ff80042</span><div class="bar-track"><div class="bar-fill go" style="width:99.0%"></div></div><span class="bar-val">15,097 ms</span></div>
-          <div class="bar-row"><span class="bar-name">Go v0.4.0</span><div class="bar-track"><div class="bar-fill base" style="width:100%"></div></div><span class="bar-val">15,252 ms</span></div>
+        <div class="bars">
+          <div class="bar-row"><span class="bar-label win">Rust</span><div class="bar-track"><div class="bar-fill rust" style="width:82.6%"></div></div><span class="bar-val">664 ms</span></div>
+          <div class="bar-row"><span class="bar-label">Go base</span><div class="bar-track"><div class="bar-fill base" style="width:86.6%"></div></div><span class="bar-val">696 ms</span></div>
+          <div class="bar-row"><span class="bar-label">Go tuned</span><div class="bar-track"><div class="bar-fill go" style="width:89.6%"></div></div><span class="bar-val">720 ms</span></div>
+          <div class="bar-row"><span class="bar-label">Blood</span><div class="bar-track"><div class="bar-fill blood" style="width:100%"></div></div><span class="bar-val">804 ms</span></div>
+        </div>
+      </div>
+
+      <div class="chart-card">
+        <div class="chart-head">
+          <span class="chart-title">2-Layer AUR Build (with sudo -k canary)</span>
+          <span class="chart-unit">seconds median · lower is better</span>
+        </div>
+        <div class="bars">
+          <div class="bar-row"><span class="bar-label win">Blood</span><div class="bar-track"><div class="bar-fill blood" style="width:79.6%"></div></div><span class="bar-val">12.1 s</span></div>
+          <div class="bar-row"><span class="bar-label">Rust</span><div class="bar-track"><div class="bar-fill rust" style="width:86.7%"></div></div><span class="bar-val">13.2 s</span></div>
+          <div class="bar-row"><span class="bar-label">Go tuned</span><div class="bar-track"><div class="bar-fill go" style="width:99.0%"></div></div><span class="bar-val">15.1 s</span></div>
+          <div class="bar-row"><span class="bar-label">Go base</span><div class="bar-track"><div class="bar-fill base" style="width:100%"></div></div><span class="bar-val">15.3 s</span></div>
         </div>
       </div>
     </div>
 
-    <div class="table-wrap">
+    <div class="table-card">
       <table>
         <thead>
           <tr>
-            <th>Implementation</th>
-            <th>E2E</th>
+            <th>Language</th>
+            <th>Arch E2E</th>
             <th class="num">Binary</th>
-            <th class="num">RSS (KiB)</th>
+            <th class="num">Peak RSS</th>
             <th class="num">Prefetch</th>
             <th class="num">Install</th>
-            <th class="num">AUR T8</th>
-            <th class="num">SHA-256</th>
+            <th class="num">AUR (2-layer)</th>
+            <th>Source</th>
           </tr>
         </thead>
         <tbody>
-          <tr class="row-win"><td>Rust <code class="inline">8efcf2e</code><span class="badge-win">WINNER</span></td><td>9/9 ×3</td><td class="num">2.09 MiB</td><td class="num">5,664</td><td class="num">296 ms</td><td class="num">664 ms</td><td class="num">13,230 ms</td><td class="num">622f2eca</td></tr>
-          <tr><td>Blood <code class="inline">dd9fdca</code></td><td>9/9 ×3</td><td class="num">3.01 MiB</td><td class="num">14,980</td><td class="num">294 ms</td><td class="num">804 ms</td><td class="num">12,145 ms</td><td class="num">a42d0da5</td></tr>
-          <tr><td>Go <code class="inline">ff80042</code></td><td>9/9 ×3</td><td class="num">10.82 MiB</td><td class="num">14,432</td><td class="num">294 ms</td><td class="num">720 ms</td><td class="num">15,097 ms</td><td class="num">0cb8c5c8</td></tr>
-          <tr><td>Go base <code class="inline">v0.4.0</code></td><td>9/9 ×3</td><td class="num">10.66 MiB</td><td class="num">14,808</td><td class="num">288 ms</td><td class="num">696 ms</td><td class="num">15,252 ms</td><td class="num">ed5d3764</td></tr>
+          <tr class="win-row">
+            <td><strong>Rust</strong> <span class="win-pill">WINNER</span></td>
+            <td>9/9 ×3</td>
+            <td class="num">2.09 MiB*</td>
+            <td class="num">5,664 KiB</td>
+            <td class="num">296 ms</td>
+            <td class="num">664 ms</td>
+            <td class="num">13,230 ms</td>
+            <td><a class="code-link" href="https://github.com/PremModhaOfficial/pacbolt/tree/main/rust">rust/ →</a></td>
+          </tr>
+          <tr>
+            <td><strong>Blood 0.0.27</strong></td>
+            <td>9/9 ×3</td>
+            <td class="num">3.01 MiB</td>
+            <td class="num">14,980 KiB</td>
+            <td class="num">294 ms</td>
+            <td class="num">804 ms</td>
+            <td class="num">12,145 ms</td>
+            <td><a class="code-link" href="https://github.com/PremModhaOfficial/pacbolt/tree/main/blood">blood/ →</a></td>
+          </tr>
+          <tr>
+            <td><strong>Go (tuned)</strong></td>
+            <td>9/9 ×3</td>
+            <td class="num">10.82 MiB</td>
+            <td class="num">14,432 KiB</td>
+            <td class="num">294 ms</td>
+            <td class="num">720 ms</td>
+            <td class="num">15,097 ms</td>
+            <td><a class="code-link" href="https://github.com/PremModhaOfficial/pacbolt/tree/main/internal">internal/ →</a></td>
+          </tr>
+          <tr>
+            <td>Go (v0.4.0 base)</td>
+            <td>9/9 ×3</td>
+            <td class="num">10.66 MiB</td>
+            <td class="num">14,808 KiB</td>
+            <td class="num">288 ms</td>
+            <td class="num">696 ms</td>
+            <td class="num">15,252 ms</td>
+            <td><a class="code-link" href="https://github.com/PremModhaOfficial/pacbolt/tree/main/e2e">e2e/ →</a></td>
+          </tr>
         </tbody>
       </table>
     </div>
-    <p style="margin-top:12px;font-size:12.5px;color:var(--muted);">*Contest table reflects pre-TUI core commit <code class="inline">8efcf2e</code> (2.09 MiB); current <code class="inline">HEAD</code> with the Ratatui split-pane Gantt TUI and local telemetry builds to <strong>2.63 MiB</strong> stripped.</p>
-  </section>
 
-  <hr class="divider" />
-
-  <section class="section" id="quickstart">
-    <div>
-      <p class="kicker">05 · Quickstart</p>
-      <h2>Build &amp; run in 30 seconds</h2>
-    </div>
-    <div class="qs-box">
-      <div class="qs-head">
-        <span style="font-size:13.5px;font-weight:700;">Build the winning Rust binary &amp; run your first update</span>
-        <button class="copy-btn" id="copy-qs">Copy commands</button>
+    <div class="verdict-box">
+      <div class="verdict-item">
+        <h4>Smallest footprint by far</h4>
+        <p>Rust's core binary was <strong>5.2× smaller than Go</strong> and <strong>1.4× smaller than Blood</strong>, linking only <code class="inline">libc</code> and <code class="inline">libgcc_s</code>.</p>
       </div>
-      <pre class="term-screen" id="qs-code"><span class="t-dim"># Build &amp; install (Rust — 2.63 MiB binary)</span>
-<span class="t-prompt">$</span> git clone https://github.com/PremModhaOfficial/pacbolt.git &amp;&amp; cd pacbolt/rust
-<span class="t-prompt">$</span> cargo build --release
-<span class="t-prompt">$</span> install -m 0755 target/release/pacbolt ~/.local/bin/pacbolt
-
-<span class="t-dim"># 1. Inspect bottlenecks (read-only)</span>
-<span class="t-prompt">$</span> pacbolt diagnose
-
-<span class="t-dim"># 2. Benchmark &amp; atomically update mirrors (keeps timestamped backup)</span>
-<span class="t-prompt">$</span> sudo ~/.local/bin/pacbolt mirrors --top 10 --apply
-
-<span class="t-dim"># 3. Preview, then apply safe pacman + makepkg.conf.d + reflector tuning</span>
-<span class="t-prompt">$</span> pacbolt tune
-<span class="t-prompt">$</span> sudo ~/.local/bin/pacbolt tune --apply
-
-<span class="t-dim"># 4. Run full accelerated official + AUR update</span>
-<span class="t-prompt">$</span> pacbolt update</pre>
+      <div class="verdict-item">
+        <h4>~2.6× lower peak RAM</h4>
+        <p>Rust peaked at <strong>5.5 MiB RSS</strong> vs. 14.1 MiB in Go and 14.6 MiB in Blood, a clean non-overlapping win across all 3 rounds.</p>
+      </div>
+      <div class="verdict-item">
+        <h4>Honest tradeoffs</h4>
+        <p>Blood edged out the 2-layer AUR build median (12.1s vs. 13.2s) and prefetch/install overlapped across languages, but Blood's pre-alpha HTTP client buffered whole downloads in RAM over an unaudited TLS stack.</p>
+      </div>
     </div>
+
+    <p class="footnote">
+      * Contest table reflects pre-TUI core commit <code class="inline">8efcf2e</code> (2.09 MiB). Adding the live Ratatui split-pane Gantt TUI and local metrics brings current <code class="inline">HEAD</code> to <strong>2.63 MiB</strong> stripped. Reproduce anytime with <code class="inline">./e2e/run.sh --rounds 3</code>.
+    </p>
   </section>
 
-  <footer class="footer-note">
-    <span>Verified on real Arch Linux (<code class="inline">archlinux:base-devel</code> via Kiri, 4-CPU rotated medians).</span>
-    <span><a href="https://github.com/PremModhaOfficial/pacbolt">github.com/PremModhaOfficial/pacbolt</a> · <a href="./assets/CREDITS.md">Audio Credits</a></span>
-  </footer>
+  <!-- INSTALL -->
+  <section class="block" id="install">
+    <div class="section-head">
+      <p class="section-label">Get started</p>
+      <h2>Install in under a minute</h2>
+      <p class="section-lead">
+        Build straight from source with Cargo or install as a native Arch package via <code class="inline">makepkg</code>. Prebuilt GitHub Releases and AUR <code class="inline">pacbolt-bin</code> ship with the first tagged release.
+      </p>
+    </div>
+
+    <div class="install-card">
+      <div class="install-top">
+        <div class="tab-bar" role="tablist" aria-label="Install method">
+          <button class="tab-btn active" data-install="source" role="tab" aria-selected="true">From source (Cargo)</button>
+          <button class="tab-btn" data-install="pkgbuild" role="tab" aria-selected="false">Arch PKGBUILD</button>
+          <button class="tab-btn" data-install="completions" role="tab" aria-selected="false">Shell completions</button>
+        </div>
+        <button class="copy-btn" id="copy-install">Copy</button>
+      </div>
+      <pre class="term" id="install-code"></pre>
+    </div>
+
+    <div class="workflow-strip" aria-label="First run workflow">
+      <div class="step-card">
+        <span class="step-cmd">1. pacbolt diagnose</span>
+        <span class="step-desc">Read-only check of your mirrors, pacman, and AUR setup.</span>
+      </div>
+      <div class="step-card">
+        <span class="step-cmd">2. sudo pacbolt mirrors --apply</span>
+        <span class="step-desc">Ranks fast mirrors and writes your mirrorlist with a backup.</span>
+      </div>
+      <div class="step-card">
+        <span class="step-cmd">3. sudo pacbolt tune --apply</span>
+        <span class="step-desc">Enables parallel downloads and multi-core AUR builds safely.</span>
+      </div>
+      <div class="step-card">
+        <span class="step-cmd">4. pacbolt update</span>
+        <span class="step-desc">Runs parallel prefetch, atomic pacman -Syu, and AUR updates.</span>
+      </div>
+    </div>
+  </section>
 
 </main>
 
+<footer>
+  <div class="container footer-inner">
+    <span>pacbolt: open-source Arch Linux updater built in Rust.</span>
+    <div class="footer-links">
+      <a href="https://github.com/PremModhaOfficial/pacbolt">GitHub</a>
+      <a href="https://github.com/PremModhaOfficial/pacbolt/blob/main/DESIGN.md">Design &amp; Invariants</a>
+      <a href="https://github.com/PremModhaOfficial/pacbolt/tree/main/e2e">Arch E2E Suite</a>
+      <a href="./assets/CREDITS.md">Audio Credits</a>
+    </div>
+  </div>
+</footer>
+
 <script>
+  const MEDIA = {
+    tui: {
+      title: "pacbolt update · live Ratatui Gantt TUI",
+      desc: "Real pacbolt update run inside an isolated Arch container: parallel mirror prefetch, atomic pacman -Syu, and concurrent AUR build layers.",
+      poster: "./assets/tui-demo-frame.png",
+      sources: [{ src: "./assets/tui-demo.mp4", type: "video/mp4" }],
+      muted: true,
+      loop: true
+    },
+    film: {
+      title: "pacbolt · 20-second launch film",
+      desc: "20-second launch film (WebM VP9 + H.264 MP4). Audio: Sascha Ende (CC BY 4.0) & Kenney (CC0).",
+      poster: "./assets/brag.jpg",
+      sources: [
+        { src: "./assets/brag.webm", type: "video/webm" },
+        { src: "./assets/brag.mp4", type: "video/mp4" }
+      ],
+      muted: false,
+      loop: false
+    }
+  };
+
+  const heroVideo = document.getElementById("hero-video");
+  const stageTitle = document.getElementById("stage-title");
+  const stageDesc = document.getElementById("stage-desc");
+  const mediaBtns = document.querySelectorAll(".media-btn");
+
+  mediaBtns.forEach(btn => {
+    btn.addEventListener("click", () => {
+      const m = MEDIA[btn.dataset.media];
+      mediaBtns.forEach(b => {
+        const active = b === btn;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-selected", active ? "true" : "false");
+      });
+      stageTitle.textContent = m.title;
+      stageDesc.textContent = m.desc;
+      heroVideo.poster = m.poster;
+      heroVideo.muted = m.muted;
+      heroVideo.loop = m.loop;
+      heroVideo.innerHTML = m.sources.map(s => `<source src="${s.src}" type="${s.type}" />`).join("");
+      heroVideo.load();
+      heroVideo.play().catch(() => {});
+    });
+  });
+
   const TABS = {
-    diagnose:
-`<span class="t-prompt">$</span> pacbolt diagnose
-<span class="t-dim">==> Auditing Arch Linux update pipeline (16 CPUs, 15.3 GiB RAM, /tmp tmpfs 7.6 GiB free)</span>
+    update: {
+      desc: "<strong>pacbolt update</strong> downloads packages across your fastest mirrors in parallel, hands off to real sudo pacman -Syu, and compiles AUR updates in parallel layers.",
+      out: `<span class="t-prompt">$</span> pacbolt update -j 8
+<span class="t-dim">==> Syncing isolated temp database (live /var/lib/pacman/sync untouched)...</span>
+<span class="t-dim">==> Checking 51 AUR packages in the background...</span>
+<span class="t-dim">==> Prefetching 18 packages (142.4 MiB) across 5 fast mirrors...</span>
+    [18/18 pkgs] 100.0% | 142.4/142.4 MiB | <span class="t-ok">19.8 MiB/s</span> | cached=3 fail=0
+<span class="t-ok">==> 0 stalls · 1 slow mirror bypassed · 18 signatures verified</span>
+<span class="t-dim">==> Handing off to real: sudo pacman -Syu --needed</span>
+<span class="t-ok">==> Official packages updated cleanly. Building 3 AUR updates (2 layers)...</span>`
+    },
+    diagnose: {
+      desc: "<strong>pacbolt diagnose</strong> runs a read-only audit to find slow mirrors, single-core AUR build settings, and slow post-install hooks.",
+      out: `<span class="t-prompt">$</span> pacbolt diagnose
+<span class="t-dim">==> Checking Arch update pipeline (16 CPUs, 15.3 GiB RAM, /tmp tmpfs 7.6 GiB free)</span>
 
-<span class="t-crit">[CRITICAL]</span> Active mirrorlist: 4/5 mirrors failed; #1 crawled at 0.61 MiB/s (1079ms TTFB)
-<span class="t-warn">[WARN]</span>     reflector.conf uses '--sort age' (unbenchmarked) and overwrites mirrorlist
-<span class="t-warn">[WARN]</span>     makepkg.conf: MAKEFLAGS unset (single-core AUR builds) &amp; OPTIONS includes 'debug'
+<span class="t-crit">[CRITICAL]</span> Active mirrorlist: 4/5 mirrors failed; #1 crawled at 0.61 MiB/s (1079ms)
+<span class="t-warn">[WARN]</span>     reflector.conf sorts by age instead of speed
+<span class="t-warn">[WARN]</span>     makepkg.conf: MAKEFLAGS unset (AUR compiles on 1 core) &amp; debug packages enabled
 <span class="t-warn">[WARN]</span>     pacman.conf: ParallelDownloads = 5 (recommended: 10)
-<span class="t-warn">[WARN]</span>     AUR source builds with -bin alternatives found: yay, paru, spicetify-marketplace
-<span class="t-ok">[OK]</span>       /tmp mounted on tmpfs (7.6 GiB free — ideal for BUILDDIR=/tmp/makepkg)`,
+<span class="t-warn">[WARN]</span>     Source AUR packages with prebuilt -bin swaps: yay, paru, spicetify-marketplace
+<span class="t-ok">[OK]</span>       /tmp is on tmpfs (7.6 GiB free, great for fast RAM builds)`
+    },
+    mirrors: {
+      desc: "<strong>pacbolt mirrors</strong> screens nearby mirrors for response time, races the fastest finalists for real throughput, and rejects dead or captive-portal servers.",
+      out: `<span class="t-prompt">$</span> pacbolt mirrors --top 5 --timeout 3
+<span class="t-dim">==> Screening 32 HTTPS mirrors, then racing the top 12 for real download speed...</span>
 
-    mirrors:
-`<span class="t-prompt">$</span> pacbolt mirrors --top 5 --timeout 3
-<span class="t-dim">==> Stage 1: TTFB screening 32 geo-diverse HTTPS mirrors...</span>
-<span class="t-dim">==> Stage 2: Throughput race (top 12 finalists, rejecting 503 &amp; HTML captive portals)...</span>
-
-  #  Mirror                                  Country   TTFB     Speed
+  #  Mirror                                  Country   Ping     Speed
   1  archlinux.kushwanthreddy.com            IN        56ms     <span class="t-ok">5.46 MiB/s</span>
   2  mirror.sahil.world                      IN        64ms     <span class="t-ok">4.92 MiB/s</span>
   3  sg.mirrors.cicku.me                     SG        81ms     <span class="t-ok">4.68 MiB/s</span>
   4  mirror.aktkn.sg                         SG        89ms     <span class="t-ok">4.41 MiB/s</span>
   5  jp.mirrors.cicku.me                     JP       118ms     <span class="t-ok">3.87 MiB/s</span>
 
-<span class="t-ok">==> 9.0× throughput gain &amp; 19.3× lower latency vs current #1 mirror. Pass --apply to write atomically.</span>`,
+<span class="t-ok">==> 9.0× faster throughput &amp; 19.3× lower ping vs. current #1 mirror. Add --apply to save.</span>`
+    },
+    aur: {
+      desc: "<strong>pacbolt aur --bin-alts</strong> finds slow source-compiled AUR packages that have faster prebuilt <code class=\"inline\">-bin</code> alternatives.",
+      out: `<span class="t-prompt">$</span> pacbolt aur --bin-alts
+<span class="t-dim">==> Scanning 51 foreign packages for prebuilt -bin alternatives...</span>
 
-    update:
-`<span class="t-prompt">$</span> pacbolt update -j 8
-<span class="t-dim">==> [pacman] Syncing isolated database (safe checkupdates mode, mtime preserved)...</span>
-<span class="t-dim">==> [aur]    Background AUR RPC v5 check started (51 foreign packages)...</span>
-<span class="t-dim">==> [pacman] Prefetching 18 packages (142.4 MiB) across 5 mirrors (concurrency=8)...</span>
-    [18/18 pkgs] 100.0% | 142.4/142.4 MiB | <span class="t-ok">19.8 MiB/s</span> | cached=3 fail=0
-<span class="t-ok">==> [pacman] Multi-mirror pool: 0 stalls, 1 dead mirror circuit-broken, 18 .sig verified</span>
-<span class="t-dim">==> [pacman] Handing off to atomic: sudo pacman -Syu --needed</span>
-<span class="t-ok">==> [pacman] Official repos upgraded cleanly. Proceeding to 3 AUR updates (2 layers)...</span>`,
+  Installed Source Pkg      Prebuilt Alternative        Votes   What you skip
+  yay                       <span class="t-ok">yay-bin</span>                     2,410   full Go toolchain compile
+  paru                      <span class="t-ok">paru-bin</span>                    1,890   full Rust release compile
+  spicetify-marketplace     <span class="t-ok">spicetify-marketplace-bin</span>     312   Node/esbuild bundle
 
-    aur:
-`<span class="t-prompt">$</span> pacbolt aur --bin-alts
-<span class="t-dim">==> Querying AUR RPC v5 for prebuilt -bin alternatives (51 foreign packages)...</span>
-
-  Installed Source Pkg      Prebuilt Alternative        Votes   Savings
-  yay                       <span class="t-ok">yay-bin</span>                     2,410   skips full Go toolchain compile
-  paru                      <span class="t-ok">paru-bin</span>                    1,890   skips full Rust release compile
-  spicetify-marketplace     <span class="t-ok">spicetify-marketplace-bin</span>     312   skips Node/esbuild bundle
-
-<span class="t-dim">Tip: Review PKGBUILDs before swapping; pacbolt aur always invalidates sudo (-k) before makepkg.</span>`,
-
-    tune:
-`<span class="t-prompt">$</span> pacbolt tune
+<span class="t-dim">Always review PKGBUILDs before swapping; pacbolt runs sudo -k before every makepkg build.</span>`
+    },
+    tune: {
+      desc: "<strong>pacbolt tune</strong> previews clean config diffs first; <code class=\"inline\">--apply</code> validates every file and rolls back automatically if anything fails.",
+      out: `<span class="t-prompt">$</span> pacbolt tune
 <span class="t-dim">--- /etc/pacman.conf</span>
-<span class="t-dim">+++ /etc/pacman.conf (staged · validated by pacman-conf)</span>
+<span class="t-dim">+++ /etc/pacman.conf (validated with pacman-conf)</span>
 -ParallelDownloads = 5
 +<span class="t-ok">ParallelDownloads = 10</span>
 
-<span class="t-dim">+++ /etc/makepkg.conf.d/99-pacbolt.conf (validated by bash -n)</span>
+<span class="t-dim">+++ /etc/makepkg.conf.d/99-pacbolt.conf (validated with bash -n)</span>
 +<span class="t-ok">MAKEFLAGS="-j$(nproc)"</span>
 +<span class="t-ok">OPTIONS=(strip docs !libtool !staticlibs emptydirs zipman purge !debug lto)</span>
 +<span class="t-ok">COMPRESSZST=(zstd -c -T0 --auto-threads=logical -)</span>
@@ -760,37 +1395,91 @@
 <span class="t-dim">--- /etc/xdg/reflector/reflector.conf</span>
 ---sort age --ipv4 # keep-me
 +<span class="t-ok">--sort rate --ipv4 # keep-me</span>`
+    }
   };
 
+  const tabDesc = document.getElementById("tab-desc");
   const termOut = document.getElementById("term-out");
-  const btns = document.querySelectorAll(".tab-btn");
+  const cmdBtns = document.querySelectorAll("[data-tab]");
+
   function showTab(key) {
-    termOut.innerHTML = TABS[key];
-    btns.forEach(b => {
+    tabDesc.innerHTML = TABS[key].desc;
+    termOut.innerHTML = TABS[key].out;
+    cmdBtns.forEach(b => {
       const active = b.dataset.tab === key;
       b.classList.toggle("active", active);
       b.setAttribute("aria-selected", active ? "true" : "false");
     });
   }
-  btns.forEach(b => b.addEventListener("click", () => showTab(b.dataset.tab)));
-  showTab("diagnose");
+  cmdBtns.forEach(b => b.addEventListener("click", () => showTab(b.dataset.tab)));
+  showTab("update");
 
-  document.getElementById("copy-qs").addEventListener("click", function () {
-    const raw = [
-      "git clone https://github.com/PremModhaOfficial/pacbolt.git && cd pacbolt/rust",
-      "cargo build --release",
-      "install -m 0755 target/release/pacbolt ~/.local/bin/pacbolt",
-      "pacbolt diagnose",
-      "sudo ~/.local/bin/pacbolt mirrors --top 10 --apply",
-      "pacbolt tune && sudo ~/.local/bin/pacbolt tune --apply",
-      "pacbolt update"
-    ].join("\n");
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(raw).then(() => {
-        this.textContent = "Copied!";
-        setTimeout(() => { this.textContent = "Copy commands"; }, 1400);
-      }).catch(() => {});
+  const INSTALLS = {
+    source: {
+      raw: `git clone https://github.com/PremModhaOfficial/pacbolt.git
+cd pacbolt/rust
+cargo build --release --locked
+sudo install -m 0755 target/release/pacbolt /usr/bin/pacbolt`,
+      html: `<span class="t-dim"># Build the Rust binary from source and install to /usr/bin</span>
+<span class="t-prompt">$</span> git clone https://github.com/PremModhaOfficial/pacbolt.git
+<span class="t-prompt">$</span> cd pacbolt/rust
+<span class="t-prompt">$</span> cargo build --release --locked
+<span class="t-prompt">$</span> sudo install -m 0755 target/release/pacbolt /usr/bin/pacbolt`
+    },
+    pkgbuild: {
+      raw: `git clone https://github.com/PremModhaOfficial/pacbolt.git
+cd pacbolt/packaging/aur/pacbolt-git
+makepkg -si`,
+      html: `<span class="t-dim"># Build &amp; install as a proper Arch package (includes bash/zsh/fish/nu completions)</span>
+<span class="t-prompt">$</span> git clone https://github.com/PremModhaOfficial/pacbolt.git
+<span class="t-prompt">$</span> cd pacbolt/packaging/aur/pacbolt-git
+<span class="t-prompt">$</span> makepkg -si`
+    },
+    completions: {
+      raw: `# Fish
+pacbolt completions fish > ~/.config/fish/completions/pacbolt.fish
+
+# Zsh
+mkdir -p ~/.zfunc && pacbolt completions zsh > ~/.zfunc/_pacbolt
+
+# Bash
+mkdir -p ~/.local/share/bash-completion/completions
+pacbolt completions bash > ~/.local/share/bash-completion/completions/pacbolt`,
+      html: `<span class="t-dim"># Generate completions for bash, zsh, fish, nushell, elvish, or powershell</span>
+<span class="t-dim"># Fish</span>
+<span class="t-prompt">$</span> pacbolt completions fish &gt; ~/.config/fish/completions/pacbolt.fish
+
+<span class="t-dim"># Zsh</span>
+<span class="t-prompt">$</span> mkdir -p ~/.zfunc &amp;&amp; pacbolt completions zsh &gt; ~/.zfunc/_pacbolt
+
+<span class="t-dim"># Bash</span>
+<span class="t-prompt">$</span> mkdir -p ~/.local/share/bash-completion/completions
+<span class="t-prompt">$</span> pacbolt completions bash &gt; ~/.local/share/bash-completion/completions/pacbolt`
     }
+  };
+
+  let activeInstall = "source";
+  const installCode = document.getElementById("install-code");
+  const installBtns = document.querySelectorAll("[data-install]");
+  const copyBtn = document.getElementById("copy-install");
+
+  function showInstall(key) {
+    activeInstall = key;
+    installCode.innerHTML = INSTALLS[key].html;
+    installBtns.forEach(b => {
+      const active = b.dataset.install === key;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-selected", active ? "true" : "false");
+    });
+  }
+  installBtns.forEach(b => b.addEventListener("click", () => showInstall(b.dataset.install)));
+  showInstall("source");
+
+  copyBtn.addEventListener("click", () => {
+    navigator.clipboard?.writeText(INSTALLS[activeInstall].raw).then(() => {
+      copyBtn.textContent = "Copied!";
+      setTimeout(() => { copyBtn.textContent = "Copy"; }, 1400);
+    }).catch(() => {});
   });
 </script>
 </body>
