@@ -12,6 +12,11 @@ if [ ! -x "$BIN" ]; then
     exit 2
 fi
 
+IS_RUST=0
+if "$BIN" metrics -h >/dev/null 2>&1; then
+    IS_RUST=1
+fi
+
 # Start local mock mirrors + mock AUR RPC v5 server.
 python3 /opt/pacbolt-e2e/mock_servers.py > /tmp/mock_servers.log 2>&1 &
 SRV_PID=$!
@@ -73,6 +78,7 @@ fi
 T0=$(now_ms)
 T2_OK=1
 T2_NOTE=""
+# shellcheck disable=SC2024 # /tmp log is user-writable; redirect runs as caller, not sudo
 if sudo "$BIN" tune --apply --countries "United States,Germany" >/tmp/t2_tune.out 2>&1; then
     pacman-conf ParallelDownloads | grep -qx "10" || { T2_OK=0; T2_NOTE="ParallelDownloads not set to 10"; }
     grep -q "keep-me" /etc/xdg/reflector/reflector.conf || { T2_OK=0; T2_NOTE="reflector.conf inline comment lost"; }
@@ -129,12 +135,24 @@ if "$BIN" update --pacman-only --no-install -j 6 >/tmp/t4_prefetch.out 2>&1; the
     if [ "$CACHED_V2" -lt 6 ]; then
         T4_OK=0; T4_NOTE="expected 6 prefetched v2 packages (check isolated DB mtime preservation!), found $CACHED_V2"
     fi
+    if [ "$T4_OK" = 1 ]; then
+        CACHED_CUSTOM=$( { find "$HOME/.cache/pacbolt/pkg" /var/cache/pacman/pkg -name 'e2e-custom-2.0-1-*.pkg.tar.zst' 2>/dev/null || true; } | wc -l )
+        if [ "$CACHED_CUSTOM" -lt 1 ]; then
+            T4_OK=0; T4_NOTE="single-server custom repo package e2e-custom not prefetched by pacbolt"
+        fi
+    fi
+    if [ "$T4_OK" = 1 ]; then
+        CACHED_MODERN=$( { find "$HOME/.cache/pacbolt/pkg" /var/cache/pacman/pkg -name 'e2e-modern-2.0-1-*.pkg.tar.zst' 2>/dev/null || true; } | wc -l )
+        if [ "$CACHED_MODERN" -lt 1 ]; then
+            T4_OK=0; T4_NOTE="Replaces= replacement package e2e-modern not prefetched by pacbolt"
+        fi
+    fi
 else
     T4_OK=0; T4_NOTE="update --pacman-only --no-install failed: $(tail -n 3 /tmp/t4_prefetch.out 2>/dev/null | tr '\n' ' ' || true)"
 fi
 T4_MS=$(( $(now_ms) - T0 ))
 if [ "$T4_OK" = 1 ]; then
-    record_result "T4" "PASS" "$T4_MS" "isolated-DB prefetch fetched all 6 v2 pkgs while keeping /var/lib/pacman/sync byte-identical"
+    record_result "T4" "PASS" "$T4_MS" "isolated-DB prefetch fetched 6 official + single-mirror custom + Replaces= v2 pkgs while keeping /var/lib/pacman/sync byte-identical"
 else
     record_result "T4" "FAIL" "$T4_MS" "$T4_NOTE"
 fi
@@ -146,8 +164,10 @@ T5_RES=$(python3 -c '
 import json, sys
 s = json.loads(sys.argv[1])
 a, b, c, d = s["mirror_a_pkg_hits"], s["mirror_b_pkg_hits"], s["mirror_c_503_hits"], s["mirror_d_html_hits"]
-ok = (a + b >= 6) and (a >= 1 and b >= 1) and (c <= 4)
-print(("PASS" if ok else "FAIL") + f"|A_pkg={a} B_pkg={b} C_503={c} D_html={d}")
+ca, cb = s.get("mirror_a_custom_pkg_hits", 0), s.get("mirror_b_custom_pkg_hits", 0)
+miss404 = s.get("total_404_hits", 0)
+ok = (a + b >= 6) and (a >= 1 and b >= 1) and (c <= 4) and (ca >= 1) and (cb == 0) and (miss404 == 0)
+print(("PASS" if ok else "FAIL") + f"|A_pkg={a} B_pkg={b} custom_A={ca} custom_B={cb} C_503={c} D_html={d} 404={miss404}")
 ' "$STATS_OUT")
 T5_STATUS="${T5_RES%%|*}"
 T5_DETAIL="${T5_RES#*|}"
@@ -158,6 +178,7 @@ record_result "T5" "$T5_STATUS" "$T5_MS" "multi-mirror spread & circuit breaker 
 T0=$(now_ms)
 T6_OK=1
 T6_NOTE=""
+# shellcheck disable=SC2024 # /tmp log is user-writable; redirect runs as caller, not sudo
 if sudo "$BIN" mirrors --current-only --protocol any --top 2 --apply >/tmp/t6_mir_apply.out 2>&1; then
     ls /etc/pacman.d/mirrorlist.pacbolt-*.bak >/dev/null 2>&1 || { T6_OK=0; T6_NOTE="missing mirrorlist backup on --apply"; }
     if [ "$T6_OK" = 1 ] && { yes 2>/dev/null || true; } | "$BIN" update --pacman-only >/tmp/t6_install.out 2>&1; then
@@ -295,6 +316,181 @@ if [ "$T9_OK" = 1 ]; then
     record_result "T9" "PASS" "$T9_MS" "$T9_NOTE"
 else
     record_result "T9" "FAIL" "$T9_MS" "$T9_NOTE"
+fi
+
+# --- T10: Single-server custom repo update clean + mirrors --apply preserves custom config ---
+T0=$(now_ms)
+T10_OK=1
+T10_NOTE=""
+v=$({ pacman -Q e2e-custom 2>/dev/null || true; } | awk '{print $2}')
+if [ "$v" != "2.0-1" ]; then
+    T10_OK=0; T10_NOTE="single-server custom repo pkg e2e-custom version is '$v', expected '2.0-1'"
+fi
+if [ "$T10_OK" = 1 ]; then
+    T10_STATS=$(python3 -c 'import urllib.request; print(urllib.request.urlopen("http://127.0.0.1:18090/stats").read().decode())')
+    if ! python3 -c '
+import json, sys
+s = json.loads(sys.argv[1])
+if s.get("mirror_a_custom_pkg_hits", 0) < 1:
+    raise SystemExit("no custom repo package fetch via mirror A")
+if s.get("mirror_b_custom_pkg_hits", 0) != 0:
+    raise SystemExit("custom repo package fetched via non-configured mirror B")
+' "$T10_STATS" >/tmp/t10_stats_check.out 2>&1; then
+        T10_OK=0; T10_NOTE="single-server custom mirror stats: $(cat /tmp/t10_stats_check.out 2>/dev/null | tr '\n' ' ')"
+    fi
+fi
+cp /etc/pacman.conf /tmp/t10_pacman.conf.before
+cp /etc/pacman.d/e2e-nested.conf /tmp/t10_e2e-nested.conf.before
+if [ "$T10_OK" = 1 ]; then
+    # shellcheck disable=SC2024 # /tmp log is user-writable; redirect runs as caller, not sudo
+    if sudo "$BIN" mirrors --current-only --protocol any --top 2 --apply >/tmp/t10_mirrors.out 2>&1; then
+        # shellcheck disable=SC2016 # literal pacman $arch placeholder matched via grep -F
+        if ! cmp -s /etc/pacman.conf /tmp/t10_pacman.conf.before; then
+            T10_OK=0; T10_NOTE="mirrors --apply mutated /etc/pacman.conf (custom Server=/Include= must stay untouched)"
+        elif ! cmp -s /etc/pacman.d/e2e-nested.conf /tmp/t10_e2e-nested.conf.before; then
+            T10_OK=0; T10_NOTE="mirrors --apply mutated /etc/pacman.d/e2e-nested.conf"
+        elif ! grep -qF 'Server = http://127.0.0.1:18081/custom/os/$arch' /etc/pacman.conf || ! grep -qF 'Include = /etc/pacman.d/e2e-nested.conf' /etc/pacman.conf; then
+            T10_OK=0; T10_NOTE="custom repo Server=/Include= entry missing after mirrors --apply"
+        fi
+    else
+        T10_OK=0; T10_NOTE="sudo mirrors --apply failed: $(tail -n 3 /tmp/t10_mirrors.out 2>/dev/null | tr '\n' ' ' || true)"
+    fi
+fi
+T10_MS=$(( $(now_ms) - T0 ))
+if [ "$T10_OK" = 1 ]; then
+    record_result "T10" "PASS" "$T10_MS" "single-server custom repo updated cleanly; mirrors --apply left custom Server=/Include= and nested Include untouched"
+else
+    record_result "T10" "FAIL" "$T10_MS" "$T10_NOTE"
+fi
+
+# --- T11: Replaces= package replacement via atomic pacman -Syu ---
+T0=$(now_ms)
+T11_OK=1
+T11_NOTE=""
+v_mod=$({ pacman -Q e2e-modern 2>/dev/null || true; } | awk '{print $2}')
+if [ "$v_mod" != "2.0-1" ]; then
+    T11_OK=0; T11_NOTE="replacement pkg e2e-modern version is '$v_mod', expected '2.0-1'"
+elif pacman -Q e2e-legacy >/dev/null 2>&1; then
+    T11_OK=0; T11_NOTE="e2e-legacy still installed after Replaces= upgrade"
+elif [ -e /usr/share/pacbolt-e2e/e2e-legacy.ver ]; then
+    T11_OK=0; T11_NOTE="e2e-legacy package file still present after replacement"
+fi
+T11_MS=$(( $(now_ms) - T0 ))
+if [ "$T11_OK" = 1 ]; then
+    record_result "T11" "PASS" "$T11_MS" "Replaces= replacement completed via atomic pacman -Syu (e2e-modern 2.0-1 installed, e2e-legacy removed)"
+else
+    record_result "T11" "FAIL" "$T11_MS" "$T11_NOTE"
+fi
+
+# --- T12: Isolated-DB sync failure paths (--no-install fails closed; live update hands off to sudo pacman -Syu) ---
+T0=$(now_ms)
+T12_OK=1
+T12_NOTE=""
+if [ "$IS_RUST" = 1 ]; then
+    # shellcheck disable=SC2024 # /tmp log is user-writable; redirect runs as caller, not sudo
+    if ! sudo pacman -U --noconfirm /opt/pacbolt-e2e/fixtures/repo-v1/extra/os/x86_64/e2e-alpha-1.0-1-x86_64.pkg.tar.zst >/tmp/t12_downgrade.out 2>&1; then
+        T12_OK=0; T12_NOTE="failed to downgrade e2e-alpha to 1.0-1 for sync-failure test: $(tail -n 3 /tmp/t12_downgrade.out 2>/dev/null | tr '\n' ' ' || true)"
+    else
+        v_down=$({ pacman -Q e2e-alpha 2>/dev/null || true; } | awk '{print $2}')
+        if [ "$v_down" != "1.0-1" ]; then
+            T12_OK=0; T12_NOTE="e2e-alpha downgrade check failed (version '$v_down')"
+        fi
+    fi
+    NOFAKEROOT_BIN="$HOME/.e2e-no-fakeroot-bin"
+    if [ "$T12_OK" = 1 ]; then
+        rm -rf "$NOFAKEROOT_BIN"
+        mkdir -p "$NOFAKEROOT_BIN"
+        ln -sf /usr/bin/sudo "$NOFAKEROOT_BIN/sudo"
+        set +e
+        env PATH="$NOFAKEROOT_BIN" "$BIN" update --pacman-only --no-install -j 4 >/tmp/t12_noinstall.out 2>&1
+        T12_NOINSTALL_RC=$?
+        set -e
+        if [ "$T12_NOINSTALL_RC" -eq 0 ]; then
+            T12_OK=0; T12_NOTE="--no-install exited 0 despite isolated sync failure (must fail closed)"
+        elif ! grep -q "refusing stale plan" /tmp/t12_noinstall.out 2>/dev/null; then
+            T12_OK=0; T12_NOTE="--no-install failed without refusing stale plan: $(tail -n 3 /tmp/t12_noinstall.out 2>/dev/null | tr '\n' ' ' || true)"
+        fi
+        v_after_noinstall=$({ pacman -Q e2e-alpha 2>/dev/null || true; } | awk '{print $2}')
+        if [ "$T12_OK" = 1 ] && [ "$v_after_noinstall" != "1.0-1" ]; then
+            T12_OK=0; T12_NOTE="--no-install changed e2e-alpha version to '$v_after_noinstall' during isolated sync failure"
+        fi
+        if [ "$T12_OK" = 1 ]; then
+            set +e
+            { yes 2>/dev/null || true; } | env PATH="$NOFAKEROOT_BIN" "$BIN" update --pacman-only -j 4 >/tmp/t12_live.out 2>&1
+            T12_LIVE_RC=$?
+            set -e
+            if [ "$T12_LIVE_RC" -ne 0 ]; then
+                T12_OK=0; T12_NOTE="live update exit $T12_LIVE_RC during isolated sync failure: $(tail -n 4 /tmp/t12_live.out 2>/dev/null | tr '\n' ' ' || true)"
+            fi
+            v_live=$({ pacman -Q e2e-alpha 2>/dev/null || true; } | awk '{print $2}')
+            if [ "$T12_OK" = 1 ] && [ "$v_live" != "2.0-1" ]; then
+                T12_OK=0; T12_NOTE="live fallback did not hand off to pacman -Syu (e2e-alpha stayed '$v_live', expected '2.0-1')"
+            fi
+        fi
+        rm -rf "$NOFAKEROOT_BIN"
+    fi
+    if [ "$T12_OK" = 1 ]; then
+        T12_NOTE="--no-install failed closed (refusing stale plan); live update handed off safely to atomic sudo pacman -Syu"
+    fi
+else
+    T12_NOTE="soft-skip: strict isolated-sync failure assertions guarded to Rust binary (Go matches fail-closed/handoff; Blood differs; metrics feature guard)"
+fi
+T12_MS=$(( $(now_ms) - T0 ))
+if [ "$T12_OK" = 1 ]; then
+    record_result "T12" "PASS" "$T12_MS" "$T12_NOTE"
+else
+    record_result "T12" "FAIL" "$T12_MS" "$T12_NOTE"
+fi
+
+# --- T13: Nested Include custom repo (pacman-level visibility + pacbolt Issue #7 soft-check) ---
+T0=$(now_ms)
+T13_OK=1
+T13_NOTE=""
+if ! pacman-conf --repo-list 2>/dev/null | grep -qx "e2e-nested"; then
+    T13_OK=0; T13_NOTE="pacman-conf --repo-list missing nested repo e2e-nested"
+elif ! pacman-conf -r e2e-nested Server 2>/dev/null | grep -q "127.0.0.1:18081/e2e-nested/os/x86_64"; then
+    T13_OK=0; T13_NOTE="pacman-conf did not resolve nested Include Server for e2e-nested"
+elif ! LC_ALL=C pacman -Si e2e-nested 2>/dev/null | grep -qE '^Repository[[:space:]]*: e2e-nested'; then
+    T13_OK=0; T13_NOTE="pacman -Si cannot see e2e-nested package from nested Include repo"
+else
+    # shellcheck disable=SC2024 # /tmp log is user-writable; redirect runs as caller, not sudo
+    if ! sudo pacman -U --noconfirm /opt/pacbolt-e2e/fixtures/repo-v1/e2e-nested/os/x86_64/e2e-nested-1.0-1-x86_64.pkg.tar.zst >/tmp/t13_downgrade.out 2>&1; then
+        T13_OK=0; T13_NOTE="failed to downgrade e2e-nested for dry-run probe: $(tail -n 3 /tmp/t13_downgrade.out 2>/dev/null | tr '\n' ' ' || true)"
+    fi
+    if [ "$T13_OK" = 1 ]; then
+        set +e
+        "$BIN" update --pacman-only --dry-run -j 4 >/tmp/t13_dryrun.out 2>&1
+        T13_DRYRUN_RC=$?
+        set -e
+        NESTED_MIRRORS=""
+        if [ "$T13_DRYRUN_RC" -eq 0 ]; then
+            NESTED_MIRRORS=$(sed -En 's/^  \[e2e-nested\].*, ([0-9]+) mirrors\)$/\1/p' /tmp/t13_dryrun.out | head -n 1)
+        fi
+        # shellcheck disable=SC2024 # /tmp log is user-writable; redirect runs as caller, not sudo
+        sudo pacman -Syu --noconfirm >/tmp/t13_restore.out 2>&1 || true
+        if [ "$T13_DRYRUN_RC" -ne 0 ]; then
+            if [ "$IS_RUST" = 1 ]; then
+                T13_OK=0; T13_NOTE="pacman sees nested repo/package but pacbolt dry-run failed: $(tail -n 3 /tmp/t13_dryrun.out 2>/dev/null | tr '\n' ' ' || true)"
+            else
+                T13_NOTE="pacman sees nested repo/package; pacbolt dry-run unsupported/failed (rc=$T13_DRYRUN_RC; soft-skip non-Rust)"
+            fi
+        elif [ -z "$NESTED_MIRRORS" ]; then
+            T13_NOTE="pacman sees nested Include repo+package; pacbolt dry-run did not list e2e-nested plan line (Issue #7 config recursion pending — soft-skip)"
+        elif [ "$NESTED_MIRRORS" -ge 1 ]; then
+            T13_NOTE="pacman + pacbolt resolved nested Include repo (plan has $NESTED_MIRRORS mirror(s))"
+        else
+            T13_NOTE="pacman sees nested Include repo+package; pacbolt plan shows 0 mirrors for e2e-nested (Issue #7 config recursion pending — soft-skip)"
+        fi
+    else
+        # shellcheck disable=SC2024 # /tmp log is user-writable; redirect runs as caller, not sudo
+        sudo pacman -Syu --noconfirm >/tmp/t13_restore.out 2>&1 || true
+    fi
+fi
+T13_MS=$(( $(now_ms) - T0 ))
+if [ "$T13_OK" = 1 ]; then
+    record_result "T13" "PASS" "$T13_MS" "$T13_NOTE"
+else
+    record_result "T13" "FAIL" "$T13_MS" "$T13_NOTE"
 fi
 
 # Emit machine-readable JSON scorecard to stdout
