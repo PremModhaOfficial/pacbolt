@@ -78,6 +78,7 @@ fi
 T0=$(now_ms)
 T2_OK=1
 T2_NOTE=""
+# shellcheck disable=SC2024 # /tmp log is user-writable; redirect runs as caller, not sudo
 if sudo "$BIN" tune --apply --countries "United States,Germany" >/tmp/t2_tune.out 2>&1; then
     pacman-conf ParallelDownloads | grep -qx "10" || { T2_OK=0; T2_NOTE="ParallelDownloads not set to 10"; }
     grep -q "keep-me" /etc/xdg/reflector/reflector.conf || { T2_OK=0; T2_NOTE="reflector.conf inline comment lost"; }
@@ -177,6 +178,7 @@ record_result "T5" "$T5_STATUS" "$T5_MS" "multi-mirror spread & circuit breaker 
 T0=$(now_ms)
 T6_OK=1
 T6_NOTE=""
+# shellcheck disable=SC2024 # /tmp log is user-writable; redirect runs as caller, not sudo
 if sudo "$BIN" mirrors --current-only --protocol any --top 2 --apply >/tmp/t6_mir_apply.out 2>&1; then
     ls /etc/pacman.d/mirrorlist.pacbolt-*.bak >/dev/null 2>&1 || { T6_OK=0; T6_NOTE="missing mirrorlist backup on --apply"; }
     if [ "$T6_OK" = 1 ] && { yes 2>/dev/null || true; } | "$BIN" update --pacman-only >/tmp/t6_install.out 2>&1; then
@@ -340,7 +342,9 @@ fi
 cp /etc/pacman.conf /tmp/t10_pacman.conf.before
 cp /etc/pacman.d/e2e-nested.conf /tmp/t10_e2e-nested.conf.before
 if [ "$T10_OK" = 1 ]; then
+    # shellcheck disable=SC2024 # /tmp log is user-writable; redirect runs as caller, not sudo
     if sudo "$BIN" mirrors --current-only --protocol any --top 2 --apply >/tmp/t10_mirrors.out 2>&1; then
+        # shellcheck disable=SC2016 # literal pacman $arch placeholder matched via grep -F
         if ! cmp -s /etc/pacman.conf /tmp/t10_pacman.conf.before; then
             T10_OK=0; T10_NOTE="mirrors --apply mutated /etc/pacman.conf (custom Server=/Include= must stay untouched)"
         elif ! cmp -s /etc/pacman.d/e2e-nested.conf /tmp/t10_e2e-nested.conf.before; then
@@ -383,6 +387,7 @@ T0=$(now_ms)
 T12_OK=1
 T12_NOTE=""
 if [ "$IS_RUST" = 1 ]; then
+    # shellcheck disable=SC2024 # /tmp log is user-writable; redirect runs as caller, not sudo
     if ! sudo pacman -U --noconfirm /opt/pacbolt-e2e/fixtures/repo-v1/extra/os/x86_64/e2e-alpha-1.0-1-x86_64.pkg.tar.zst >/tmp/t12_downgrade.out 2>&1; then
         T12_OK=0; T12_NOTE="failed to downgrade e2e-alpha to 1.0-1 for sync-failure test: $(tail -n 3 /tmp/t12_downgrade.out 2>/dev/null | tr '\n' ' ' || true)"
     else
@@ -448,6 +453,7 @@ elif ! pacman-conf -r e2e-nested Server 2>/dev/null | grep -q "127.0.0.1:18081/e
 elif ! LC_ALL=C pacman -Si e2e-nested 2>/dev/null | grep -qE '^Repository[[:space:]]*: e2e-nested'; then
     T13_OK=0; T13_NOTE="pacman -Si cannot see e2e-nested package from nested Include repo"
 else
+    # shellcheck disable=SC2024 # /tmp log is user-writable; redirect runs as caller, not sudo
     if ! sudo pacman -U --noconfirm /opt/pacbolt-e2e/fixtures/repo-v1/e2e-nested/os/x86_64/e2e-nested-1.0-1-x86_64.pkg.tar.zst >/tmp/t13_downgrade.out 2>&1; then
         T13_OK=0; T13_NOTE="failed to downgrade e2e-nested for dry-run probe: $(tail -n 3 /tmp/t13_downgrade.out 2>/dev/null | tr '\n' ' ' || true)"
     fi
@@ -460,6 +466,7 @@ else
         if [ "$T13_DRYRUN_RC" -eq 0 ]; then
             NESTED_MIRRORS=$(sed -En 's/^  \[e2e-nested\].*, ([0-9]+) mirrors\)$/\1/p' /tmp/t13_dryrun.out | head -n 1)
         fi
+        # shellcheck disable=SC2024 # /tmp log is user-writable; redirect runs as caller, not sudo
         sudo pacman -Syu --noconfirm >/tmp/t13_restore.out 2>&1 || true
         if [ "$T13_DRYRUN_RC" -ne 0 ]; then
             if [ "$IS_RUST" = 1 ]; then
@@ -475,6 +482,7 @@ else
             T13_NOTE="pacman sees nested Include repo+package; pacbolt plan shows 0 mirrors for e2e-nested (Issue #7 config recursion pending — soft-skip)"
         fi
     else
+        # shellcheck disable=SC2024 # /tmp log is user-writable; redirect runs as caller, not sudo
         sudo pacman -Syu --noconfirm >/tmp/t13_restore.out 2>&1 || true
     fi
 fi

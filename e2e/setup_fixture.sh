@@ -166,6 +166,7 @@ make_bare_aur_repo() {
     )
 }
 
+# shellcheck disable=SC2016 # literal PKGBUILD body; shell vars expand inside makepkg, not here
 make_bare_aur_repo "aur-libdemo" 'pkgname=aur-libdemo
 pkgver=2.0
 pkgrel=1
@@ -184,6 +185,7 @@ package() {
     echo "aur-libdemo 2.0-1" > "$pkgdir/usr/share/pacbolt-aur/aur-libdemo.ver"
 }'
 
+# shellcheck disable=SC2016 # literal PKGBUILD body; shell vars expand inside makepkg, not here
 make_bare_aur_repo "aur-newdep" 'pkgname=aur-newdep
 pkgver=1.0
 pkgrel=1
@@ -195,6 +197,7 @@ package() {
     echo "aur-newdep 1.0-1" > "$pkgdir/usr/share/pacbolt-aur/aur-newdep.ver"
 }'
 
+# shellcheck disable=SC2016 # literal PKGBUILD body; shell vars expand inside makepkg, not here
 make_bare_aur_repo "aur-appdemo" 'pkgname=aur-appdemo
 pkgver=2.0
 pkgrel=1
@@ -224,6 +227,7 @@ package() {
     echo "aur-appdemo 2.0-1" > "$pkgdir/usr/share/pacbolt-aur/aur-appdemo.ver"
 }'
 
+# shellcheck disable=SC2016 # literal PKGBUILD body; shell vars expand inside makepkg, not here
 make_bare_aur_repo "aur-split" 'pkgbase=aur-split
 pkgname=("aur-split" "aur-split-extra")
 pkgver=2.0
@@ -267,6 +271,7 @@ EOF
 # Clear old official sync DBs (which are unsigned) before syncing our GPG-signed local repos.
 rm -rf /var/lib/pacman/sync/*
 # Temporarily install v1 from file:// repos so local DB has v1 packages and v1 sync DB with 2025-01-01 mtime!
+# shellcheck disable=SC2016 # pacman mirrorlist placeholder $repo/$arch must stay literal
 printf 'Server = file://%s/$repo/os/$arch\n' "$REPO_V1" > /etc/pacman.d/mirrorlist
 pacman -Sy --noconfirm >/dev/null
 pacman -S --noconfirm "${PKGS[@]}" e2e-custom e2e-legacy e2e-nested >/dev/null
