@@ -38,6 +38,8 @@
 | **`pacbolt update`** | Syncs into an isolated `0700` temp DB (preserving exact `mtime`), prefetches official packages in parallel across your fastest mirrors (EWMA + `1/(1+inflight)` scheduler, HTTP `206` resume, stall watchdog, circuit breakers, pipelined `.sig`), overlaps AUR RPC v5 checks, and hands off to atomic `sudo pacman -Syu --needed`. |
 | **`pacbolt aur`** | Batched AUR RPC v5 queries, pure ALPM `vercmp`, virtual `Provides` DAG layering, parallel layer builds with remainder-distributed `MAKEFLAGS`, split-package precision (never installs unwanted sub-packages), `--bin-alts` scanner, and `--devel` VCS tracking. |
 | **`pacbolt tune`** | Dry-run unified diffs by default. With `--apply`, runs transactional 2-phase preflight/stage/validate/rollback across `pacman.conf` (`pacman-conf`), `/etc/makepkg.conf.d/99-pacbolt.conf` (`bash -n`), and token-preserving `reflector.conf` patching. |
+| **`pacbolt metrics`** | Inspects local observability telemetry, phase shares, anomaly detection, latency percentiles, ledger pruning, and Chrome/Perfetto or OTLP/JSON trace exports. |
+| **`pacbolt completions`** | Generates shell completion scripts for `bash`, `zsh`, `fish`, `nushell` (`nu`), `elvish` (`elv`), and `powershell` (`pwsh`/`ps`) from the CLI's single source of truth. |
 
 ---
 
@@ -104,6 +106,36 @@ pacbolt aur --bin-alts
 
 ---
 
+### Shell Completions
+
+The AUR packages automatically install completions for `bash`, `zsh`, `fish`, and `nushell`. For manual installs or other shells:
+
+```bash
+# Bash
+mkdir -p ~/.local/share/bash-completion/completions
+pacbolt completions bash > ~/.local/share/bash-completion/completions/pacbolt
+
+# Zsh (ensure ~/.zfunc is on $fpath before compinit, or source directly)
+mkdir -p ~/.zfunc
+pacbolt completions zsh > ~/.zfunc/_pacbolt
+
+# Fish
+mkdir -p ~/.config/fish/completions
+pacbolt completions fish > ~/.config/fish/completions/pacbolt.fish
+
+# Nushell (then `source ~/.config/nushell/pacbolt.nu` in config.nu)
+pacbolt completions nushell | save -f ~/.config/nushell/pacbolt.nu
+
+# Elvish
+mkdir -p ~/.config/elvish/lib
+pacbolt completions elvish > ~/.config/elvish/lib/pacbolt.elv
+
+# PowerShell
+pacbolt completions powershell | Out-String | Invoke-Expression
+```
+
+---
+
 ## Arch Packages (AUR + GitHub Releases)
 
 `pacbolt` installs to `/usr/bin/pacbolt`, so `sudo pacbolt ...` works directly. (Installing only to `~/.local/bin` breaks `sudo pacbolt mirrors --apply` / `sudo pacbolt tune --apply` because sudo's default `secure_path` does not include `~/.local/bin`.)
@@ -130,7 +162,7 @@ makepkg -si
 
 ### GitHub release tarball
 
-Each tagged release publishes `pacbolt-<version>-x86_64-unknown-linux-gnu.tar.gz` (binary + `LICENSE` + `README.md`) plus `SHA256SUMS`. Download it from the [releases page](https://github.com/PremModhaOfficial/pacbolt/releases), then extract and install the binary:
+Each tagged release publishes `pacbolt-<version>-x86_64-unknown-linux-gnu.tar.gz` (binary + `LICENSE` + `README.md` + `completions/`) plus `SHA256SUMS`. Download it from the [releases page](https://github.com/PremModhaOfficial/pacbolt/releases), then extract and install the binary:
 
 ```bash
 curl -LO https://github.com/PremModhaOfficial/pacbolt/releases/download/v0.3.0/pacbolt-0.3.0-x86_64-unknown-linux-gnu.tar.gz

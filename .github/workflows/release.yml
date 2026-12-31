@@ -69,8 +69,15 @@ jobs:
           cp rust/target/x86_64-unknown-linux-gnu/release/pacbolt "$STAGE/pacbolt"
           cp LICENSE "$STAGE/LICENSE"
           cp README.md "$STAGE/README.md"
+          mkdir -p "$STAGE/completions"
+          "$STAGE/pacbolt" completions bash > "$STAGE/completions/pacbolt.bash"
+          "$STAGE/pacbolt" completions zsh > "$STAGE/completions/_pacbolt"
+          "$STAGE/pacbolt" completions fish > "$STAGE/completions/pacbolt.fish"
+          "$STAGE/pacbolt" completions nushell > "$STAGE/completions/pacbolt.nu"
+          "$STAGE/pacbolt" completions elvish > "$STAGE/completions/pacbolt.elv"
+          "$STAGE/pacbolt" completions powershell > "$STAGE/completions/_pacbolt.ps1"
           TARBALL="pacbolt-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
-          (cd "$STAGE" && tar czf "$GITHUB_WORKSPACE/$TARBALL" pacbolt LICENSE README.md)
+          (cd "$STAGE" && tar czf "$GITHUB_WORKSPACE/$TARBALL" pacbolt LICENSE README.md completions)
           echo "TARBALL=$TARBALL" >> "$GITHUB_ENV"
           (cd "$GITHUB_WORKSPACE" && sha256sum "$TARBALL" > SHA256SUMS)
 

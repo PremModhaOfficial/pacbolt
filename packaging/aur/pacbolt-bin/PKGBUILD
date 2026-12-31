@@ -18,6 +18,10 @@ sha256sums=('SKIP')
 
 package() {
 	install -Dm755 "$srcdir/pacbolt" "$pkgdir/usr/bin/pacbolt"
+	install -Dm644 "$srcdir/completions/pacbolt.bash" "$pkgdir/usr/share/bash-completion/completions/pacbolt"
+	install -Dm644 "$srcdir/completions/_pacbolt" "$pkgdir/usr/share/zsh/site-functions/_pacbolt"
+	install -Dm644 "$srcdir/completions/pacbolt.fish" "$pkgdir/usr/share/fish/vendor_completions.d/pacbolt.fish"
+	install -Dm644 "$srcdir/completions/pacbolt.nu" "$pkgdir/usr/share/nushell/vendor/autoload/pacbolt.nu"
 	install -Dm644 "$srcdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 	install -Dm644 "$srcdir/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
 }

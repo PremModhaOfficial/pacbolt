@@ -29,6 +29,7 @@ fn version_and_help_exit_zero() {
     assert!(out.starts_with("pacbolt - Fast Arch Linux unified pacman + AUR updater"));
     assert!(out.contains("pacbolt diagnose             Analyze"));
     assert!(out.contains("pacbolt tune    [flags]"));
+    assert!(out.contains("pacbolt completions <shell>"));
     let (rc, out2, _) = run(&["--help"]);
     assert_eq!(rc, 0);
     assert_eq!(out, out2);
@@ -160,4 +161,65 @@ fn metrics_json_otlp_export_and_prune() {
     assert!(err.contains("--keep must be >= 1"));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn completions_subcommand_and_errors() {
+    let cases = [
+        (&["completions", "bash"][..], "complete -F _pacbolt pacbolt"),
+        (&["completions", "zsh"][..], "#compdef pacbolt"),
+        (&["completions", "fish"][..], "complete -c pacbolt"),
+        (&["completions", "nushell"][..], "export extern pacbolt"),
+        (&["completions", "nu"][..], "export extern pacbolt"),
+        (
+            &["completions", "elvish"][..],
+            "edit:completion:arg-completer[pacbolt]",
+        ),
+        (
+            &["completions", "powershell"][..],
+            "Register-ArgumentCompleter",
+        ),
+        (&["completions", "pwsh"][..], "Register-ArgumentCompleter"),
+        (&["completion", "fish"][..], "complete -c pacbolt"),
+    ];
+    for (args, needle) in cases {
+        let (rc, out, err) = run(args);
+        assert_eq!(rc, 0, "args={:?} stderr={}", args, err);
+        assert!(err.is_empty(), "args={:?} unexpected stderr={}", args, err);
+        assert!(out.contains(needle), "args={:?} missing {:?}", args, needle);
+    }
+
+    for help_flag in ["-h", "--help"] {
+        let (rc, out, err) = run(&["completions", help_flag]);
+        assert_eq!(rc, 0);
+        assert!(out.is_empty());
+        assert!(err.contains("Usage of completions:"));
+        for sh in ["bash", "zsh", "fish", "nushell", "elvish", "powershell"] {
+            assert!(err.contains(sh), "help missing shell {}", sh);
+        }
+    }
+
+    let (rc, _, err) = run(&["completions"]);
+    assert_eq!(rc, 1);
+    assert!(err.contains("missing shell name"));
+
+    let (rc, _, err) = run(&["completions", "tcsh"]);
+    assert_eq!(rc, 1);
+    assert!(err.contains("unsupported shell"));
+
+    let (rc, _, err) = run(&["completions", "bash", "zsh"]);
+    assert_eq!(rc, 1);
+    assert!(err.contains("unexpected extra argument: zsh"));
+
+    let (rc, _, err) = run(&["completions", "--bogus"]);
+    assert_eq!(rc, 1);
+    assert!(err.contains("flag provided but not defined: -bogus"));
+
+    let (rc, _, err) = run(&["diagnose", "-h"]);
+    assert_eq!(rc, 0);
+    assert!(err.starts_with("Usage of diagnose:\n"));
+
+    let (rc, _, err) = run(&["diagnose", "--bogus"]);
+    assert_eq!(rc, 1);
+    assert!(err.contains("flag provided but not defined: -bogus"));
 }

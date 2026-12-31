@@ -1,5 +1,6 @@
 mod aur;
 mod aur_meta;
+mod completions;
 mod config;
 mod diagnose;
 mod downloader;
@@ -16,6 +17,10 @@ mod util;
 use std::collections::HashMap;
 use std::io::Write;
 
+use completions::{
+    FlagKind, FlagSpec, AUR_FLAGS, DIAGNOSE_FLAGS, METRICS_FLAGS, MIRRORS_FLAGS, TUNE_FLAGS,
+    UPDATE_FLAGS,
+};
 use util::{
     create_temp_file, fsync_dir, install_signal_handlers, is_permission_error_message, num_cpus,
     parse_go_int, path_dir, Cancel, NS_PER_MS, NS_PER_SEC,
@@ -34,6 +39,7 @@ Usage:
   pacbolt aur     [flags]      Standalone fast AUR updater & -bin alternative finder
   pacbolt tune    [flags]      Preview or apply safe speed optimizations (pacman/makepkg.conf.d/reflector)
   pacbolt metrics [flags]      Inspect observability telemetry, latency percentiles & Perfetto traces
+  pacbolt completions <shell>  Generate shell completion scripts (bash, zsh, fish, nushell, ...)
   pacbolt version              Show version"
     );
 }
@@ -42,21 +48,6 @@ Usage:
 enum FlagError {
     Help,
     Message(String),
-}
-
-#[derive(Clone, Copy)]
-enum FlagKind {
-    Bool,
-    Str,
-    Int,
-    Float,
-}
-
-struct FlagSpec {
-    name: &'static str,
-    kind: FlagKind,
-    usage: &'static str,
-    default_display: &'static str,
 }
 
 fn parse_bool_value(v: &str) -> Option<bool> {
@@ -220,26 +211,19 @@ fn checked_secs_to_ns(name: &str, secs: i64) -> Result<i64, String> {
         .ok_or_else(|| format!("flag -{} value out of range", name))
 }
 
-fn cmd_diagnose(cancel: &Cancel) -> Result<(), String> {
+fn cmd_diagnose(cancel: &Cancel, args: &[String]) -> Result<(), String> {
+    match parse_flags("diagnose", args, DIAGNOSE_FLAGS) {
+        Ok(_) => {}
+        Err(FlagError::Help) => return Err("__help__".to_string()),
+        Err(FlagError::Message(m)) => return Err(m),
+    }
     let rep = diagnose::run(cancel)?;
     print!("{}", diagnose::format_report(&rep));
     Ok(())
 }
 
 fn cmd_mirrors(cancel: &Cancel, args: &[String]) -> Result<(), String> {
-    let specs = [
-        FlagSpec { name: "country", kind: FlagKind::Str, usage: "Comma-separated country codes/names (e.g. IN,SG,JP)", default_display: "" },
-        FlagSpec { name: "protocol", kind: FlagKind::Str, usage: "Protocol filter: https, http, or any", default_display: "\"https\"" },
-        FlagSpec { name: "max-age", kind: FlagKind::Float, usage: "Max mirror sync age in hours", default_display: "12" },
-        FlagSpec { name: "candidates", kind: FlagKind::Int, usage: "Max geographically diverse candidates for Stage-1 TTFB screen", default_display: "120" },
-        FlagSpec { name: "j", kind: FlagKind::Int, usage: "Stage-1 TTFB probe concurrency (Stage-2 throughput uses 3 workers to avoid contention)", default_display: "30" },
-        FlagSpec { name: "timeout", kind: FlagKind::Int, usage: "Per-mirror probe timeout in seconds", default_display: "4" },
-        FlagSpec { name: "top", kind: FlagKind::Int, usage: "Number of fastest mirrors to keep", default_display: "15" },
-        FlagSpec { name: "current-only", kind: FlagKind::Bool, usage: "Benchmark only mirrors currently in /etc/pacman.d/mirrorlist", default_display: "" },
-        FlagSpec { name: "output", kind: FlagKind::Str, usage: "Write generated mirrorlist to this path", default_display: "" },
-        FlagSpec { name: "apply", kind: FlagKind::Bool, usage: "Atomically write to /etc/pacman.d/mirrorlist with backup", default_display: "" },
-    ];
-    let values = match parse_flags("mirrors", args, &specs) {
+    let values = match parse_flags("mirrors", args, MIRRORS_FLAGS) {
         Ok(v) => v,
         Err(FlagError::Help) => return Err("__help__".to_string()),
         Err(FlagError::Message(m)) => return Err(m),
@@ -349,105 +333,7 @@ fn cmd_mirrors(cancel: &Cancel, args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_update(cancel: &Cancel, args: &[String]) -> Result<(), String> {
-    let specs = [
-        FlagSpec {
-            name: "no-sync",
-            kind: FlagKind::Bool,
-            usage: "Skip isolated DB sync before planning",
-            default_display: "",
-        },
-        FlagSpec {
-            name: "dry-run",
-            kind: FlagKind::Bool,
-            usage: "Show pacman + AUR upgrade plan without downloading or installing",
-            default_display: "",
-        },
-        FlagSpec {
-            name: "no-install",
-            kind: FlagKind::Bool,
-            usage: "Prefetch/build packages only; never mutate live sync DB or install",
-            default_display: "",
-        },
-        FlagSpec {
-            name: "pacman-only",
-            kind: FlagKind::Bool,
-            usage: "Update official pacman repos only (skip AUR)",
-            default_display: "",
-        },
-        FlagSpec {
-            name: "aur-only",
-            kind: FlagKind::Bool,
-            usage: "Update AUR packages only (skip pacman repos)",
-            default_display: "",
-        },
-        FlagSpec {
-            name: "aur-helper",
-            kind: FlagKind::Bool,
-            usage: "Delegate AUR updates to paru/yay instead of pacbolt's native builder",
-            default_display: "",
-        },
-        FlagSpec {
-            name: "noconfirm-aur",
-            kind: FlagKind::Bool,
-            usage: "Skip interactive PKGBUILD/diff review before building AUR packages",
-            default_display: "",
-        },
-        FlagSpec {
-            name: "devel",
-            kind: FlagKind::Bool,
-            usage: "Check installed VCS (-git) AUR packages for upstream commit updates via git ls-remote",
-            default_display: "",
-        },
-        FlagSpec {
-            name: "sig",
-            kind: FlagKind::Bool,
-            usage: "Prefetch .sig signature files alongside pacman packages",
-            default_display: "true",
-        },
-        FlagSpec {
-            name: "j",
-            kind: FlagKind::Int,
-            usage: "Parallel pacman package downloads",
-            default_display: "12",
-        },
-        FlagSpec {
-            name: "aur-jobs",
-            kind: FlagKind::Int,
-            usage: "Parallel AUR clone/build concurrency",
-            default_display: "4",
-        },
-        FlagSpec {
-            name: "mirrors",
-            kind: FlagKind::Int,
-            usage: "Top N mirrors from mirrorlist to rotate across",
-            default_display: "10",
-        },
-        FlagSpec {
-            name: "cache",
-            kind: FlagKind::Str,
-            usage: "Override pacman package cache/staging directory",
-            default_display: "",
-        },
-        FlagSpec {
-            name: "stall-timeout",
-            kind: FlagKind::Int,
-            usage: "Per-read/connect stall timeout in seconds before failing over",
-            default_display: "8",
-        },
-        FlagSpec {
-            name: "plain",
-            kind: FlagKind::Bool,
-            usage: "Disable interactive Split-Pane Gantt+NOM TUI and use plain text output",
-            default_display: "",
-        },
-        FlagSpec {
-            name: "metrics-json",
-            kind: FlagKind::Str,
-            usage: "Write structured observability JSON snapshot for this run to path",
-            default_display: "",
-        },
-    ];
-    let values = match parse_flags("update", args, &specs) {
+    let values = match parse_flags("update", args, UPDATE_FLAGS) {
         Ok(v) => v,
         Err(FlagError::Help) => return Err("__help__".to_string()),
         Err(FlagError::Message(m)) => return Err(m),
@@ -476,57 +362,7 @@ fn cmd_update(cancel: &Cancel, args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_aur(cancel: &Cancel, args: &[String]) -> Result<(), String> {
-    let specs = [
-        FlagSpec {
-            name: "dry-run",
-            kind: FlagKind::Bool,
-            usage: "Check outdated AUR packages without cloning or building",
-            default_display: "",
-        },
-        FlagSpec {
-            name: "no-install",
-            kind: FlagKind::Bool,
-            usage: "Build packages into cache without installing",
-            default_display: "",
-        },
-        FlagSpec {
-            name: "noconfirm-aur",
-            kind: FlagKind::Bool,
-            usage: "Skip interactive PKGBUILD/diff review before building",
-            default_display: "",
-        },
-        FlagSpec {
-            name: "devel",
-            kind: FlagKind::Bool,
-            usage: "Check installed VCS (-git) AUR packages for upstream commit updates via git ls-remote",
-            default_display: "",
-        },
-        FlagSpec {
-            name: "bin-alts",
-            kind: FlagKind::Bool,
-            usage: "List source-built foreign packages that have prebuilt -bin AUR replacements",
-            default_display: "",
-        },
-        FlagSpec {
-            name: "j",
-            kind: FlagKind::Int,
-            usage: "Parallel PKGBUILD clone, source prefetch, and build concurrency",
-            default_display: "4",
-        },
-        FlagSpec {
-            name: "plain",
-            kind: FlagKind::Bool,
-            usage: "Disable interactive Split-Pane Gantt+NOM TUI and use plain text output",
-            default_display: "",
-        },
-        FlagSpec {
-            name: "metrics-json",
-            kind: FlagKind::Str,
-            usage: "Write structured observability JSON snapshot for this run to path",
-            default_display: "",
-        },
-    ];
-    let values = match parse_flags("aur", args, &specs) {
+    let values = match parse_flags("aur", args, AUR_FLAGS) {
         Ok(v) => v,
         Err(FlagError::Help) => return Err("__help__".to_string()),
         Err(FlagError::Message(m)) => return Err(m),
@@ -684,51 +520,7 @@ fn write_export_file_atomic(target: &str, payload: &str) -> Result<(), String> {
 }
 
 fn cmd_metrics(cancel: &Cancel, args: &[String]) -> Result<(), String> {
-    let specs = [
-        FlagSpec {
-            name: "json",
-            kind: FlagKind::Bool,
-            usage: "Emit machine-readable JSON aggregate summary and recent runs",
-            default_display: "",
-        },
-        FlagSpec {
-            name: "last",
-            kind: FlagKind::Int,
-            usage: "Number of recent runs to display",
-            default_display: "10",
-        },
-        FlagSpec {
-            name: "export-chrome-trace",
-            kind: FlagKind::Str,
-            usage: "Export the most recent run's trace spans to a Chrome/Perfetto JSON file",
-            default_display: "",
-        },
-        FlagSpec {
-            name: "export-otlp",
-            kind: FlagKind::Str,
-            usage: "Export the most recent run as OpenTelemetry OTLP/JSON to a file path or http(s):// endpoint",
-            default_display: "",
-        },
-        FlagSpec {
-            name: "prune",
-            kind: FlagKind::Bool,
-            usage: "Compact ledger, remove malformed lines, and keep only the latest --keep runs",
-            default_display: "",
-        },
-        FlagSpec {
-            name: "keep",
-            kind: FlagKind::Int,
-            usage: "Maximum runs to retain when running with --prune",
-            default_display: "500",
-        },
-        FlagSpec {
-            name: "check-bin-alts",
-            kind: FlagKind::Bool,
-            usage: "Query AUR RPC v5 to verify -bin alternatives for slow source packages",
-            default_display: "",
-        },
-    ];
-    let values = match parse_flags("metrics", args, &specs) {
+    let values = match parse_flags("metrics", args, METRICS_FLAGS) {
         Ok(v) => v,
         Err(FlagError::Help) => return Err("__help__".to_string()),
         Err(FlagError::Message(m)) => return Err(m),
@@ -863,46 +655,49 @@ fn cmd_metrics(cancel: &Cancel, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_completions(args: &[String]) -> Result<(), String> {
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut after_sep = false;
+    for arg in args {
+        if after_sep {
+            positionals.push(arg.as_str());
+            continue;
+        }
+        if arg == "--" {
+            after_sep = true;
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            let body = arg.strip_prefix("--").unwrap_or(&arg[1..]);
+            if body == "h" || body == "help" {
+                completions::print_completions_usage();
+                return Err("__help__".to_string());
+            }
+            let msg = format!("flag provided but not defined: -{}", body);
+            eprintln!("{}", msg);
+            completions::print_completions_usage();
+            return Err(msg);
+        }
+        positionals.push(arg.as_str());
+    }
+    if positionals.is_empty() {
+        completions::print_completions_usage();
+        return Err(
+            "missing shell name (expected one of: bash, zsh, fish, nushell, elvish, powershell)"
+                .to_string(),
+        );
+    }
+    if positionals.len() > 1 {
+        completions::print_completions_usage();
+        return Err(format!("unexpected extra argument: {}", positionals[1]));
+    }
+    let shell = completions::Shell::parse(positionals[0])?;
+    print!("{}", completions::generate(shell));
+    Ok(())
+}
+
 fn cmd_tune(args: &[String]) -> Result<(), String> {
-    let specs = [
-        FlagSpec {
-            name: "parallel",
-            kind: FlagKind::Int,
-            usage: "ParallelDownloads value for /etc/pacman.conf (1-32)",
-            default_display: "10",
-        },
-        FlagSpec {
-            name: "countries",
-            kind: FlagKind::Str,
-            usage: "Countries for /etc/xdg/reflector/reflector.conf (e.g. India,Singapore,Japan)",
-            default_display: "",
-        },
-        FlagSpec {
-            name: "with-tmpfs",
-            kind: FlagKind::Bool,
-            usage: "Also set per-user RAM tmpfs BUILDDIR in makepkg drop-in",
-            default_display: "",
-        },
-        FlagSpec {
-            name: "keep-debug",
-            kind: FlagKind::Bool,
-            usage: "Keep OPTIONS=(debug) instead of disabling -debug package generation",
-            default_display: "",
-        },
-        FlagSpec {
-            name: "disable-lto",
-            kind: FlagKind::Bool,
-            usage: "Also add OPTIONS+=(!lto) for faster AUR linking",
-            default_display: "",
-        },
-        FlagSpec {
-            name: "apply",
-            kind: FlagKind::Bool,
-            usage: "Validate, back up, and apply changes (requires root for /etc)",
-            default_display: "",
-        },
-    ];
-    let values = match parse_flags("tune", args, &specs) {
+    let values = match parse_flags("tune", args, TUNE_FLAGS) {
         Ok(v) => v,
         Err(FlagError::Help) => return Err("__help__".to_string()),
         Err(FlagError::Message(m)) => return Err(m),
@@ -966,12 +761,13 @@ fn main() {
     }
     let cancel = Cancel::new();
     let result: Result<(), String> = match args[1].as_str() {
-        "diagnose" | "diag" => cmd_diagnose(&cancel),
+        "diagnose" | "diag" => cmd_diagnose(&cancel, &args[2..]),
         "mirrors" | "mirror" => cmd_mirrors(&cancel, &args[2..]),
         "update" | "up" => cmd_update(&cancel, &args[2..]),
         "aur" => cmd_aur(&cancel, &args[2..]),
         "tune" => cmd_tune(&args[2..]),
         "metrics" | "stats" => cmd_metrics(&cancel, &args[2..]),
+        "completions" | "completion" => cmd_completions(&args[2..]),
         "version" | "-v" | "--version" => {
             println!("pacbolt {}", VERSION);
             Ok(())
@@ -1005,24 +801,28 @@ mod tests {
             FlagSpec {
                 name: "j",
                 kind: FlagKind::Int,
+                value_hint: completions::ValueHint::None,
                 usage: "jobs",
                 default_display: "12",
             },
             FlagSpec {
                 name: "dry-run",
                 kind: FlagKind::Bool,
+                value_hint: completions::ValueHint::None,
                 usage: "dry",
                 default_display: "",
             },
             FlagSpec {
                 name: "sig",
                 kind: FlagKind::Bool,
+                value_hint: completions::ValueHint::None,
                 usage: "sig",
                 default_display: "true",
             },
             FlagSpec {
                 name: "country",
                 kind: FlagKind::Str,
+                value_hint: completions::ValueHint::None,
                 usage: "country",
                 default_display: "",
             },
