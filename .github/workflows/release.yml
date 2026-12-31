@@ -1,0 +1,83 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_BUILD_JOBS: "4"
+  RUST_TEST_THREADS: "4"
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+          components: rustfmt, clippy
+
+      - name: cargo fmt
+        run: cargo fmt --manifest-path rust/Cargo.toml -- --check
+
+      - name: cargo clippy
+        run: cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
+
+      - name: cargo test
+        run: cargo test --manifest-path rust/Cargo.toml
+
+      - name: Resolve release tag
+        id: tag
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "tag=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=$(sed -n 's/^version = "\(.*\)"/\1/p' rust/Cargo.toml | head -1)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Verify tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          tag="${{ steps.tag.outputs.tag }}"
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' rust/Cargo.toml | head -1)"
+          echo "tag=${tag} version=${version}"
+          if [ "$tag" != "$version" ]; then
+            echo "::error::tag ${tag} does not match rust/Cargo.toml version ${version}"
+            exit 1
+          fi
+
+      - name: Build stripped release binary
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path rust/Cargo.toml --release --locked --target x86_64-unknown-linux-gnu
+          strip --strip-all rust/target/x86_64-unknown-linux-gnu/release/pacbolt
+
+      - name: Package release tarball
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          STAGE="$(mktemp -d)"
+          cp rust/target/x86_64-unknown-linux-gnu/release/pacbolt "$STAGE/pacbolt"
+          cp LICENSE "$STAGE/LICENSE"
+          cp README.md "$STAGE/README.md"
+          TARBALL="pacbolt-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+          (cd "$STAGE" && tar czf "$GITHUB_WORKSPACE/$TARBALL" pacbolt LICENSE README.md)
+          echo "TARBALL=$TARBALL" >> "$GITHUB_ENV"
+          (cd "$GITHUB_WORKSPACE" && sha256sum "$TARBALL" > SHA256SUMS)
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            pacbolt-${{ steps.tag.outputs.tag }}-x86_64-unknown-linux-gnu.tar.gz
+            SHA256SUMS

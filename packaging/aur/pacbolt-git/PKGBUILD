@@ -1,0 +1,40 @@
+# Maintainer: PremModhaOfficial <PremModhaOfficial@users.noreply.github.com>
+# VCS package: tracks the upstream git repository (unpinned).
+pkgname=pacbolt-git
+pkgver=0.3.0
+pkgrel=1
+pkgdesc='Fast Arch Linux unified pacman + AUR updater, mirror benchmarker, diagnostic tool and tuner (git build)'
+arch=('x86_64')
+url='https://github.com/PremModhaOfficial/pacbolt'
+license=('MIT')
+options=(!lto !debug)
+depends=('gcc-libs' 'pacman' 'fakeroot' 'git' 'gnupg' 'sudo')
+makedepends=('cargo')
+optdepends=('reflector: mirrorlist updates')
+provides=('pacbolt')
+conflicts=('pacbolt')
+source=("pacbolt-git::git+https://github.com/PremModhaOfficial/pacbolt.git")
+# VCS source: checksums skipped.
+sha256sums=('SKIP')
+
+pkgver() {
+	cd "$srcdir/pacbolt-git"
+	local desc
+	if desc=$(git describe --long --tags --abbrev=7 2>/dev/null); then
+		printf '%s\n' "$desc" | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g'
+	else
+		printf '0.3.0.r%s.g%s\n' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+	fi
+}
+
+build() {
+	cd "$srcdir/pacbolt-git"
+	CARGO_TARGET_DIR="$PWD/rust/target" cargo build --release --locked --manifest-path rust/Cargo.toml
+}
+
+package() {
+	cd "$srcdir/pacbolt-git"
+	install -Dm755 rust/target/release/pacbolt "$pkgdir/usr/bin/pacbolt"
+	install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+	install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

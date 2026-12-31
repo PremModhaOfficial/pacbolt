@@ -104,6 +104,53 @@ pacbolt aur --bin-alts
 
 ---
 
+## Arch Packages (AUR + GitHub Releases)
+
+`pacbolt` installs to `/usr/bin/pacbolt`, so `sudo pacbolt ...` works directly. (Installing only to `~/.local/bin` breaks `sudo pacbolt mirrors --apply` / `sudo pacbolt tune --apply` because sudo's default `secure_path` does not include `~/.local/bin`.)
+
+### AUR packages (recommended)
+
+Packaging templates live in [`packaging/aur/`](packaging/aur):
+
+- [`packaging/aur/pacbolt/PKGBUILD`](packaging/aur/pacbolt/PKGBUILD) — builds the Rust winner from the tagged source tarball.
+- [`packaging/aur/pacbolt-bin/PKGBUILD`](packaging/aur/pacbolt-bin/PKGBUILD) — installs the prebuilt, stripped release binary.
+- [`packaging/aur/pacbolt-git/PKGBUILD`](packaging/aur/pacbolt-git/PKGBUILD) — tracks the upstream git repository (VCS `-git` package).
+
+Install with your AUR helper (once published to AUR), or build + install locally from the template with `makepkg`:
+
+```bash
+# Once published to AUR:
+yay -S pacbolt        # or: paru -S pacbolt
+
+# Or build locally from a clone of this repo:
+git clone https://github.com/PremModhaOfficial/pacbolt.git
+cd pacbolt/packaging/aur/pacbolt-git   # or packaging/aur/pacbolt for a tagged release
+makepkg -si
+```
+
+### GitHub release tarball
+
+Each tagged release publishes `pacbolt-<version>-x86_64-unknown-linux-gnu.tar.gz` (binary + `LICENSE` + `README.md`) plus `SHA256SUMS`. Download it from the [releases page](https://github.com/PremModhaOfficial/pacbolt/releases), then extract and install the binary:
+
+```bash
+curl -LO https://github.com/PremModhaOfficial/pacbolt/releases/download/v0.3.0/pacbolt-0.3.0-x86_64-unknown-linux-gnu.tar.gz
+curl -LO https://github.com/PremModhaOfficial/pacbolt/releases/download/v0.3.0/SHA256SUMS
+sha256sum -c SHA256SUMS
+tar xzf pacbolt-0.3.0-x86_64-unknown-linux-gnu.tar.gz
+sudo install -Dm755 pacbolt /usr/bin/pacbolt
+```
+
+### Manual build (from source)
+
+```bash
+git clone https://github.com/PremModhaOfficial/pacbolt.git
+cd pacbolt/rust
+cargo build --release --locked
+sudo install -m 0755 target/release/pacbolt /usr/bin/pacbolt
+```
+
+---
+
 ## Reproducing the Real Arch Linux E2E Suite
 
 Requires Docker or [Kiri](https://github.com/libracoder/kiri):

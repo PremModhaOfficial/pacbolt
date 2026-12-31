@@ -1,0 +1,29 @@
+# Maintainer: PremModhaOfficial <PremModhaOfficial@users.noreply.github.com>
+# Source package: builds the Rust winner from the tagged source tarball.
+pkgname=pacbolt
+pkgver=0.3.0
+pkgrel=1
+pkgdesc='Fast Arch Linux unified pacman + AUR updater, mirror benchmarker, diagnostic tool and tuner'
+arch=('x86_64')
+url='https://github.com/PremModhaOfficial/pacbolt'
+license=('MIT')
+options=(!lto !debug)
+depends=('gcc-libs' 'pacman' 'fakeroot' 'git' 'gnupg' 'sudo')
+makedepends=('cargo')
+optdepends=('reflector: mirrorlist updates')
+conflicts=('pacbolt-bin' 'pacbolt-git')
+source=("pacbolt-${pkgver}.tar.gz::https://github.com/PremModhaOfficial/pacbolt/archive/refs/tags/v${pkgver}.tar.gz")
+# Update via 'updpkgsums' after cutting the v${pkgver} GitHub release.
+sha256sums=('SKIP')
+
+build() {
+	cd "$srcdir/pacbolt-${pkgver}"
+	CARGO_TARGET_DIR="$PWD/rust/target" cargo build --release --locked --manifest-path rust/Cargo.toml
+}
+
+package() {
+	cd "$srcdir/pacbolt-${pkgver}"
+	install -Dm755 rust/target/release/pacbolt "$pkgdir/usr/bin/pacbolt"
+	install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+	install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

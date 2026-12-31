@@ -1,0 +1,23 @@
+# Maintainer: PremModhaOfficial <PremModhaOfficial@users.noreply.github.com>
+# Binary package: installs the prebuilt, stripped x86_64 release binary.
+pkgname=pacbolt-bin
+pkgver=0.3.0
+pkgrel=1
+pkgdesc='Fast Arch Linux unified pacman + AUR updater, mirror benchmarker, diagnostic tool and tuner (prebuilt binary)'
+arch=('x86_64')
+url='https://github.com/PremModhaOfficial/pacbolt'
+license=('MIT')
+options=(!debug)
+depends=('gcc-libs' 'pacman' 'fakeroot' 'git' 'gnupg' 'sudo')
+optdepends=('reflector: mirrorlist updates')
+provides=('pacbolt')
+conflicts=('pacbolt')
+source=("pacbolt-${pkgver}-x86_64-unknown-linux-gnu.tar.gz::https://github.com/PremModhaOfficial/pacbolt/releases/download/v${pkgver}/pacbolt-${pkgver}-x86_64-unknown-linux-gnu.tar.gz")
+# Update via 'updpkgsums' after cutting the v${pkgver} GitHub release.
+sha256sums=('SKIP')
+
+package() {
+	install -Dm755 "$srcdir/pacbolt" "$pkgdir/usr/bin/pacbolt"
+	install -Dm644 "$srcdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+	install -Dm644 "$srcdir/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+}
