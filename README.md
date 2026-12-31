@@ -102,6 +102,47 @@ pacbolt aur --bin-alts
 
 ---
 
+## Arch Packages (AUR + GitHub Releases)
+
+`pacbolt` installs to `/usr/bin/pacbolt`, so `sudo pacbolt ...` works directly. (Installing only to `~/.local/bin` breaks `sudo pacbolt mirrors --apply` / `sudo pacbolt tune --apply` because sudo's default `secure_path` does not include `~/.local/bin`.)
+
+### AUR packages (recommended)
+
+Packaging templates live in [`packaging/aur/`](packaging/aur):
+
+- [`packaging/aur/pacbolt/PKGBUILD`](packaging/aur/pacbolt/PKGBUILD) — builds the Rust winner from the tagged source tarball.
+- [`packaging/aur/pacbolt-bin/PKGBUILD`](packaging/aur/pacbolt-bin/PKGBUILD) — installs the prebuilt, stripped release binary.
+- [`packaging/aur/pacbolt-git/PKGBUILD`](packaging/aur/pacbolt-git/PKGBUILD) — builds from the git tag.
+
+Install with your AUR helper (yay/paru), or build + install from the template with `makepkg`:
+
+```bash
+yay -S pacbolt        # or: paru -S pacbolt
+# Or, from a clone of this repo:
+git clone https://github.com/PremModhaOfficial/pacbolt.git
+cd pacbolt
+cd packaging/aur/pacbolt
+makepkg -si
+```
+
+### GitHub release tarball
+
+Each tagged release publishes `pacbolt-<version>-x86_64-unknown-linux-gnu.tar.gz` (binary + `LICENSE` + `README.md`) plus `SHA256SUMS`. Download it from the [releases page](https://github.com/PremModhaOfficial/pacbolt/releases), then install it with `pacman -U`:
+
+```bash
+curl -LO https://github.com/PremModhaOfficial/pacbolt/releases/download/v0.3.0/pacbolt-0.3.0-x86_64-unknown-linux-gnu.tar.gz
+sudo pacman -U ./pacbolt-0.3.0-x86_64-unknown-linux-gnu.tar.gz
+```
+
+### Manual build (from source)
+
+```bash
+git clone https://github.com/PremModhaOfficial/pacbolt.git
+cd pacbolt/rust
+CARGO_BUILD_JOBS=4 cargo build --release --locked
+sudo install -m 0755 target/release/pacbolt /usr/bin/pacbolt
+```
+
 ## Reproducing the Real Arch Linux E2E Suite
 
 Requires Docker or [Kiri](https://github.com/libracoder/kiri):

@@ -1,0 +1,33 @@
+# Maintainer: PremModhaOfficial <PremModhaOfficial@users.noreply.github.com>
+# VCS package: builds from the git repository (tag-pinned).
+pkgname=pacbolt-git
+pkgver=0.3.0
+# pkgver() keeps the variable in sync for tools that only evaluate the function.
+pkgver() {
+	echo "0.3.0"
+}
+pkgrel=1
+pkgdesc='Fast Arch Linux unified pacman + AUR updater, mirror benchmarker, diagnostic tool and tuner (git build)'
+arch=('x86_64')
+url='https://github.com/PremModhaOfficial/pacbolt'
+license=('MIT')
+depends=('pacman' 'sudo' 'git' 'fakeroot')
+makedepends=('cargo' 'rust' 'gcc')
+optdepends=('reflector' 'gnupg')
+provides=('pacbolt')
+conflicts=('pacbolt')
+source=("pacbolt-git::git+https://github.com/PremModhaOfficial/pacbolt.git#tag=v0.3.0")
+sha256sums=('SKIP')
+
+build() {
+	cd "$srcdir"/pacbolt-git
+	cd rust
+	CARGO_BUILD_JOBS=4 cargo build --release --locked
+}
+
+package() {
+	cd "$srcdir"/pacbolt-git
+	install -Dm755 rust/target/release/pacbolt "$pkgdir/usr/bin/pacbolt"
+	install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+	install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}
