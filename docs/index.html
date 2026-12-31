@@ -387,9 +387,9 @@
       <div class="kpi-sub">1079ms → 56ms</div>
     </div>
     <div class="kpi">
-      <div class="kpi-val c3">2.09 MiB</div>
-      <div class="kpi-label">Rust Winner Binary</div>
-      <div class="kpi-sub">5.5 MiB peak RSS</div>
+      <div class="kpi-val c3">2.63 MiB</div>
+      <div class="kpi-label">Stripped Rust Binary</div>
+      <div class="kpi-sub">Ratatui TUI · 2.09 MiB core</div>
     </div>
     <div class="kpi">
       <div class="kpi-val c4">9 / 9 ×3</div>
@@ -655,6 +655,7 @@
         </tbody>
       </table>
     </div>
+    <p style="margin-top:12px;font-size:12.5px;color:var(--muted);">*Contest table reflects pre-TUI core commit <code class="inline">8efcf2e</code> (2.09 MiB); current <code class="inline">HEAD</code> with the Ratatui split-pane Gantt TUI and local telemetry builds to <strong>2.63 MiB</strong> stripped.</p>
   </section>
 
   <hr class="divider" />
@@ -669,7 +670,7 @@
         <span style="font-size:13.5px;font-weight:700;">Build the winning Rust binary &amp; run your first update</span>
         <button class="copy-btn" id="copy-qs">Copy commands</button>
       </div>
-      <pre class="term-screen" id="qs-code"><span class="t-dim"># Build &amp; install (Rust — 2.09 MiB binary)</span>
+      <pre class="term-screen" id="qs-code"><span class="t-dim"># Build &amp; install (Rust — 2.63 MiB binary)</span>
 <span class="t-prompt">$</span> git clone https://github.com/PremModhaOfficial/pacbolt.git &amp;&amp; cd pacbolt/rust
 <span class="t-prompt">$</span> cargo build --release
 <span class="t-prompt">$</span> install -m 0755 target/release/pacbolt ~/.local/bin/pacbolt
