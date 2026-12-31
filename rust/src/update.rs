@@ -689,18 +689,27 @@ fn run_aur_phase(
     cancel: &Cancel,
     opts: &Options,
     prefetched: Option<&AurPrefetch>,
+    pc: Option<&PacmanConfig>,
     ui: Option<Arc<UpdateUi>>,
+    telem: &mut RunTelemetry,
 ) -> Result<aur::BuildResult, String> {
     if opts.aur_helper {
         run_aur_helper(cancel)?;
         return Ok(aur::BuildResult::default());
     }
+    let log_file = match pc {
+        Some(pc) => pc.log_file.clone(),
+        None => config::parse_pacman_conf("/etc/pacman.conf")
+            .map(|c| c.log_file)
+            .unwrap_or_default(),
+    };
     let mut build_opts = aur::BuildOptions {
         concurrency: opts.aur_jobs,
         dry_run: opts.dry_run,
         no_install: opts.no_install,
         no_confirm_aur: opts.no_confirm_aur,
         devel: opts.devel,
+        log_file,
         ui: ui.clone(),
         ..Default::default()
     };
@@ -710,6 +719,9 @@ fn run_aur_phase(
         build_opts.pre_synced = ap.synced.clone();
     }
     let mut res = aur::run(cancel, build_opts)?;
+    telem.pacman_pkg_ops = telem.pacman_pkg_ops.saturating_add(res.pacman_pkg_ops);
+    telem.pacman_txn_ms = telem.pacman_txn_ms.saturating_add(res.pacman_txn_ms);
+    telem.hooks.extend(res.hooks.clone());
     if let Some(ap) = prefetched {
         if res.foreign_count == 0 {
             res.foreign_count = ap.foreign;
@@ -808,11 +820,16 @@ fn run_pacman_install_attributed(
     let syu_end_ms = ui.elapsed_ms().max(syu_start_ms);
     ui.resume();
     let syu_dur_ms = syu_end_ms.saturating_sub(syu_start_ms);
-    let delta = cursor.read_delta(syu_dur_ms, syu_end_unix);
+    let mut delta = cursor.read_delta(syu_dur_ms, syu_end_unix);
+    for h in &mut delta.hooks {
+        if h.source.is_empty() {
+            h.source = "syu".to_string();
+        }
+    }
 
-    telem.pacman_pkg_ops = delta.pkg_ops;
-    telem.pacman_txn_ms = delta.txn_ms;
-    telem.hooks = delta.hooks.clone();
+    telem.pacman_pkg_ops = telem.pacman_pkg_ops.saturating_add(delta.pkg_ops);
+    telem.pacman_txn_ms = telem.pacman_txn_ms.saturating_add(delta.txn_ms);
+    telem.hooks.extend(delta.hooks.clone());
 
     if delta.pkg_ops > 0 || delta.txn_ms >= 500 {
         let st = syu_start_ms
@@ -998,7 +1015,7 @@ fn run_inner(
     }
 
     if opts.aur_only {
-        let res = run_aur_phase(cancel, opts, None, Some(ui.clone()))?;
+        let res = run_aur_phase(cancel, opts, None, None, Some(ui.clone()), telem)?;
         telem.aur_foreign = res.foreign_count;
         telem.aur_outdated = res.outdated.len();
         telem.aur_built = res
@@ -1608,7 +1625,7 @@ fn run_inner(
         );
         return Ok(());
     }
-    let res = run_aur_phase(cancel, opts, Some(&ap), Some(ui.clone()))?;
+    let res = run_aur_phase(cancel, opts, Some(&ap), Some(&pc), Some(ui.clone()), telem)?;
     telem.aur_built = res
         .pkg_metrics
         .iter()

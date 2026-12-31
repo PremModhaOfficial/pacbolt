@@ -96,6 +96,7 @@ pub struct TaskNode {
     pub start_ms: Option<u64>,
     pub end_ms: Option<u64>,
     pub logs: Vec<String>,
+    pub parent_id: Option<String>,
 }
 
 impl TaskNode {
@@ -400,6 +401,7 @@ impl UpdateUi {
             },
             end_ms: None,
             logs: Vec::new(),
+            parent_id: None,
         });
     }
 
@@ -499,6 +501,7 @@ impl UpdateUi {
             existing.start_ms = Some(start_ms);
             existing.end_ms = Some(clamped_end);
             existing.detail = detail.to_string();
+            existing.parent_id = Some(after_id.to_string());
             return;
         }
         let node = TaskNode {
@@ -511,6 +514,7 @@ impl UpdateUi {
             start_ms: Some(start_ms),
             end_ms: Some(clamped_end),
             logs: Vec::new(),
+            parent_id: Some(after_id.to_string()),
         };
         if let Some(anchor) = s.nodes.iter().position(|n| n.id == after_id) {
             let mut insert_at = anchor + 1;
@@ -564,6 +568,11 @@ impl UpdateUi {
     pub fn set_aur_outdated(&self, count: usize) {
         let mut s = self.state.lock().unwrap();
         s.aur_outdated = count;
+    }
+
+    pub fn set_active_workers(&self, n: usize) {
+        let mut s = self.state.lock().unwrap();
+        s.active_workers = n;
     }
 
     pub fn set_aur_progress(
@@ -631,6 +640,7 @@ impl UpdateUi {
                     end_ms: en,
                     duration_ms: en.saturating_sub(st),
                     detail: n.detail.clone(),
+                    parent_id: n.parent_id.clone(),
                 }
             })
             .collect()
@@ -1487,6 +1497,7 @@ mod tests {
             start_ms: Some(0),
             end_ms: Some(1200),
             logs: vec!["synced core, extra".to_string()],
+            parent_id: None,
         });
         s.nodes.push(TaskNode {
             id: "aur-pkg:paru-bin".to_string(),
@@ -1498,6 +1509,7 @@ mod tests {
             start_ms: Some(1200),
             end_ms: None,
             logs: vec!["==> Starting build()...".to_string()],
+            parent_id: None,
         });
         s.show_logs = true;
         s.selected = 1;

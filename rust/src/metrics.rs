@@ -31,6 +31,8 @@ pub struct SpanRecord {
     pub duration_ms: u64,
     #[serde(default)]
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -57,6 +59,8 @@ pub struct AurPkgMetric {
     pub kind: String,   // "src" | "bin" | "vcs"
     pub status: String, // "built" | "cached" | "failed" | "skipped"
     pub duration_ms: u64,
+    #[serde(default)]
+    pub fetch_ms: u64,
     pub pkg_files: usize,
     #[serde(default)]
     pub error: String,
@@ -69,6 +73,8 @@ pub struct HookMetric {
     pub duration_ms: u64,
     #[serde(default)]
     pub start_offset_ms: u64,
+    #[serde(default)]
+    pub source: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -276,6 +282,7 @@ pub fn parse_pacman_log_delta(
             phase: hook.phase.to_string(),
             duration_ms: dur_ms,
             start_offset_ms,
+            source: String::new(),
         });
     };
 
@@ -1749,6 +1756,7 @@ mod tests {
                 phase: "post".to_string(),
                 duration_ms: 9_000,
                 start_offset_ms: 600,
+                source: "syu".to_string(),
             }],
             mirrors: vec![MirrorMetric {
                 host: "geo.mirror.pkgbuild.com".to_string(),
@@ -1769,6 +1777,7 @@ mod tests {
                 kind: "bin".to_string(),
                 status: "built".to_string(),
                 duration_ms: aur_ms,
+                fetch_ms: 0,
                 pkg_files: 1,
                 error: String::new(),
             }],
@@ -1782,6 +1791,7 @@ mod tests {
                     end_ms: 400,
                     duration_ms: 400,
                     detail: "3 repos".to_string(),
+                    parent_id: None,
                 },
                 SpanRecord {
                     id: "syu".to_string(),
@@ -1792,6 +1802,7 @@ mod tests {
                     end_ms: 10_000,
                     duration_ms: 9_600,
                     detail: "2 pkgs".to_string(),
+                    parent_id: None,
                 },
                 SpanRecord {
                     id: "hook:0:90-mkinitcpio-install.hook".to_string(),
@@ -1802,6 +1813,7 @@ mod tests {
                     end_ms: 10_000,
                     duration_ms: 9_000,
                     detail: "post hook".to_string(),
+                    parent_id: None,
                 },
                 SpanRecord {
                     id: "aur-pkg:paru-bin".to_string(),
@@ -1812,6 +1824,7 @@ mod tests {
                     end_ms: 10_000 + aur_ms,
                     duration_ms: aur_ms,
                     detail: "built".to_string(),
+                    parent_id: None,
                 },
             ],
         }
@@ -2006,6 +2019,7 @@ mod tests {
                 phase: "post".to_string(),
                 duration_ms: 10_000,
                 start_offset_ms: 100,
+                source: "syu".to_string(),
             }],
             spans: vec![SpanRecord {
                 id: "fetch".to_string(),
@@ -2016,6 +2030,7 @@ mod tests {
                 end_ms: 3_000,
                 duration_ms: 3_000,
                 detail: String::new(),
+                parent_id: None,
             }],
             ..Default::default()
         };

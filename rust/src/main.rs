@@ -561,6 +561,9 @@ fn cmd_aur(cancel: &Cancel, args: &[String]) -> Result<(), String> {
     let interactive_tui = tui::should_enable_tui(plain, dry_run);
     let ui = tui::UpdateUi::start_titled(cancel, interactive_tui, "pacbolt aur");
 
+    let log_file = config::parse_pacman_conf("/etc/pacman.conf")
+        .map(|c| c.log_file)
+        .unwrap_or_default();
     let run_res = aur::run(
         cancel,
         aur::BuildOptions {
@@ -569,6 +572,7 @@ fn cmd_aur(cancel: &Cancel, args: &[String]) -> Result<(), String> {
             no_install,
             no_confirm_aur: flag_bool(&values, "noconfirm-aur", false),
             devel: flag_bool(&values, "devel", false),
+            log_file,
             ui: Some(ui.clone()),
             ..Default::default()
         },
@@ -619,6 +623,9 @@ fn cmd_aur(cancel: &Cancel, args: &[String]) -> Result<(), String> {
             rec.aur_failed = res.failed.len();
             rec.aur_layers = res.layers_count;
             rec.aur_packages = res.pkg_metrics.clone();
+            rec.pacman_pkg_ops = res.pacman_pkg_ops;
+            rec.pacman_txn_ms = res.pacman_txn_ms;
+            rec.hooks = res.hooks.clone();
         }
         if let Some(ledger) = metrics::record_run(&rec, &metrics_json) {
             ui.set_ledger_note(&format!(
