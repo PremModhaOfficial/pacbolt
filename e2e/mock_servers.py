@@ -24,8 +24,13 @@ STATS = {
     "mirror_b_hits": 0,
     "mirror_a_pkg_hits": 0,
     "mirror_b_pkg_hits": 0,
+    "mirror_a_custom_pkg_hits": 0,
+    "mirror_b_custom_pkg_hits": 0,
+    "mirror_a_nested_pkg_hits": 0,
+    "mirror_b_nested_pkg_hits": 0,
     "mirror_c_503_hits": 0,
     "mirror_d_html_hits": 0,
+    "total_404_hits": 0,
     "aur_rpc_hits": 0,
 }
 
@@ -116,6 +121,12 @@ def make_mirror_handler(mode: str, stat_key: str, pkg_key: str = "", pace_ms: in
                 STATS[stat_key] += 1
                 if pkg_key and self.path.endswith(".pkg.tar.zst"):
                     STATS[pkg_key] += 1
+                    if stat_key in ("mirror_a_hits", "mirror_b_hits"):
+                        mirror = "a" if stat_key == "mirror_a_hits" else "b"
+                        if "/custom/" in self.path:
+                            STATS[f"mirror_{mirror}_custom_pkg_hits"] += 1
+                        if "/e2e-nested/" in self.path:
+                            STATS[f"mirror_{mirror}_nested_pkg_hits"] += 1
 
             if mode == "503":
                 body = b"mirror temporarily unavailable"
@@ -138,6 +149,8 @@ def make_mirror_handler(mode: str, stat_key: str, pkg_key: str = "", pace_ms: in
             rel = urllib.parse.unquote(self.path.split("?", 1)[0]).lstrip("/")
             full = os.path.normpath(os.path.join(REPO_ROOT, rel))
             if not full.startswith(REPO_ROOT) or not os.path.isfile(full):
+                with STATS_LOCK:
+                    STATS["total_404_hits"] += 1
                 self.send_response(404)
                 self.send_header("Content-Length", "0")
                 self.end_headers()

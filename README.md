@@ -8,7 +8,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Arch_Linux-pacman_%2B_AUR-38bdf8?style=flat-square&logo=archlinux&logoColor=white" alt="Arch Linux" />
-  <img src="https://img.shields.io/badge/Rust_Winner-2.09_MiB_%7C_5.5_MiB_RSS-fb923c?style=flat-square&logo=rust&logoColor=white" alt="Rust Winner" />
+  <img src="https://img.shields.io/badge/Rust_Winner-2.63_MiB_%7C_5.5_MiB_RSS-fb923c?style=flat-square&logo=rust&logoColor=white" alt="Rust Winner" />
   <img src="https://img.shields.io/badge/Real_Arch_E2E-9%2F9_%C3%973_PASS-34d399?style=flat-square" alt="9/9 x3 E2E" />
   <img src="https://img.shields.io/badge/Partial_Upgrades-Zero_(Invariant_1)-059669?style=flat-square" alt="Zero Partial Upgrades" />
 </p>
@@ -44,7 +44,7 @@
 ## Safety by Construction
 
 1. **Zero Partial Upgrades:** Prefetch syncs only into an isolated temp DB. `/var/lib/pacman/sync` remains byte-identical until real `sudo pacman -Syu` commits atomically.
-2. **Mandatory Untrusted Code Review:** Displays the full ANSI-sanitized `PKGBUILD`, `*.install`, and tracked files and aborts cleanly on EOF unless explicitly approved.
+2. **Untrusted Code Review by Default:** Displays the full ANSI-sanitized `PKGBUILD`, `*.install`, and tracked files and aborts cleanly on EOF unless explicitly approved (opt-in `--noconfirm-aur` skips review).
 3. **Live `sudo -k` Ticket Invalidation:** Invalidates cached `sudo` credentials before every `makepkg` invocation so untrusted `prepare()`/`build()` hooks cannot hijack a warm root ticket.
 4. **Hardened Cache & Atomic Writes:** Enforces `O_NOFOLLOW`, regular-file & UID ownership checks on cached packages, strict HTTP `206 Content-Range` validation, and symlink-safe atomic backups.
 
@@ -61,13 +61,15 @@ We implemented the same `pacbolt` spec (`DESIGN.md`) in **Rust** (`rust/`), **Bl
 | **Go (tuned)** | **9/9 ×3** | 10.82 MiB | 14,432 KiB | 294 ms | 720 ms | 15,097 ms |
 | **Go baseline (`v0.4.0`)** | **9/9 ×3** | 10.66 MiB | 14,808 KiB | **288 ms** | 696 ms | 15,252 ms |
 
+*Contest table reflects pre-TUI core commit `8efcf2e` (2.09 MiB); current `HEAD` with the Ratatui split-pane Gantt TUI and local telemetry builds to **2.63 MiB** stripped.*
+
 *On a real Arch Linux host with broken default `reflector` mirrors (`0.61 MiB/s`, `1079ms` TTFB), `pacbolt mirrors` found `5.46 MiB/s` at `56ms` TTFB (**9× throughput, 19× lower latency**).*
 
 ---
 
 ## Quickstart
 
-### Install the Winning Rust Binary (`rust/`, 2.09 MiB)
+### Install the Winning Rust Binary (`rust/`, 2.63 MiB)
 
 ```bash
 git clone https://github.com/PremModhaOfficial/pacbolt.git
