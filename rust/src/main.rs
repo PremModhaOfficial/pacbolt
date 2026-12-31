@@ -635,6 +635,9 @@ fn cmd_aur(cancel: &Cancel, args: &[String]) -> Result<(), String> {
         }
     }
 
+    if let Ok(res) = &run_res {
+        ui.set_aur_pkg_metrics(res.pkg_metrics.clone());
+    }
     ui.finish();
     final_res
 }

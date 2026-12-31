@@ -16,7 +16,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Sparkline, Wrap};
 use ratatui::{Frame, Terminal};
 
-use crate::metrics::{current_rss_kib, system_load_1m, SpanRecord};
+use crate::metrics::{current_rss_kib, system_load_1m, AurPkgMetric, SpanRecord};
 use crate::util::{num_cpus, Cancel};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,10 +123,12 @@ pub struct UiState {
     pub bytes_total: i64,
     pub speed_mbs: f64,
     pub peak_speed_mbs: f64,
+    pub fetch_active: bool,
     pub speed_history: Vec<u64>, // scaled 0.1 MiB/s units for ratatui Sparkline
     pub active_workers: usize,
     pub mirror_failovers: usize,
     pub top_mirrors: Vec<LiveMirror>,
+    pub aur_packages: Vec<AurPkgMetric>,
     pub aur_outdated: usize,
     pub aur_built: usize,
     pub aur_cached: usize,
@@ -161,10 +163,12 @@ impl UiState {
             bytes_total: 0,
             speed_mbs: 0.0,
             peak_speed_mbs: 0.0,
+            fetch_active: false,
             speed_history: Vec::new(),
             active_workers: 0,
             mirror_failovers: 0,
             top_mirrors: Vec::new(),
+            aur_packages: Vec::new(),
             aur_outdated: 0,
             aur_built: 0,
             aur_cached: 0,
@@ -377,9 +381,11 @@ impl UpdateUi {
     pub fn add_node(&self, id: &str, tag: &str, label: &str, accent: Accent, status: NodeStatus) {
         let mut s = self.state.lock().unwrap();
         let now_ms = s.now_ms();
+        let clean_tag = sanitize_display_text(tag);
+        let clean_label = sanitize_display_text(label);
         if let Some(existing) = s.nodes.iter_mut().find(|n| n.id == id) {
-            existing.tag = tag.to_string();
-            existing.label = label.to_string();
+            existing.tag = clean_tag;
+            existing.label = clean_label;
             existing.accent = accent;
             existing.status = status;
             if status == NodeStatus::Running && existing.start_ms.is_none() {
@@ -389,8 +395,8 @@ impl UpdateUi {
         }
         s.nodes.push(TaskNode {
             id: id.to_string(),
-            tag: tag.to_string(),
-            label: label.to_string(),
+            tag: clean_tag,
+            label: clean_label,
             detail: String::new(),
             status,
             accent,
@@ -415,7 +421,7 @@ impl UpdateUi {
             }
             n.end_ms = None;
             if !detail.is_empty() {
-                n.detail = detail.to_string();
+                n.detail = sanitize_display_text(detail);
             }
         }
         if let Some(vis_pos) = s
@@ -430,7 +436,7 @@ impl UpdateUi {
     pub fn update_detail(&self, id: &str, detail: &str) {
         let mut s = self.state.lock().unwrap();
         if let Some(n) = s.nodes.iter_mut().find(|n| n.id == id) {
-            n.detail = detail.to_string();
+            n.detail = sanitize_display_text(detail);
         }
     }
 
@@ -445,7 +451,8 @@ impl UpdateUi {
         let mut s = self.state.lock().unwrap();
         if let Some(n) = s.nodes.iter_mut().find(|n| n.id == id) {
             for part in line.lines() {
-                let t = part.trim_end();
+                let clean = sanitize_display_text(part);
+                let t = clean.trim_end();
                 if t.is_empty() {
                     continue;
                 }
@@ -467,7 +474,7 @@ impl UpdateUi {
             n.status = status;
             n.end_ms = Some(now_ms);
             if !detail.is_empty() {
-                n.detail = detail.to_string();
+                n.detail = sanitize_display_text(detail);
             }
             if status == NodeStatus::Failed {
                 n.accent = Accent::Red;
@@ -493,22 +500,23 @@ impl UpdateUi {
     ) {
         let mut s = self.state.lock().unwrap();
         let clamped_end = end_ms.max(start_ms);
+        let clean_detail = sanitize_display_text(detail);
         if let Some(existing) = s.nodes.iter_mut().find(|n| n.id == id) {
-            existing.tag = tag.to_string();
-            existing.label = label.to_string();
+            existing.tag = sanitize_display_text(tag);
+            existing.label = sanitize_display_text(label);
             existing.accent = accent;
             existing.status = status;
             existing.start_ms = Some(start_ms);
             existing.end_ms = Some(clamped_end);
-            existing.detail = detail.to_string();
+            existing.detail = clean_detail;
             existing.parent_id = Some(after_id.to_string());
             return;
         }
         let node = TaskNode {
             id: id.to_string(),
-            tag: tag.to_string(),
-            label: label.to_string(),
-            detail: detail.to_string(),
+            tag: sanitize_display_text(tag),
+            label: sanitize_display_text(label),
+            detail: clean_detail,
             status,
             accent,
             start_ms: Some(start_ms),
@@ -550,6 +558,7 @@ impl UpdateUi {
         s.cached_pkgs = cached;
         s.bytes_done = bytes_done;
         s.bytes_total = bytes_total;
+        s.fetch_active = true;
         s.speed_mbs = speed_mbs;
         if speed_mbs > s.peak_speed_mbs {
             s.peak_speed_mbs = speed_mbs;
@@ -563,6 +572,18 @@ impl UpdateUi {
         s.active_workers = active_workers;
         s.mirror_failovers = mirror_failovers;
         s.top_mirrors = top_mirrors;
+    }
+
+    pub fn finish_fetch_telemetry(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.fetch_active = false;
+        s.speed_mbs = 0.0;
+        s.active_workers = 0;
+    }
+
+    pub fn set_aur_pkg_metrics(&self, pkgs: Vec<AurPkgMetric>) {
+        let mut s = self.state.lock().unwrap();
+        s.aur_packages = pkgs;
     }
 
     pub fn set_aur_outdated(&self, count: usize) {
@@ -595,7 +616,7 @@ impl UpdateUi {
 
     pub fn set_ledger_note(&self, note: &str) {
         let mut s = self.state.lock().unwrap();
-        s.ledger_note = note.to_string();
+        s.ledger_note = sanitize_display_text(note);
     }
 
     pub fn info(&self, node_id: &str, msg: &str) {
@@ -719,30 +740,288 @@ fn fmt_dur_ms(ms: u64) -> String {
     }
 }
 
-fn trunc_chars(s: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
+fn char_display_width(c: char) -> usize {
+    if c.is_control() || c == '\u{200B}' || c == '\u{200C}' || c == '\u{200D}' || c == '\u{FEFF}' {
+        return 0;
+    }
+    let cp = c as u32;
+    if (0x0300..=0x036F).contains(&cp)
+        || (0x20D0..=0x20FF).contains(&cp)
+        || (0xFE00..=0xFE0F).contains(&cp)
+        || (0xFE20..=0xFE2F).contains(&cp)
+    {
+        return 0;
+    }
+    if (0x1100..=0x115F).contains(&cp)
+        || (0x2329..=0x232A).contains(&cp)
+        || (0x2E80..=0x303E).contains(&cp)
+        || (0x3041..=0x33FF).contains(&cp)
+        || (0x3400..=0x4DBF).contains(&cp)
+        || (0x4E00..=0x9FFF).contains(&cp)
+        || (0xA000..=0xA4CF).contains(&cp)
+        || (0xAC00..=0xD7A3).contains(&cp)
+        || (0xF900..=0xFAFF).contains(&cp)
+        || (0xFE30..=0xFE6F).contains(&cp)
+        || (0xFF00..=0xFF60).contains(&cp)
+        || (0xFFE0..=0xFFE6).contains(&cp)
+        || (0x1F300..=0x1FAFF).contains(&cp)
+        || (0x20000..=0x3FFFD).contains(&cp)
+    {
+        2
+    } else {
+        1
+    }
+}
+
+fn disp_width(s: &str) -> usize {
+    s.chars().map(char_display_width).sum()
+}
+
+fn sanitize_display_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for n in chars.by_ref() {
+                        if ('@'..='~').contains(&n) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(n) = chars.next() {
+                        if n == '\x07' {
+                            break;
+                        }
+                        if n == '\x1b' {
+                            if matches!(chars.peek(), Some('\\')) {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    if let Some(n) = chars.next() {
+                        if n == '(' || n == ')' || n == '#' || n == '%' {
+                            let _ = chars.next();
+                        }
+                    }
+                }
+                None => {}
+            }
+            continue;
+        }
+        if c == '\t' {
+            out.push(' ');
+            continue;
+        }
+        if c.is_control() {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn trunc_display(s: &str, max_w: usize) -> String {
+    if max_w == 0 {
         return String::new();
     }
-    let count = s.chars().count();
-    if count <= max_chars {
+    if disp_width(s) <= max_w {
         return s.to_string();
     }
-    if max_chars == 1 {
+    if max_w == 1 {
         return "…".to_string();
     }
-    let mut out: String = s.chars().take(max_chars - 1).collect();
+    let mut out = String::new();
+    let limit = max_w - 1;
+    let mut used = 0usize;
+    for c in s.chars() {
+        let w = char_display_width(c);
+        if used + w > limit {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
     out.push('…');
     out
 }
 
-fn pad_right(s: &str, width: usize) -> String {
-    let t = trunc_chars(s, width);
-    let len = t.chars().count();
+fn trunc_middle(s: &str, max_w: usize) -> String {
+    if max_w == 0 {
+        return String::new();
+    }
+    if disp_width(s) <= max_w {
+        return s.to_string();
+    }
+    if max_w == 1 {
+        return "…".to_string();
+    }
+    let budget = max_w - 1;
+    let head_budget = budget / 2;
+    let tail_budget = budget - head_budget;
+    let chars: Vec<char> = s.chars().collect();
+    let mut head = String::new();
+    let mut used = 0usize;
+    let mut head_len = 0usize;
+    for &c in &chars {
+        let w = char_display_width(c);
+        if used + w > head_budget {
+            break;
+        }
+        head.push(c);
+        used += w;
+        head_len += 1;
+    }
+    let mut tail_rev: Vec<char> = Vec::new();
+    let mut used_tail = 0usize;
+    for &c in chars[head_len..].iter().rev() {
+        let w = char_display_width(c);
+        if used_tail + w > tail_budget {
+            break;
+        }
+        tail_rev.push(c);
+        used_tail += w;
+    }
+    let mut out = head;
+    out.push('…');
+    for c in tail_rev.iter().rev() {
+        out.push(*c);
+    }
+    out
+}
+
+fn pad_display_right(s: &str, width: usize) -> String {
+    let t = trunc_display(s, width);
+    let len = disp_width(&t);
     if len < width {
         format!("{}{}", t, " ".repeat(width - len))
     } else {
         t
     }
+}
+
+fn pad_display_left(s: &str, width: usize) -> String {
+    let t = trunc_display(s, width);
+    let len = disp_width(&t);
+    if len < width {
+        format!("{}{}", " ".repeat(width - len), t)
+    } else {
+        t
+    }
+}
+
+fn budget_line<'a>(line: Line<'a>, width: usize) -> Line<'a> {
+    let mut remaining = width;
+    let mut spans: Vec<Span<'a>> = Vec::new();
+    for span in line.spans {
+        if remaining == 0 {
+            break;
+        }
+        let txt = span.content.as_ref();
+        let w = disp_width(txt);
+        if w <= remaining {
+            spans.push(span);
+            remaining -= w;
+        } else {
+            let t = trunc_display(txt, remaining);
+            if !t.is_empty() {
+                spans.push(Span::styled(t, span.style));
+            }
+            break;
+        }
+    }
+    Line::from(spans)
+}
+
+fn fit_title(title: &str, inner_w: usize) -> String {
+    trunc_display(title, inner_w)
+}
+
+fn take_display_prefix(s: &str, max_w: usize) -> (&str, usize) {
+    if max_w == 0 {
+        return ("", 0);
+    }
+    let mut used = 0usize;
+    let mut end = 0usize;
+    for (i, c) in s.char_indices() {
+        let w = char_display_width(c);
+        if used + w > max_w {
+            if i == 0 {
+                end = c.len_utf8();
+                used += w;
+            }
+            break;
+        }
+        used += w;
+        end = i + c.len_utf8();
+        if used >= max_w {
+            break;
+        }
+    }
+    (&s[..end], used)
+}
+
+fn wrap_text_lines(text: &str, max_w: usize) -> Vec<String> {
+    if max_w == 0 {
+        return Vec::new();
+    }
+    let mut tokens: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        if word == "·" {
+            if let Some(last) = tokens.last_mut() {
+                last.push_str(" ·");
+            } else {
+                tokens.push("·".to_string());
+            }
+        } else {
+            tokens.push(word.to_string());
+        }
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0usize;
+    for tok in tokens {
+        let tw = disp_width(&tok);
+        let sep = if cur.is_empty() { 0 } else { 1 };
+        if !cur.is_empty() && cur_w + sep + tw <= max_w {
+            cur.push(' ');
+            cur.push_str(&tok);
+            cur_w += 1 + tw;
+            continue;
+        }
+        if !cur.is_empty() {
+            lines.push(std::mem::take(&mut cur));
+            cur_w = 0;
+        }
+        if tw <= max_w {
+            cur = tok;
+            cur_w = tw;
+        } else {
+            let mut rest = tok.as_str();
+            while !rest.is_empty() {
+                let (chunk, cw) = take_display_prefix(rest, max_w);
+                let idx = chunk.len();
+                if idx >= rest.len() {
+                    cur = chunk.to_string();
+                    cur_w = cw;
+                    break;
+                }
+                lines.push(chunk.to_string());
+                rest = &rest[idx..];
+            }
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
 }
 
 fn status_glyph(status: NodeStatus, tick: u64) -> (&'static str, Color, &'static str) {
@@ -767,6 +1046,55 @@ fn compute_eta(bytes_done: i64, bytes_total: i64, speed_mbs: f64) -> Option<Stri
     let rem_mib = (bytes_total - bytes_done) as f64 / (1024.0 * 1024.0);
     let eta_ms = ((rem_mib / speed_mbs) * 1000.0) as u64;
     Some(fmt_dur_ms(eta_ms))
+}
+
+fn build_ruler(bar_w: usize, mid_lbl: &str, end_lbl: &str) -> String {
+    if bar_w == 0 {
+        return String::new();
+    }
+    if bar_w <= 2 {
+        return trunc_display("0s", bar_w);
+    }
+    let end_w = disp_width(end_lbl);
+    if 2 + 1 + end_w > bar_w {
+        let max_end = bar_w.saturating_sub(2);
+        return format!("0s{}", trunc_display(end_lbl, max_end));
+    }
+    let mut pad1 = (bar_w / 2).saturating_sub(2);
+    pad1 = pad1.min(bar_w.saturating_sub(2 + 1 + end_w));
+    let room_mid = bar_w.saturating_sub(2 + pad1 + 1 + end_w);
+    let mut mid = if disp_width(mid_lbl) <= room_mid {
+        mid_lbl.to_string()
+    } else if room_mid >= 2 {
+        trunc_display(mid_lbl, room_mid)
+    } else {
+        String::new()
+    };
+    if mid.is_empty() && pad1 > 0 {
+        pad1 = pad1.min(bar_w.saturating_sub(2 + end_w));
+    }
+    let mut pad2 = bar_w.saturating_sub(2 + pad1 + disp_width(&mid) + end_w);
+    if pad2 == 0 && !mid.is_empty() {
+        if pad1 > 0 {
+            pad1 -= 1;
+            pad2 = 1;
+        } else {
+            let cur_w = disp_width(&mid);
+            if cur_w > 1 {
+                mid = trunc_display(&mid, cur_w - 1);
+            } else {
+                mid.clear();
+            }
+            pad2 = 1;
+        }
+    }
+    format!(
+        "0s{}{}{}{}",
+        " ".repeat(pad1),
+        mid,
+        " ".repeat(pad2),
+        end_lbl
+    )
 }
 
 /// Ratatui cell-accurate observability dashboard renderer.
@@ -825,18 +1153,22 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
     let footer_area = vertical[slot];
 
     // 1. Top Header Bar
-    let eta_str = compute_eta(s.bytes_done, s.bytes_total, s.speed_mbs)
-        .map(|e| format!(" · ETA {}", e))
-        .unwrap_or_default();
-    let pkg_part = if s.total_pkgs > 0 {
+    let inner_header_w = area.width.saturating_sub(2) as usize;
+    let eta_str = if s.fetch_active {
+        compute_eta(s.bytes_done, s.bytes_total, s.speed_mbs)
+            .map(|e| format!(" · ETA {}", e))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let pkg_part = if s.fetch_active && s.total_pkgs > 0 {
         format!(
-            "{}/{} pkgs · {:.1}/{:.1} MiB · {:.1} MiB/s{}",
+            "{}/{} pkgs · {:.1}/{:.1} MiB · {:.1} MiB/s",
             s.done_pkgs,
             s.total_pkgs,
             s.bytes_done as f64 / (1024.0 * 1024.0),
             s.bytes_total as f64 / (1024.0 * 1024.0),
-            s.speed_mbs,
-            eta_str
+            s.speed_mbs
         )
     } else if s.aur_outdated > 0 {
         format!(
@@ -849,34 +1181,77 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
                 String::new()
             }
         )
+    } else if s.total_pkgs > 0 {
+        format!("{}/{} pkgs · complete", s.done_pkgs, s.total_pkgs)
     } else {
         "official + AUR".to_string()
     };
-    let aur_badge = if s.total_pkgs > 0 && s.aur_outdated > 0 {
-        format!(" · AUR {}/{}", s.aur_built + s.aur_cached, s.aur_outdated)
+    let aur_badge = if s.fetch_active && s.total_pkgs > 0 && s.aur_outdated > 0 {
+        let layer = if s.aur_layer_total > 0 {
+            format!(" · L{}/{}", s.aur_layer_cur, s.aur_layer_total)
+        } else {
+            String::new()
+        };
+        format!(
+            " · AUR {}/{} done{}",
+            s.aur_built + s.aur_cached,
+            s.aur_outdated,
+            layer
+        )
     } else {
         String::new()
     };
+    let body_base = format!("{}{}", pkg_part, aur_badge);
+    let body_with_eta = if s.fetch_active && s.total_pkgs > 0 && !eta_str.is_empty() {
+        format!("{}{}{}", pkg_part, eta_str, aur_badge)
+    } else {
+        body_base.clone()
+    };
+    let mut title_text = format!(" {} ", sanitize_display_text(&s.title));
+    let mut elapsed_text = format!("elapsed {}", fmt_dur_ms(now_ms));
+    let seps_w = 5usize;
+    if inner_header_w <= seps_w + 4 {
+        title_text = trunc_display(&title_text, inner_header_w);
+        elapsed_text.clear();
+    } else {
+        let max_title = inner_header_w
+            .saturating_sub(seps_w + disp_width(&elapsed_text))
+            .max(4);
+        if disp_width(&title_text) > max_title {
+            title_text = trunc_display(&title_text, max_title);
+        }
+        let max_elapsed = inner_header_w.saturating_sub(seps_w + disp_width(&title_text));
+        if disp_width(&elapsed_text) > max_elapsed {
+            elapsed_text = trunc_display(&elapsed_text, max_elapsed);
+        }
+    }
+    let avail_body =
+        inner_header_w.saturating_sub(disp_width(&title_text) + disp_width(&elapsed_text) + seps_w);
+    let body_text = if disp_width(&body_with_eta) <= avail_body {
+        body_with_eta
+    } else if disp_width(&body_base) <= avail_body {
+        body_base
+    } else {
+        trunc_middle(&body_base, avail_body)
+    };
     let hdr_line = Line::from(vec![
         Span::styled(
-            format!(" {} ", s.title),
+            title_text,
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled("│ ", Style::default().fg(Color::DarkGray)),
-        Span::styled(
-            format!("{}{}", pkg_part, aur_badge),
-            Style::default().fg(Color::White),
-        ),
+        Span::styled(body_text, Style::default().fg(Color::White)),
         Span::styled(" │ ", Style::default().fg(Color::DarkGray)),
         Span::styled(
-            format!("elapsed {}", fmt_dur_ms(now_ms)),
+            elapsed_text,
             Style::default()
                 .fg(Color::Green)
                 .add_modifier(Modifier::BOLD),
         ),
     ]);
+    let hdr_line = budget_line(hdr_line, inner_header_w);
     let header = Paragraph::new(hdr_line).block(
         Block::default()
             .borders(Borders::ALL)
@@ -897,12 +1272,18 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
         } else {
             0.0
         };
+        let left_m_inner = m_split[0].width.saturating_sub(2) as usize;
+        let right_m_inner = m_split[1].width.saturating_sub(2) as usize;
+        let left_title = fit_title(
+            &format!(
+                " TELEMETRY · peak {:.1} MiB/s · cache {:.0}% · failovers {} ",
+                s.peak_speed_mbs, cache_pct, s.mirror_failovers
+            ),
+            left_m_inner,
+        );
         let left_m_block = Block::default()
             .title(Span::styled(
-                format!(
-                    " TELEMETRY · peak {:.1} MiB/s · cache {:.0}% · failovers {} ",
-                    s.peak_speed_mbs, cache_pct, s.mirror_failovers
-                ),
+                left_title,
                 Style::default()
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
@@ -911,28 +1292,23 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(Color::DarkGray));
 
-        if !s.speed_history.is_empty() && s.speed_history.iter().any(|&v| v > 0) {
+        if s.fetch_active && !s.speed_history.is_empty() && s.speed_history.iter().any(|&v| v > 0) {
             let spark = Sparkline::default()
                 .block(left_m_block)
                 .data(&s.speed_history)
                 .style(Style::default().fg(Color::Green));
             f.render_widget(spark, m_split[0]);
         } else {
-            let active_nodes = s
-                .nodes
-                .iter()
-                .filter(|n| n.status == NodeStatus::Running)
-                .count();
             let done_nodes = s
                 .nodes
                 .iter()
                 .filter(|n| n.status == NodeStatus::Done)
                 .count();
-            let info_p = Paragraph::new(vec![
+            let line_one = budget_line(
                 Line::from(vec![
                     Span::styled(" workers: ", Style::default().fg(Color::DarkGray)),
                     Span::styled(
-                        format!("{}", s.active_workers.max(active_nodes)),
+                        format!("{}", s.active_workers),
                         Style::default().fg(Color::Cyan),
                     ),
                     Span::styled("  spans: ", Style::default().fg(Color::DarkGray)),
@@ -950,23 +1326,44 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
                         }),
                     ),
                 ]),
+                left_m_inner,
+            );
+            let line_two = budget_line(
                 Line::from(Span::styled(
                     " throughput sparkline activates during network fetch",
                     Style::default().fg(Color::DarkGray),
                 )),
-            ])
-            .block(left_m_block);
+                left_m_inner,
+            );
+            let info_p = Paragraph::new(vec![line_one, line_two]).block(left_m_block);
             f.render_widget(info_p, m_split[0]);
         }
 
         // Right health panel: top mirror(s) + process RSS + system load + AUR counters
         let mut health_lines: Vec<Line> = Vec::new();
-        if let Some(m) = s.top_mirrors.first() {
-            let cd = if m.cooldown { " [cooldown]" } else { "" };
-            health_lines.push(Line::from(vec![
-                Span::styled(" mirror: ", Style::default().fg(Color::DarkGray)),
-                Span::styled(trunc_chars(&m.host, 24), Style::default().fg(Color::White)),
-                Span::styled(
+        if s.fetch_active {
+            if let Some(m) = s.top_mirrors.first() {
+                let cd = if m.cooldown { " [cooldown]" } else { "" };
+                let badge = m
+                    .custom_repo
+                    .as_deref()
+                    .filter(|r| !r.is_empty())
+                    .map(|r| format!(" [custom:{}]", sanitize_display_text(r)))
+                    .unwrap_or_default();
+                let host_budget = 24usize
+                    .min(right_m_inner.saturating_sub(9 + disp_width(&badge) + 8))
+                    .max(1);
+                let mut spans = vec![
+                    Span::styled(" mirror: ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        trunc_display(&m.host, host_budget),
+                        Style::default().fg(Color::White),
+                    ),
+                ];
+                if !badge.is_empty() {
+                    spans.push(Span::styled(badge, Style::default().fg(Color::Magenta)));
+                }
+                spans.push(Span::styled(
                     format!(
                         " {:.1} MiB/s ({}ok/{}f){}",
                         m.ewma_mbs, m.downloads, m.failures, cd
@@ -976,50 +1373,70 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
                     } else {
                         Color::Green
                     }),
-                ),
-            ]));
+                ));
+                health_lines.push(budget_line(Line::from(spans), right_m_inner));
+            } else {
+                health_lines.push(budget_line(
+                    Line::from(Span::styled(
+                        " mirrors: awaiting fetch telemetry",
+                        Style::default().fg(Color::DarkGray),
+                    )),
+                    right_m_inner,
+                ));
+            }
         } else if s.aur_outdated > 0 {
-            health_lines.push(Line::from(vec![
-                Span::styled(" AUR: ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    format!(
-                        "built {} · cached {} · fail {} · layer {}/{}",
-                        s.aur_built,
-                        s.aur_cached,
-                        s.aur_failed,
-                        s.aur_layer_cur,
-                        s.aur_layer_total.max(1)
+            let layer = if s.aur_layer_total > 0 {
+                format!(" · L{}/{}", s.aur_layer_cur, s.aur_layer_total)
+            } else {
+                String::new()
+            };
+            health_lines.push(budget_line(
+                Line::from(vec![
+                    Span::styled(" AUR: ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        format!(
+                            "built {} · cached {} · fail {}{}",
+                            s.aur_built, s.aur_cached, s.aur_failed, layer
+                        ),
+                        Style::default().fg(Color::Magenta),
                     ),
-                    Style::default().fg(Color::Magenta),
-                ),
-            ]));
+                ]),
+                right_m_inner,
+            ));
         } else {
-            health_lines.push(Line::from(Span::styled(
-                " mirrors: awaiting fetch telemetry",
-                Style::default().fg(Color::DarkGray),
-            )));
+            health_lines.push(budget_line(
+                Line::from(Span::styled(
+                    " mirrors: awaiting fetch telemetry",
+                    Style::default().fg(Color::DarkGray),
+                )),
+                right_m_inner,
+            ));
         }
-        health_lines.push(Line::from(vec![
-            Span::styled(" proc: ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                format!("RSS {:.1} MiB", s.rss_kib as f64 / 1024.0),
-                Style::default().fg(Color::Cyan),
-            ),
-            Span::styled("  load: ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                format!("{:.2} / {}c", s.load_1m, s.cpu_cores),
-                Style::default().fg(Color::White),
-            ),
-            Span::styled("  workers: ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                format!("{}", s.active_workers),
-                Style::default().fg(Color::Green),
-            ),
-        ]));
+        health_lines.push(budget_line(
+            Line::from(vec![
+                Span::styled(" proc: ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    format!("RSS {:.1} MiB", s.rss_kib as f64 / 1024.0),
+                    Style::default().fg(Color::Cyan),
+                ),
+                Span::styled("  load: ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    format!("{:.2} / {}c", s.load_1m, s.cpu_cores),
+                    Style::default().fg(Color::White),
+                ),
+                Span::styled("  workers: ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    format!("{}", s.active_workers),
+                    Style::default().fg(Color::Green),
+                ),
+            ]),
+            right_m_inner,
+        ));
 
+        let right_title = fit_title(" SYSTEM & MIRROR HEALTH ", right_m_inner);
         let right_m_block = Block::default()
             .title(Span::styled(
-                " SYSTEM & MIRROR HEALTH ",
+                right_title,
                 Style::default()
                     .fg(Color::Magenta)
                     .add_modifier(Modifier::BOLD),
@@ -1046,40 +1463,34 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
     let left_inner_w = split[0].width.saturating_sub(2) as usize;
     let right_inner_w = split[1].width.saturating_sub(2) as usize;
     let inner_h = split[0].height.saturating_sub(2) as usize;
-    let tag_col = 8usize.min(right_inner_w / 4);
-    let dur_col = 8usize;
-    let bar_w = right_inner_w.saturating_sub(tag_col + dur_col + 4).max(6);
+    let dur_w_col = fmt_dur_ms(total_span_ms).chars().count().max(7);
+    let tag_col = 8usize.min(right_inner_w.saturating_sub(3 + dur_w_col + 1));
+    let bar_w = right_inner_w.saturating_sub(tag_col + 3 + dur_w_col);
 
     let mid_lbl = fmt_dur_ms(total_span_ms / 2);
     let end_lbl = fmt_dur_ms(total_span_ms);
-    let ruler_pad1 = (bar_w / 2).saturating_sub(2);
-    let ruler_pad2 = bar_w
-        .saturating_sub(2 + ruler_pad1 + mid_lbl.len() + end_lbl.len())
-        .max(1);
-    left_lines.push(Line::from(Span::styled(
-        format!(
-            " Phase & AUR Tree ({})",
-            if s.show_done {
-                "all"
-            } else {
-                "whisper: active"
-            }
-        ),
-        Style::default().fg(Color::DarkGray),
-    )));
-    right_lines.push(Line::from(vec![
-        Span::raw(" ".repeat(tag_col + 2)),
-        Span::styled(
+    let ruler_text = build_ruler(bar_w, &mid_lbl, &end_lbl);
+    left_lines.push(budget_line(
+        Line::from(Span::styled(
             format!(
-                "0s{}{}{}{}",
-                " ".repeat(ruler_pad1),
-                mid_lbl,
-                " ".repeat(ruler_pad2),
-                end_lbl
+                " Phase & AUR Tree ({})",
+                if s.show_done {
+                    "all"
+                } else {
+                    "whisper: active"
+                }
             ),
             Style::default().fg(Color::DarkGray),
-        ),
-    ]));
+        )),
+        left_inner_w,
+    ));
+    right_lines.push(budget_line(
+        Line::from(vec![
+            Span::raw(" ".repeat(tag_col + 2)),
+            Span::styled(ruler_text, Style::default().fg(Color::DarkGray)),
+        ]),
+        right_inner_w,
+    ));
 
     let mut selected_line_idx = 0usize;
     for (pos, &idx) in vis.iter().enumerate() {
@@ -1106,25 +1517,43 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
             Style::default()
         };
 
-        let name_budget = left_inner_w.saturating_sub(dur_str.len() + 8);
-        let title_str = pad_right(&format!("{} {}", n.tag, n.label), name_budget);
-        left_lines.push(Line::from(vec![
-            Span::styled(format!(" {} ", branch), row_bg.fg(Color::DarkGray)),
-            Span::styled(format!("{} ", glyph), row_bg.fg(gcol)),
-            Span::styled(
-                title_str,
-                if is_sel {
-                    row_bg.fg(Color::White).add_modifier(Modifier::BOLD)
-                } else {
-                    row_bg.fg(Color::Gray)
-                },
-            ),
-            Span::styled(format!(" {:>6} ", dur_str), row_bg.fg(Color::DarkGray)),
-        ]));
+        let dur_w = disp_width(&dur_str).max(6);
+        if left_inner_w < dur_w + 10 {
+            let compact = format!("{} {} {}", glyph, n.tag, n.label);
+            left_lines.push(budget_line(
+                Line::from(Span::styled(
+                    trunc_display(&compact, left_inner_w),
+                    row_bg.fg(if is_sel { Color::White } else { Color::Gray }),
+                )),
+                left_inner_w,
+            ));
+        } else {
+            let name_budget = left_inner_w.saturating_sub(dur_w + 8);
+            let title_str = pad_display_right(&format!("{} {}", n.tag, n.label), name_budget);
+            left_lines.push(budget_line(
+                Line::from(vec![
+                    Span::styled(format!(" {} ", branch), row_bg.fg(Color::DarkGray)),
+                    Span::styled(format!("{} ", glyph), row_bg.fg(gcol)),
+                    Span::styled(
+                        title_str,
+                        if is_sel {
+                            row_bg.fg(Color::White).add_modifier(Modifier::BOLD)
+                        } else {
+                            row_bg.fg(Color::Gray)
+                        },
+                    ),
+                    Span::styled(
+                        format!(" {:>width$} ", dur_str, width = dur_w),
+                        row_bg.fg(Color::DarkGray),
+                    ),
+                ]),
+                left_inner_w,
+            ));
+        }
 
         let (start_col, span_cols) = match n.start_ms {
             None => (0, 0),
-            Some(st_ms) if n.status != NodeStatus::Queued => {
+            Some(st_ms) if n.status != NodeStatus::Queued && bar_w > 0 => {
                 let st_c = ((st_ms as f64 / total_span_ms as f64) * bar_w as f64) as usize;
                 let en_ms = n.end_ms.unwrap_or(now_ms).max(st_ms);
                 let en_c = (((en_ms as f64 / total_span_ms as f64) * bar_w as f64).ceil() as usize)
@@ -1140,17 +1569,23 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
         } else {
             "█"
         };
-        let short_tag = pad_right(n.tag.trim_matches(|c| c == '[' || c == ']'), tag_col);
-        right_lines.push(Line::from(vec![
-            Span::styled(format!(" {} ", short_tag), row_bg.fg(Color::DarkGray)),
-            Span::styled(" ".repeat(start_col), row_bg),
-            Span::styled(bar_ch.repeat(span_cols), row_bg.fg(n.accent.color())),
-            Span::styled(
-                " ".repeat(bar_w.saturating_sub(start_col + span_cols)),
-                row_bg,
-            ),
-            Span::styled(format!(" {:>7}", dur_str), row_bg.fg(Color::DarkGray)),
-        ]));
+        let short_tag = pad_display_right(n.tag.trim_matches(|c| c == '[' || c == ']'), tag_col);
+        right_lines.push(budget_line(
+            Line::from(vec![
+                Span::styled(format!(" {} ", short_tag), row_bg.fg(Color::DarkGray)),
+                Span::styled(" ".repeat(start_col), row_bg),
+                Span::styled(bar_ch.repeat(span_cols), row_bg.fg(n.accent.color())),
+                Span::styled(
+                    " ".repeat(bar_w.saturating_sub(start_col + span_cols)),
+                    row_bg,
+                ),
+                Span::styled(
+                    format!(" {}", pad_display_left(&dur_str, dur_w_col)),
+                    row_bg.fg(Color::DarkGray),
+                ),
+            ]),
+            right_inner_w,
+        ));
 
         if !n.detail.is_empty()
             && (is_sel
@@ -1160,21 +1595,24 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
         {
             let pipe = if pos + 1 == vis.len() { "  " } else { "│ " };
             let det_w = left_inner_w.saturating_sub(7);
-            left_lines.push(Line::from(vec![
-                Span::styled(
-                    format!(" {} └─ ", pipe),
-                    Style::default().fg(Color::DarkGray),
-                ),
-                Span::styled(
-                    trunc_chars(&n.detail, det_w),
-                    Style::default().fg(match n.status {
-                        NodeStatus::Failed => Color::Red,
-                        NodeStatus::Warn => Color::Yellow,
-                        NodeStatus::Running => n.accent.color(),
-                        _ => Color::DarkGray,
-                    }),
-                ),
-            ]));
+            left_lines.push(budget_line(
+                Line::from(vec![
+                    Span::styled(
+                        format!(" {} └─ ", pipe),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                    Span::styled(
+                        trunc_display(&n.detail, det_w),
+                        Style::default().fg(match n.status {
+                            NodeStatus::Failed => Color::Red,
+                            NodeStatus::Warn => Color::Yellow,
+                            NodeStatus::Running => n.accent.color(),
+                            _ => Color::DarkGray,
+                        }),
+                    ),
+                ]),
+                left_inner_w,
+            ));
             right_lines.push(Line::from(Span::raw("")));
         }
     }
@@ -1188,7 +1626,7 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
 
     let left_block = Block::default()
         .title(Span::styled(
-            " ACTIVE NOM TREE ",
+            fit_title(" ACTIVE NOM TREE ", left_inner_w),
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
@@ -1198,7 +1636,10 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
         .border_style(Style::default().fg(Color::DarkGray));
     let right_block = Block::default()
         .title(Span::styled(
-            format!(" LIVE WATERFALL (0s → {}) ", fmt_dur_ms(total_span_ms)),
+            fit_title(
+                &format!(" LIVE WATERFALL (0s → {}) ", fmt_dur_ms(total_span_ms)),
+                right_inner_w,
+            ),
             Style::default()
                 .fg(Color::Green)
                 .add_modifier(Modifier::BOLD),
@@ -1230,17 +1671,20 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
                     .iter()
                     .map(|l| {
                         Line::from(Span::styled(
-                            format!(" {}", l),
+                            format!(" {}", sanitize_display_text(l)),
                             Style::default().fg(Color::Gray),
                         ))
                     })
                     .collect();
                 (
-                    format!(
-                        " LOG PEEK · {} {} ({} lines) ",
-                        n.tag,
-                        n.label,
-                        n.logs.len()
+                    fit_title(
+                        &format!(
+                            " LOG PEEK · {} {} ({} lines) ",
+                            n.tag,
+                            n.label,
+                            n.logs.len()
+                        ),
+                        la.width.saturating_sub(2) as usize,
                     ),
                     lines,
                 )
@@ -1263,43 +1707,47 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
     }
 
     // 5. Footer Keybinding Strip
-    let footer = Paragraph::new(Line::from(vec![
-        Span::styled(
-            " [j/k ↑↓]",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" select  ", Style::default().fg(Color::DarkGray)),
-        Span::styled(
-            "[Enter/l]",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" peek log  ", Style::default().fg(Color::DarkGray)),
-        Span::styled(
-            "[m]",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" telemetry  ", Style::default().fg(Color::DarkGray)),
-        Span::styled(
-            "[Tab]",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" whisper  ", Style::default().fg(Color::DarkGray)),
-        Span::styled(
-            "[q/Ctrl-C]",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" cancel", Style::default().fg(Color::DarkGray)),
-    ]));
+    let footer_line = budget_line(
+        Line::from(vec![
+            Span::styled(
+                " [j/k ↑↓]",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" select  ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                "[Enter/l]",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" peek log  ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                "[m]",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" telemetry  ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                "[Tab]",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" whisper  ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                "[q/Ctrl-C]",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" cancel", Style::default().fg(Color::DarkGray)),
+        ]),
+        area.width as usize,
+    );
+    let footer = Paragraph::new(footer_line);
     f.render_widget(footer, footer_area);
 }
 
@@ -1308,9 +1756,15 @@ pub fn render_receipt(s: &UiState, cols: usize) -> String {
     if s.nodes.is_empty() {
         return String::new();
     }
-    let w = cols.clamp(68, 108);
+    let w = cols.min(108);
     let total_ms = s.now_ms().max(1);
-    let bar_w = w.saturating_sub(42).max(16);
+    let dur_w = fmt_dur_ms(total_ms).chars().count().max(7);
+    let lbl_w = 28usize.min(w.saturating_sub(8 + dur_w));
+    let bar_w = if lbl_w == 28 {
+        w.saturating_sub(36 + dur_w)
+    } else {
+        w.saturating_sub(8 + lbl_w + dur_w)
+    };
     let dim = "\x1b[38;5;244m";
     let bold = "\x1b[1m";
     let cyan = "\x1b[38;5;75m";
@@ -1318,11 +1772,15 @@ pub fn render_receipt(s: &UiState, cols: usize) -> String {
     let reset = "\x1b[0m";
 
     let mut out = String::new();
-    out.push_str(&format!(
-        "\n{bold}{} waterfall{reset} {dim}(total {}){reset}\n",
-        s.title,
-        fmt_dur_ms(total_ms)
-    ));
+    let title_text = trunc_display(
+        &format!(
+            "{} waterfall (total {})",
+            sanitize_display_text(&s.title),
+            fmt_dur_ms(total_ms)
+        ),
+        w,
+    );
+    out.push_str(&format!("\n{bold}{title_text}{reset}\n"));
 
     let syu_dur_ms = s
         .nodes
@@ -1333,14 +1791,14 @@ pub fn render_receipt(s: &UiState, cols: usize) -> String {
     let mut top_node: Option<(&TaskNode, u64)> = None;
     let mut dominant_hook: Option<(&TaskNode, u64)> = None;
     let mut slow_mkinitcpio: Option<(&TaskNode, u64)> = None;
-    let mut slowest_aur_src: Option<(&TaskNode, u64)> = None;
 
     for n in &s.nodes {
         if n.status == NodeStatus::Queued {
             continue;
         }
         let dur_ms = n.elapsed_ms(total_ms);
-        let is_child = n.id.starts_with("alpm:") || n.id.starts_with("hook:");
+        let is_child =
+            n.id.starts_with("alpm:") || n.id.starts_with("hook:") || n.id == "aur-review";
         if !is_child && top_node.map(|(_, d)| dur_ms > d).unwrap_or(true) {
             top_node = Some((n, dur_ms));
         }
@@ -1355,19 +1813,19 @@ pub fn render_receipt(s: &UiState, cols: usize) -> String {
                 slow_mkinitcpio = Some((n, dur_ms));
             }
         }
-        if n.id.starts_with("aur-pkg:")
-            && !n.label.contains("-bin")
-            && slowest_aur_src.map(|(_, d)| dur_ms > d).unwrap_or(true)
-        {
-            slowest_aur_src = Some((n, dur_ms));
-        }
         let (glyph, _, gcol) = status_glyph(n.status, 0);
         let st_ms = n.start_ms.unwrap_or(total_ms);
-        let st_c = ((st_ms as f64 / total_ms as f64) * bar_w as f64) as usize;
-        let en_ms = n.end_ms.unwrap_or(total_ms).max(st_ms);
-        let en_c = (((en_ms as f64 / total_ms as f64) * bar_w as f64).ceil() as usize).min(bar_w);
-        let sc = st_c.min(bar_w.saturating_sub(1));
-        let sp = en_c.saturating_sub(sc).max(1).min(bar_w - sc);
+        let (sc, sp) = if bar_w > 0 {
+            let st_c = ((st_ms as f64 / total_ms as f64) * bar_w as f64) as usize;
+            let en_ms = n.end_ms.unwrap_or(total_ms).max(st_ms);
+            let en_c =
+                (((en_ms as f64 / total_ms as f64) * bar_w as f64).ceil() as usize).min(bar_w);
+            let sc = st_c.min(bar_w.saturating_sub(1));
+            let sp = en_c.saturating_sub(sc).max(1).min(bar_w - sc);
+            (sc, sp)
+        } else {
+            (0, 0)
+        };
         let bar = format!(
             "{}{}{}{}",
             " ".repeat(sc),
@@ -1376,8 +1834,8 @@ pub fn render_receipt(s: &UiState, cols: usize) -> String {
             reset
         );
         let trail = " ".repeat(bar_w.saturating_sub(sc + sp));
-        let lbl = pad_right(&format!("{} {}", n.tag, n.label), 28);
-        let dur = format!("{:>7}", fmt_dur_ms(dur_ms));
+        let lbl = pad_display_right(&format!("{} {}", n.tag, n.label), lbl_w);
+        let dur = pad_display_left(&fmt_dur_ms(dur_ms), dur_w);
         out.push_str(&format!(
             "  {gcol}{glyph}{reset} {lbl} {dim}│{reset}{bar}{trail}{dim}│{reset} {dur}\n"
         ));
@@ -1424,34 +1882,75 @@ pub fn render_receipt(s: &UiState, cols: usize) -> String {
             s.peak_rss_kib as f64 / 1024.0
         ));
     }
+    let prefix_w = 8usize;
     if !parts.is_empty() {
-        out.push_str(&format!(
-            "  {cyan}obs{reset} {dim}│{reset} {}\n",
-            parts.join(" · ")
-        ));
+        let body = parts.join(" · ");
+        for (i, line) in wrap_text_lines(&body, w.saturating_sub(prefix_w))
+            .into_iter()
+            .enumerate()
+        {
+            if i == 0 {
+                out.push_str(&format!("  {cyan}obs{reset} {dim}│{reset} {line}\n"));
+            } else {
+                out.push_str(&format!("        {line}\n"));
+            }
+        }
     }
+    let slowest_built_src = s
+        .aur_packages
+        .iter()
+        .filter(|p| p.status == "built" && p.kind != "bin" && p.duration_ms >= 25_000)
+        .max_by_key(|p| p.duration_ms);
+    let mut tip_body: Option<String> = None;
     if s.mirror_failovers >= 2 {
-        out.push_str(&format!(
-            "  {yellow}tip{reset} {dim}│{reset} {} mirror failovers observed — run `sudo pacbolt mirrors --apply` to refresh slow/flaky mirrors\n",
-            s.mirror_failovers
-        ));
+        let all_custom =
+            !s.top_mirrors.is_empty() && s.top_mirrors.iter().all(|m| m.custom_repo.is_some());
+        tip_body = Some(if all_custom {
+            format!(
+                "{} mirror failovers observed — check custom repo server availability (reflector manages only /etc/pacman.d/mirrorlist)",
+                s.mirror_failovers
+            )
+        } else {
+            format!(
+                "{} mirror failovers observed — run `sudo pacbolt mirrors --apply` to refresh slow/flaky mirrors",
+                s.mirror_failovers
+            )
+        });
     } else if let Some((hk, d)) = slow_mkinitcpio {
-        out.push_str(&format!(
-            "  {yellow}tip{reset} {dim}│{reset} {} spent {} — check /etc/mkinitcpio.conf (COMPRESSION=\"zstd\", COMPRESSION_OPTIONS=(-T0))\n",
+        tip_body = Some(format!(
+            "{} spent {} — check /etc/mkinitcpio.conf (COMPRESSION=\"zstd\", COMPRESSION_OPTIONS=(-T0))",
             hk.label,
             fmt_dur_ms(d)
         ));
-    } else if let Some((slow_aur, d)) = slowest_aur_src {
-        if d >= 25_000 {
-            out.push_str(&format!(
-                "  {yellow}tip{reset} {dim}│{reset} {} spent {} building from source — check `pacbolt aur --bin-alts` for prebuilt -bin faster updates\n",
-                slow_aur.label,
-                fmt_dur_ms(d)
-            ));
+    } else if let Some(slow) = slowest_built_src {
+        let pkg_name = if slow.package_base.is_empty() {
+            slow.name.as_str()
+        } else {
+            slow.package_base.as_str()
+        };
+        tip_body = Some(format!(
+            "{} [{}] spent {} building from source — check `pacbolt aur --bin-alts` for prebuilt -bin faster updates",
+            pkg_name,
+            slow.kind,
+            fmt_dur_ms(slow.duration_ms)
+        ));
+    }
+    if let Some(tip) = tip_body {
+        for (i, line) in wrap_text_lines(&tip, w.saturating_sub(prefix_w))
+            .into_iter()
+            .enumerate()
+        {
+            if i == 0 {
+                out.push_str(&format!("  {yellow}tip{reset} {dim}│{reset} {line}\n"));
+            } else {
+                out.push_str(&format!("        {line}\n"));
+            }
         }
     }
     if !s.ledger_note.is_empty() {
-        out.push_str(&format!("  {dim}{}{reset}\n", s.ledger_note));
+        for line in wrap_text_lines(&s.ledger_note, w.saturating_sub(2)) {
+            out.push_str(&format!("  {dim}{}{reset}\n", line));
+        }
     }
     out
 }
@@ -1546,5 +2045,438 @@ mod tests {
         assert!(receipt.contains("paru-bin"));
         assert!(receipt.contains("obs"));
         assert!(receipt.contains("tip"));
+    }
+
+    fn test_node(
+        id: &str,
+        tag: &str,
+        label: &str,
+        status: NodeStatus,
+        start: Option<u64>,
+        end: Option<u64>,
+    ) -> TaskNode {
+        TaskNode {
+            id: id.to_string(),
+            tag: tag.to_string(),
+            label: label.to_string(),
+            detail: String::new(),
+            status,
+            accent: Accent::Cyan,
+            start_ms: start,
+            end_ms: end,
+            logs: Vec::new(),
+            parent_id: None,
+        }
+    }
+
+    fn render_buf(s: &UiState, w: u16, h: u16) -> ratatui::buffer::Buffer {
+        let backend = TestBackend::new(w, h);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw_ui(f, s)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn buf_text(buf: &ratatui::buffer::Buffer) -> String {
+        let mut text = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                text.push_str(buf[(x, y)].symbol());
+            }
+            text.push('\n');
+        }
+        text
+    }
+
+    fn buf_row(buf: &ratatui::buffer::Buffer, y: u16) -> String {
+        let mut row = String::new();
+        for x in 0..buf.area.width {
+            row.push_str(buf[(x, y)].symbol());
+        }
+        row
+    }
+
+    #[test]
+    fn short_durations_and_wait_render_unclipped_at_145_cols() {
+        let mut s = UiState::new("pacbolt update");
+        s.nodes = vec![
+            test_node(
+                "a",
+                "[sync]",
+                "two seconds",
+                NodeStatus::Done,
+                Some(0),
+                Some(2_200),
+            ),
+            test_node(
+                "b",
+                "[plan]",
+                "one second",
+                NodeStatus::Done,
+                Some(0),
+                Some(1_000),
+            ),
+            test_node(
+                "c",
+                "[fetch]",
+                "five seconds",
+                NodeStatus::Done,
+                Some(0),
+                Some(5_300),
+            ),
+            test_node("q", "[aur]", "queued pkg", NodeStatus::Queued, None, None),
+        ];
+        s.selected = 3;
+        let buf = render_buf(&s, 145, 36);
+        let text = buf_text(&buf);
+        assert!(text.contains("2.2s"), "{}", text);
+        assert!(text.contains("1.0s"));
+        assert!(text.contains("5.3s"));
+        assert!(text.contains("wait"));
+
+        // Left pane right border stays a border, never overwritten by duration digits.
+        let rows: Vec<String> = (0..buf.area.height).map(|y| buf_row(&buf, y)).collect();
+        let top_row = rows
+            .iter()
+            .position(|r| r.contains("ACTIVE NOM TREE"))
+            .unwrap() as u16;
+        let top_line = &rows[top_row as usize];
+        let left_border = top_line.chars().position(|c| c == '╮').unwrap() as u16;
+        assert_eq!(buf[(left_border, top_row)].symbol(), "╮");
+        assert_eq!(buf[(144, top_row)].symbol(), "╮");
+        let bottom_row = (top_row..rows.len() as u16)
+            .find(|&y| buf[(left_border, y)].symbol() == "╯")
+            .expect("main bottom border");
+        for y in (top_row + 1)..bottom_row {
+            let sym = buf[(left_border, y)].symbol();
+            assert_eq!(sym, "│", "left border corrupted at y={} sym={:?}", y, sym);
+        }
+    }
+
+    #[test]
+    fn narrow_80_col_draw_keeps_all_borders_intact() {
+        let mut s = UiState::new("pacbolt update --aur-only custom-repo-dogfood");
+        s.total_pkgs = 12;
+        s.done_pkgs = 9;
+        s.cached_pkgs = 2;
+        s.bytes_done = 80 * 1024 * 1024;
+        s.bytes_total = 120 * 1024 * 1024;
+        s.speed_mbs = 18.2;
+        s.peak_speed_mbs = 22.7;
+        s.speed_history = vec![20, 80, 182];
+        s.fetch_active = true;
+        s.active_workers = 4;
+        s.mirror_failovers = 1;
+        s.top_mirrors = vec![LiveMirror {
+            host: "geo.mirror.pkgbuild.com".to_string(),
+            custom_repo: Some("rex".to_string()),
+            downloads: 12,
+            failures: 1,
+            ewma_mbs: 17.4,
+            cooldown: false,
+        }];
+        s.aur_outdated = 2;
+        s.aur_built = 1;
+        s.aur_cached = 1;
+        s.aur_layer_cur = 1;
+        s.aur_layer_total = 2;
+        s.nodes.push(TaskNode {
+            id: "fetch".to_string(),
+            tag: "[fetch]".to_string(),
+            label: "multi-mirror \u{4e2d}\u{6587} wide label".to_string(),
+            detail: "long detail with wide chars \u{4e2d}\u{6587} and more words".to_string(),
+            status: NodeStatus::Running,
+            accent: Accent::Green,
+            start_ms: Some(0),
+            end_ms: None,
+            logs: vec!["log line with control \x1b[31mred\x1b[0m chars".to_string()],
+            parent_id: None,
+        });
+        s.show_logs = true;
+        s.selected = 0;
+        let buf = render_buf(&s, 80, 30);
+        let text = buf_text(&buf);
+        assert!(text.contains("TELEMETRY"));
+        assert!(text.contains("ACTIVE NOM TREE"));
+        assert!(text.contains("LIVE WATERFALL"));
+        // All block right borders on x=79 stay intact.
+        for y in 0..29u16 {
+            let sym = buf[(79, y)].symbol();
+            assert!(
+                matches!(sym, "│" | "╮" | "╯"),
+                "corrupted right border at y={}: {:?}",
+                y,
+                sym
+            );
+        }
+        // Footer is budgeted to full width and never panics at 80 cols.
+        let footer = sanitize_display_text(&buf_row(&buf, 29));
+        assert!(disp_width(&footer) <= 80);
+    }
+
+    #[test]
+    fn fetch_active_switchover_to_aur_health_and_unified_workers() {
+        let mut s = UiState::new("pacbolt update");
+        s.total_pkgs = 4;
+        s.done_pkgs = 2;
+        s.bytes_done = 50 * 1024 * 1024;
+        s.bytes_total = 100 * 1024 * 1024;
+        s.speed_mbs = 19.4;
+        s.peak_speed_mbs = 21.0;
+        s.fetch_active = true;
+        s.active_workers = 1;
+        s.top_mirrors = vec![LiveMirror {
+            host: "geo.mirror.example".to_string(),
+            custom_repo: Some("rex".to_string()),
+            downloads: 5,
+            failures: 0,
+            ewma_mbs: 19.4,
+            cooldown: false,
+        }];
+        s.speed_history = vec![50, 194];
+        s.aur_outdated = 2;
+        s.aur_built = 1;
+        s.aur_cached = 1;
+        s.aur_failed = 0;
+        s.aur_layer_cur = 1;
+        s.aur_layer_total = 2;
+        s.nodes = vec![
+            test_node(
+                "r1",
+                "[L1:aur]",
+                "pkg one",
+                NodeStatus::Running,
+                Some(0),
+                None,
+            ),
+            test_node(
+                "r2",
+                "[L1:aur]",
+                "pkg two",
+                NodeStatus::Running,
+                Some(0),
+                None,
+            ),
+            test_node(
+                "r3",
+                "[L2:dep]",
+                "pkg three",
+                NodeStatus::Running,
+                Some(0),
+                None,
+            ),
+        ];
+
+        let buf = render_buf(&s, 145, 36);
+        let text = buf_text(&buf);
+        assert!(text.contains("[custom:rex]"), "{}", text);
+        let header_row = buf_row(&buf, 1);
+        assert!(header_row.contains("MiB/s"), "{}", header_row);
+        assert!(!text.contains("AUR: built"));
+
+        s.fetch_active = false;
+        s.speed_mbs = 19.4; // stale speed must be gated off by fetch_active
+        let buf = render_buf(&s, 145, 36);
+        let text = buf_text(&buf);
+        assert!(
+            text.contains("AUR: built 1 \u{b7} cached 1 \u{b7} fail 0 \u{b7} L1/2"),
+            "{}",
+            text
+        );
+        let header_row = buf_row(&buf, 1);
+        assert!(header_row.contains("L1/2"), "{}", header_row);
+        assert!(!header_row.contains("MiB/s"), "{}", header_row);
+        assert!(text.matches("workers: 1").count() >= 2);
+        assert!(!text.contains("workers: 3"));
+
+        // When aur_layer_total is 0, never fabricate L0/1.
+        s.aur_layer_total = 0;
+        s.aur_layer_cur = 0;
+        let buf = render_buf(&s, 145, 36);
+        let text = buf_text(&buf);
+        assert!(text.contains("AUR: built 1 \u{b7} cached 1 \u{b7} fail 0"));
+        assert!(!text.contains("L0/1"));
+        assert!(!text.contains("layer 0/1"));
+
+        let cancel = Cancel::new();
+        let ui = UpdateUi::start_titled(&cancel, false, "test");
+        ui.set_download_telemetry(1, 2, 0, 10, 20, 3.5, 0, 4, 1, Vec::new());
+        {
+            let st = ui.state.lock().unwrap();
+            assert!(st.fetch_active);
+            assert_eq!(st.active_workers, 4);
+            assert_eq!(st.speed_mbs, 3.5);
+        }
+        ui.finish_fetch_telemetry();
+        {
+            let st = ui.state.lock().unwrap();
+            assert!(!st.fetch_active);
+            assert_eq!(st.speed_mbs, 0.0);
+            assert_eq!(st.active_workers, 0);
+        }
+
+        // Details and logs strip ANSI/control bytes at push time.
+        ui.add_node("n", "[t]", "lbl", Accent::Cyan, NodeStatus::Running);
+        ui.update_detail("n", "clean\x07\x1b[2Jdetail");
+        ui.push_log("n", "\x1b[31mred\x1b[0m\tline\x07");
+        let st = ui.state.lock().unwrap();
+        let node = st.nodes.iter().find(|n| n.id == "n").unwrap();
+        assert_eq!(node.detail, "cleandetail");
+        assert_eq!(node.logs, vec!["red line".to_string()]);
+    }
+
+    #[test]
+    fn receipt_rows_fit_width_and_wrap_obs_without_splitting_numbers() {
+        let mut s = UiState::new("pacbolt update");
+        s.started_at = Instant::now() - Duration::from_secs(65);
+        s.total_pkgs = 18;
+        s.done_pkgs = 14;
+        s.cached_pkgs = 4;
+        s.bytes_done = 90 * 1024 * 1024;
+        s.bytes_total = 140 * 1024 * 1024;
+        s.speed_mbs = 119.4;
+        s.peak_speed_mbs = 121.0;
+        s.done_pkgs = 14;
+        s.aur_outdated = 3;
+        s.aur_built = 1;
+        s.aur_cached = 1;
+        s.aur_failed = 0;
+        s.peak_rss_kib = 548 * 1024;
+        s.ledger_note =
+            "metrics saved with 21.0 MiB payload and several extra words to force wrapping cleanly"
+                .to_string();
+        s.nodes = vec![
+            test_node(
+                "fetch",
+                "[fetch]",
+                "multi-mirror x12",
+                NodeStatus::Done,
+                Some(0),
+                Some(30_000),
+            ),
+            test_node(
+                "aur-pkg:app",
+                "[L1:aur]",
+                "app [src]",
+                NodeStatus::Done,
+                Some(30_000),
+                Some(60_000),
+            ),
+        ];
+        s.selected = 0;
+
+        let receipt = render_receipt(&s, 72);
+        let clean_lines: Vec<String> = receipt.lines().map(sanitize_display_text).collect();
+        for line in &clean_lines {
+            assert!(
+                disp_width(line) <= 72,
+                "line exceeds w=72 ({}): {:?}",
+                disp_width(line),
+                line
+            );
+        }
+        let row_line = clean_lines
+            .iter()
+            .find(|l| l.contains("multi-mirror x12"))
+            .expect("waterfall row");
+        assert_eq!(disp_width(row_line), 72, "row={:?}", row_line);
+
+        assert!(
+            clean_lines.iter().any(|l| l.starts_with("  obs \u{2502} ")),
+            "{}",
+            receipt
+        );
+        let obs_idx = clean_lines
+            .iter()
+            .position(|l| l.starts_with("  obs \u{2502} "))
+            .expect("obs line");
+        assert!(
+            clean_lines
+                .get(obs_idx + 1)
+                .map(|l| l.starts_with("        ") && !l.trim().is_empty())
+                .unwrap_or(false),
+            "obs continuation prefix missing: {:?}",
+            clean_lines.get(obs_idx..obs_idx + 3)
+        );
+        assert!(
+            clean_lines.iter().any(|l| l.contains("21.0")),
+            "number 21.0 must stay intact: {:?}",
+            clean_lines
+        );
+        for pair in clean_lines.windows(2) {
+            assert!(
+                !(pair[0].trim_end().ends_with("21") && pair[1].trim_start().starts_with(".0")),
+                "number split across lines: {:?} / {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    #[test]
+    fn receipt_bin_alts_tip_uses_build_fields_and_review_is_not_bottleneck() {
+        let mut s = UiState::new("pacbolt update");
+        s.started_at = Instant::now() - Duration::from_secs(70);
+        s.nodes = vec![test_node(
+            "aur-pkg:heavy-app",
+            "[L1:aur]",
+            "heavy-app [src]",
+            NodeStatus::Done,
+            Some(0),
+            Some(70_000),
+        )];
+        s.aur_packages = vec![AurPkgMetric {
+            name: "heavy-app".to_string(),
+            package_base: "heavy-app".to_string(),
+            kind: "src".to_string(),
+            status: "built".to_string(),
+            duration_ms: 10_000,
+            ..Default::default()
+        }];
+        let suppressed = render_receipt(&s, 96);
+        assert!(!suppressed.contains("--bin-alts"), "{}", suppressed);
+
+        // Bin kind is never suggested regardless of duration.
+        s.aur_packages[0].kind = "bin".to_string();
+        s.aur_packages[0].duration_ms = 40_000;
+        assert!(!render_receipt(&s, 96).contains("--bin-alts"));
+
+        // Cached builds are not source builds.
+        s.aur_packages[0].kind = "src".to_string();
+        s.aur_packages[0].status = "cached".to_string();
+        s.aur_packages[0].duration_ms = 40_000;
+        assert!(!render_receipt(&s, 96).contains("--bin-alts"));
+
+        // Real built source >=25s triggers even when the package name contains "-bin".
+        s.aur_packages[0].name = "surface-bin".to_string();
+        s.aur_packages[0].package_base = "surface-bin".to_string();
+        s.aur_packages[0].status = "built".to_string();
+        s.aur_packages[0].duration_ms = 30_000;
+        let tipped = render_receipt(&s, 96);
+        assert!(tipped.contains("--bin-alts"), "{}", tipped);
+
+        // aur-review must not win bottleneck selection over syu.
+        let mut s2 = UiState::new("pacbolt update");
+        s2.started_at = Instant::now() - Duration::from_secs(30);
+        s2.nodes = vec![
+            test_node(
+                "syu",
+                "[syu]",
+                "sudo pacman -Syu",
+                NodeStatus::Done,
+                Some(0),
+                Some(10_000),
+            ),
+            test_node(
+                "aur-review",
+                "[aur:rev]",
+                "PKGBUILD review",
+                NodeStatus::Done,
+                Some(0),
+                Some(20_000),
+            ),
+        ];
+        let receipt = render_receipt(&s2, 96);
+        assert!(receipt.contains("bottleneck [syu]"), "{}", receipt);
+        assert!(!receipt.contains("bottleneck [aur:rev]"));
     }
 }

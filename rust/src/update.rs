@@ -948,6 +948,7 @@ pub fn run(cancel: &Cancel, opts: Options) -> Result<(), String> {
     } else if let Some(h) = handle_slot.into_inner().unwrap() {
         let _ = h.join();
     }
+    ui.set_aur_pkg_metrics(telem.aur_packages.clone());
 
     if !opts.dry_run {
         let mode = if opts.no_install {
@@ -1219,6 +1220,7 @@ fn run_inner(
     if isolated_sync_failed {
         ui.finish_node("plan", NodeStatus::Warn, "skipped (direct pacman -Syu)");
         ui.finish_node("fetch", NodeStatus::Warn, "skipped (direct pacman -Syu)");
+        ui.finish_fetch_telemetry();
         ui.start_node("syu", "awaiting interactive sudo pacman -Syu...");
         run_pacman_install_attributed(
             cancel,
@@ -1285,6 +1287,7 @@ fn run_inner(
 
         if !has_official_upgrades {
             ui.finish_node("fetch", NodeStatus::Done, "up to date");
+            ui.finish_fetch_telemetry();
             if !opts.no_install {
                 ui.finish_node("syu", NodeStatus::Done, "up to date");
             }
@@ -1299,6 +1302,7 @@ fn run_inner(
                 NodeStatus::Done,
                 &format!("{} cached (0 MiB net)", plan.cached_count),
             );
+            ui.finish_fetch_telemetry();
             ui.info(
                 "fetch",
                 &format!(
@@ -1451,6 +1455,7 @@ fn run_inner(
                     Err(e) => {
                         ui.push_log("fetch", &e);
                         ui.finish_node("fetch", NodeStatus::Failed, &e);
+                        ui.finish_fetch_telemetry();
                         return Err(e);
                     }
                 };
@@ -1531,6 +1536,7 @@ fn run_inner(
                         dl_res.bytes as f64 / (1024.0 * 1024.0)
                     ),
                 );
+                ui.finish_fetch_telemetry();
                 if !opts.no_install {
                     ui.start_node("syu", "sudo pacman -Syu --needed");
                     run_pacman_install_attributed(
