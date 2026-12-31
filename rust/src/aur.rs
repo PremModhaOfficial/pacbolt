@@ -4122,7 +4122,7 @@ fn build_layer_parallel(
                 } else {
                     if let Some(u) = ui {
                         u.set_node_accent(&nid, Accent::Amber);
-                        u.update_detail(&nid, "verifysource · fetching & verifying sources...");
+                        u.start_node(&nid, "verifysource · fetching & verifying sources...");
                     }
                     let fetch_start = Instant::now();
                     let vres = run_verifysource(dir.as_str(), pkg_dest, None, ui, Some(&nid));
@@ -4311,7 +4311,7 @@ fn build_one(
 
     let live_tui = tui_hook.map(|(u, _)| u.is_interactive()).unwrap_or(false);
     let (status, output_buf) = if stream_to_tty && !live_tui {
-        configure_process_group(&mut cmd);
+        // Keep single-worker --plain builds in the terminal's foreground process group for Ctrl-C.
         cmd.stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());

@@ -399,10 +399,49 @@ fn disqualifies_offline_dns(stderr: &str) -> bool {
     false
 }
 
+fn has_non_dns_retrieval_error(stderr: &str) -> bool {
+    for line in stderr.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = retrieval_failure_body(trimmed) {
+            if !is_sync_dns_text(&rest.to_ascii_lowercase()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn non_transient_sync_errors(stderr: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in stderr.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || is_transient_retrieval_error(trimmed) {
+            continue;
+        }
+        if trimmed.starts_with("error:") {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn isolated_sync_exit0_error(stderr: &str) -> Option<SyncFailure> {
+    let errors = non_transient_sync_errors(stderr);
+    if errors.is_empty() {
+        None
+    } else {
+        Some(SyncFailure::Fallback(errors.join("\n")))
+    }
+}
+
 fn is_sync_wrapper_line(trimmed: &str) -> bool {
     let lower = trimmed.to_ascii_lowercase();
     lower.starts_with("warning: fatal error from")
         || lower.starts_with("error: failed to synchronize all databases (invalid url for server)")
+        || lower.starts_with(
+            "error: failed to synchronize all databases (failed to retrieve some files)",
+        )
+        || lower == "error: failed to synchronize all databases"
 }
 
 fn configured_repo_hosts(pc: &PacmanConfig) -> Vec<String> {
@@ -470,7 +509,8 @@ fn classify_sync_stderr<F: Fn(&str) -> bool>(
     resolver: F,
 ) -> Option<SyncFailure> {
     let dns = dns_retrieval_errors(stderr);
-    let ignore_wrappers = !dns.is_empty();
+    let non_dns_retrieval = has_non_dns_retrieval_error(stderr);
+    let ignore_wrappers = !dns.is_empty() && !non_dns_retrieval;
     let mut errors: Vec<String> = Vec::new();
     for line in stderr.lines() {
         let trimmed = line.trim();
@@ -493,7 +533,7 @@ fn classify_sync_stderr<F: Fn(&str) -> bool>(
         }
         return None;
     }
-    if errors.is_empty() && !dns.is_empty() {
+    if errors.is_empty() && !dns.is_empty() && !non_dns_retrieval {
         if all_hosts_fail_dns_with(pc, resolver) {
             return Some(SyncFailure::OfflineDns(dns.join("\n")));
         }
@@ -572,9 +612,8 @@ fn create_isolated_sync_db(
     if cancel.is_cancelled() {
         return Err(SyncFailure::Canceled);
     }
-    let classified = classify_sync_stderr(&stderr_text, pc, host_dns_resolves_bounded);
     if !output.status.success() {
-        if let Some(failure) = classified {
+        if let Some(failure) = classify_sync_stderr(&stderr_text, pc, host_dns_resolves_bounded) {
             return Err(failure);
         }
         return Err(SyncFailure::Fallback(format!(
@@ -582,7 +621,7 @@ fn create_isolated_sync_db(
             exit_status_message(output.status)
         )));
     }
-    if let Some(failure) = classified {
+    if let Some(failure) = isolated_sync_exit0_error(&stderr_text) {
         return Err(failure);
     }
     Ok((tmp_str, guard))
@@ -1943,5 +1982,42 @@ mod tests {
         let wrapper_only = "error: failed to synchronize all databases (invalid url for server)\n";
         let wrapper_res = classify_sync_stderr(wrapper_only, &pc_bad, |_| false);
         assert!(matches!(wrapper_res, Some(SyncFailure::Fallback(_))));
+
+        // Exact real-world WezTerm offline snippet with "(failed to retrieve some files)".
+        let wezterm_offline = concat!(
+            "error: failed retrieving file 'extra.db' from mirror.osbeck.com : Could not resolve host: mirror.osbeck.com\n",
+            "warning: fatal error from mirror.osbeck.com, skipping for the remainder of this transaction\n",
+            "error: failed retrieving file 'whiteboard.db' from install.dev.fast : Could not resolve host: install.dev.fast\n",
+            "warning: fatal error from install.dev.fast, skipping for the remainder of this transaction\n",
+            "error: failed to synchronize all databases (failed to retrieve some files)\n",
+        );
+        let offline_res = classify_sync_stderr(wezterm_offline, &pc_bad, |_| false);
+        assert!(
+            matches!(offline_res, Some(SyncFailure::OfflineDns(ref m)) if m.contains("mirror.osbeck.com")),
+            "offline_res={:?}",
+            offline_res
+        );
+
+        // Mixed DNS + HTTP 500 retrieval error must NOT be classified as OfflineDns.
+        let mixed_dns_500 = concat!(
+            "error: failed retrieving file 'extra.db' from mirror.osbeck.com : Could not resolve host: mirror.osbeck.com\n",
+            "error: failed retrieving file 'core.db' from mirror.lcarilla.de : The requested URL returned error: 500\n",
+            "error: failed to synchronize all databases (failed to retrieve some files)\n",
+        );
+        let mixed_res = classify_sync_stderr(mixed_dns_500, &pc_bad, |_| false);
+        assert!(
+            matches!(mixed_res, Some(SyncFailure::Fallback(ref m)) if m.contains("failed to retrieve some files")),
+            "mixed_res={:?}",
+            mixed_res
+        );
+
+        // Exit-0 transient single-mirror DNS error must succeed without invoking DNS probes.
+        let exit0_transient = "error: failed retrieving file 'extra.db' from mirror.osbeck.com : Could not resolve host: mirror.osbeck.com\n";
+        assert!(isolated_sync_exit0_error(exit0_transient).is_none());
+        let exit0_gpg = format!("{}error: GPGME error: No data\n", exit0_transient);
+        assert!(matches!(
+            isolated_sync_exit0_error(&exit0_gpg),
+            Some(SyncFailure::Fallback(ref m)) if m.contains("GPGME")
+        ));
     }
 }

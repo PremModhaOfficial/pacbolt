@@ -1814,10 +1814,7 @@ pub fn export_otlp_json(rec: &RunRecord) -> String {
     }));
 
     for (idx, sp) in rec.spans.iter().enumerate() {
-        let span_id = id_to_span_id
-            .get(sp.id.as_str())
-            .cloned()
-            .unwrap_or_else(|| deterministic_span_id(rec, idx, &sp.id));
+        let span_id = deterministic_span_id(rec, idx, &sp.id);
         let parent_id = if let Some(pid) = sp.parent_id.as_deref() {
             id_to_span_id
                 .get(pid)

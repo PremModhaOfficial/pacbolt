@@ -1803,7 +1803,9 @@ pub fn render_receipt(s: &UiState, cols: usize) -> String {
             top_node = Some((n, dur_ms));
         }
         if n.id.starts_with("hook:") {
-            if dominant_hook.map(|(_, d)| dur_ms > d).unwrap_or(true) {
+            if n.parent_id.as_deref().unwrap_or("syu") == "syu"
+                && dominant_hook.map(|(_, d)| dur_ms > d).unwrap_or(true)
+            {
                 dominant_hook = Some((n, dur_ms));
             }
             if dur_ms >= 8_000
