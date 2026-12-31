@@ -116,14 +116,15 @@ Packaging templates live in [`packaging/aur/`](packaging/aur):
 - [`packaging/aur/pacbolt-bin/PKGBUILD`](packaging/aur/pacbolt-bin/PKGBUILD) — installs the prebuilt, stripped release binary.
 - [`packaging/aur/pacbolt-git/PKGBUILD`](packaging/aur/pacbolt-git/PKGBUILD) — tracks the upstream git repository (VCS `-git` package).
 
-Install with your AUR helper (yay/paru), or build + install from the template with `makepkg`:
+Install with your AUR helper (once published to AUR), or build + install locally from the template with `makepkg`:
 
 ```bash
+# Once published to AUR:
 yay -S pacbolt        # or: paru -S pacbolt
-# Or, from a clone of this repo:
+
+# Or build locally from a clone of this repo:
 git clone https://github.com/PremModhaOfficial/pacbolt.git
-cd pacbolt
-cd packaging/aur/pacbolt
+cd pacbolt/packaging/aur/pacbolt-git   # or packaging/aur/pacbolt for a tagged release
 makepkg -si
 ```
 
@@ -133,6 +134,8 @@ Each tagged release publishes `pacbolt-<version>-x86_64-unknown-linux-gnu.tar.gz
 
 ```bash
 curl -LO https://github.com/PremModhaOfficial/pacbolt/releases/download/v0.3.0/pacbolt-0.3.0-x86_64-unknown-linux-gnu.tar.gz
+curl -LO https://github.com/PremModhaOfficial/pacbolt/releases/download/v0.3.0/SHA256SUMS
+sha256sum -c SHA256SUMS
 tar xzf pacbolt-0.3.0-x86_64-unknown-linux-gnu.tar.gz
 sudo install -Dm755 pacbolt /usr/bin/pacbolt
 ```
@@ -142,9 +145,11 @@ sudo install -Dm755 pacbolt /usr/bin/pacbolt
 ```bash
 git clone https://github.com/PremModhaOfficial/pacbolt.git
 cd pacbolt/rust
-CARGO_BUILD_JOBS=4 cargo build --release --locked
+cargo build --release --locked
 sudo install -m 0755 target/release/pacbolt /usr/bin/pacbolt
 ```
+
+---
 
 ## Reproducing the Real Arch Linux E2E Suite
 

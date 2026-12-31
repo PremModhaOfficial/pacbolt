@@ -8,12 +8,12 @@ arch=('x86_64')
 url='https://github.com/PremModhaOfficial/pacbolt'
 license=('MIT')
 options=(!debug)
-depends=('pacman' 'fakeroot' 'git' 'gnupg' 'sudo')
+depends=('gcc-libs' 'pacman' 'fakeroot' 'git' 'gnupg' 'sudo')
 optdepends=('reflector: mirrorlist updates')
 provides=('pacbolt')
 conflicts=('pacbolt')
 source=("pacbolt-${pkgver}-x86_64-unknown-linux-gnu.tar.gz::https://github.com/PremModhaOfficial/pacbolt/releases/download/v${pkgver}/pacbolt-${pkgver}-x86_64-unknown-linux-gnu.tar.gz")
-# Checksum is populated on tag release.
+# Update via 'updpkgsums' after cutting the v${pkgver} GitHub release.
 sha256sums=('SKIP')
 
 package() {
