@@ -1,7 +1,5 @@
 # Maintainer: PremModhaOfficial <PremModhaOfficial@users.noreply.github.com>
 # Binary package: installs the prebuilt, stripped x86_64 release binary.
-# The release asset tarball (pacbolt-<ver>-x86_64-unknown-linux-gnu.tar.gz)
-# contains the stripped `pacbolt` binary plus `LICENSE` and `README.md`.
 pkgname=pacbolt-bin
 pkgver=0.3.0
 pkgrel=1
@@ -9,11 +7,13 @@ pkgdesc='Fast Arch Linux unified pacman + AUR updater, mirror benchmarker, diagn
 arch=('x86_64')
 url='https://github.com/PremModhaOfficial/pacbolt'
 license=('MIT')
-depends=('pacman' 'sudo' 'git' 'fakeroot')
-optdepends=('reflector' 'gnupg')
+options=(!debug)
+depends=('pacman' 'fakeroot' 'git' 'gnupg' 'sudo')
+optdepends=('reflector: mirrorlist updates')
 provides=('pacbolt')
 conflicts=('pacbolt')
 source=("pacbolt-${pkgver}-x86_64-unknown-linux-gnu.tar.gz::https://github.com/PremModhaOfficial/pacbolt/releases/download/v${pkgver}/pacbolt-${pkgver}-x86_64-unknown-linux-gnu.tar.gz")
+# Checksum is populated on tag release.
 sha256sums=('SKIP')
 
 package() {

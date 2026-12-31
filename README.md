@@ -112,7 +112,7 @@ Packaging templates live in [`packaging/aur/`](packaging/aur):
 
 - [`packaging/aur/pacbolt/PKGBUILD`](packaging/aur/pacbolt/PKGBUILD) — builds the Rust winner from the tagged source tarball.
 - [`packaging/aur/pacbolt-bin/PKGBUILD`](packaging/aur/pacbolt-bin/PKGBUILD) — installs the prebuilt, stripped release binary.
-- [`packaging/aur/pacbolt-git/PKGBUILD`](packaging/aur/pacbolt-git/PKGBUILD) — builds from the git tag.
+- [`packaging/aur/pacbolt-git/PKGBUILD`](packaging/aur/pacbolt-git/PKGBUILD) — tracks the upstream git repository (VCS `-git` package).
 
 Install with your AUR helper (yay/paru), or build + install from the template with `makepkg`:
 
@@ -127,11 +127,12 @@ makepkg -si
 
 ### GitHub release tarball
 
-Each tagged release publishes `pacbolt-<version>-x86_64-unknown-linux-gnu.tar.gz` (binary + `LICENSE` + `README.md`) plus `SHA256SUMS`. Download it from the [releases page](https://github.com/PremModhaOfficial/pacbolt/releases), then install it with `pacman -U`:
+Each tagged release publishes `pacbolt-<version>-x86_64-unknown-linux-gnu.tar.gz` (binary + `LICENSE` + `README.md`) plus `SHA256SUMS`. Download it from the [releases page](https://github.com/PremModhaOfficial/pacbolt/releases), then extract and install the binary:
 
 ```bash
 curl -LO https://github.com/PremModhaOfficial/pacbolt/releases/download/v0.3.0/pacbolt-0.3.0-x86_64-unknown-linux-gnu.tar.gz
-sudo pacman -U ./pacbolt-0.3.0-x86_64-unknown-linux-gnu.tar.gz
+tar xzf pacbolt-0.3.0-x86_64-unknown-linux-gnu.tar.gz
+sudo install -Dm755 pacbolt /usr/bin/pacbolt
 ```
 
 ### Manual build (from source)
