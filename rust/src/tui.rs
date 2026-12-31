@@ -10,10 +10,11 @@ use crossterm::terminal::{
 };
 use crossterm::ExecutableCommand;
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Sparkline, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Widget, Wrap};
 use ratatui::{Frame, Terminal};
 
 use crate::metrics::{current_rss_kib, system_load_1m, AurPkgMetric, SpanRecord};
@@ -151,6 +152,9 @@ impl FinishOutcome {
     }
 }
 
+const SPEED_HISTORY_CAP: usize = 256;
+const SPEED_KIB_PER_MIB: f64 = 1024.0;
+
 #[derive(Clone, Debug)]
 pub struct UiState {
     pub title: String,
@@ -163,7 +167,7 @@ pub struct UiState {
     pub speed_mbs: f64,
     pub peak_speed_mbs: f64,
     pub fetch_active: bool,
-    pub speed_history: Vec<u64>, // scaled 0.1 MiB/s units for ratatui Sparkline
+    pub speed_history: Vec<u64>, // throughput samples in KiB/s (1024 = 1.0 MiB/s) for Braille chart
     pub active_workers: usize,
     pub mirror_failovers: usize,
     pub top_mirrors: Vec<LiveMirror>,
@@ -655,6 +659,11 @@ impl UpdateUi {
         mirror_failovers: usize,
         top_mirrors: Vec<LiveMirror>,
     ) {
+        let speed_mbs = if speed_mbs.is_finite() && speed_mbs > 0.0 {
+            speed_mbs
+        } else {
+            0.0
+        };
         let mut s = self.state.lock().unwrap();
         s.done_pkgs = done;
         s.total_pkgs = total;
@@ -666,9 +675,19 @@ impl UpdateUi {
         if speed_mbs > s.peak_speed_mbs {
             s.peak_speed_mbs = speed_mbs;
         }
-        let sample = (speed_mbs * 10.0).round().max(0.0) as u64;
-        if s.speed_history.len() >= 36 {
-            s.speed_history.remove(0);
+        // Store KiB/s; tiny positive sub-KiB/s speeds clamp to a 1 KiB/s floor so non-zero curves stay visible.
+        let sample = if speed_mbs > 0.0 {
+            ((speed_mbs * SPEED_KIB_PER_MIB).round() as u64).max(1)
+        } else {
+            0
+        };
+        let overflow = s
+            .speed_history
+            .len()
+            .saturating_add(1)
+            .saturating_sub(SPEED_HISTORY_CAP);
+        if overflow > 0 {
+            s.speed_history.drain(..overflow);
         }
         s.speed_history.push(sample);
         s.failed_cnt = failed;
@@ -1291,7 +1310,7 @@ fn status_glyph(status: NodeStatus, tick: u64) -> (&'static str, Color, &'static
 }
 
 fn compute_eta(bytes_done: i64, bytes_total: i64, speed_mbs: f64) -> Option<String> {
-    if bytes_total <= 0 || bytes_done >= bytes_total || speed_mbs < 0.05 {
+    if bytes_total <= 0 || bytes_done >= bytes_total || !speed_mbs.is_finite() || speed_mbs < 0.05 {
         return None;
     }
     let rem_mib = (bytes_total - bytes_done) as f64 / (1024.0 * 1024.0);
@@ -1716,6 +1735,253 @@ fn build_results_summary_lines(
     lines
 }
 
+const BRAILLE_BASE: u32 = 0x2800;
+// Exact Unicode Braille bit layout per cell (top -> bottom, sub-rows 0..=3):
+const BRAILLE_LEFT_DOTS: [u8; 4] = [0x01, 0x02, 0x04, 0x40];
+const BRAILLE_RIGHT_DOTS: [u8; 4] = [0x08, 0x10, 0x20, 0x80];
+// btop-style vertical gradient matching pacbolt's dark 256-color palette:
+const BRAILLE_COLOR_LOW: Color = Color::Indexed(43); // cool cyan-green
+const BRAILLE_COLOR_MID: Color = Color::Indexed(78); // bright green (matches Accent::Green)
+const BRAILLE_COLOR_HIGH: Color = Color::Indexed(221); // yellow/amber (matches Accent::Amber)
+const BRAILLE_AXIS_MIN_INNER_W: usize = 16;
+const BRAILLE_AXIS_WIDTH: usize = 6; // 5-char right-aligned tick + 1-col '▏'
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BrailleCell {
+    ch: char,
+    color: Color,
+}
+
+fn braille_col_mask(dots_from_bottom: u8, table: &[u8; 4]) -> u8 {
+    let n = dots_from_bottom.min(4) as usize;
+    let mut mask = 0u8;
+    for &bit in &table[4 - n..] {
+        mask |= bit;
+    }
+    mask
+}
+
+fn braille_cell(left_dots: u8, right_dots: u8) -> char {
+    let mask = braille_col_mask(left_dots, &BRAILLE_LEFT_DOTS)
+        | braille_col_mask(right_dots, &BRAILLE_RIGHT_DOTS);
+    char::from_u32(BRAILLE_BASE | u32::from(mask)).unwrap_or('\u{2800}')
+}
+
+fn scale_sample_to_dots(value: u64, max_val: u64, total_dot_rows: usize) -> usize {
+    if value == 0 || max_val == 0 || total_dot_rows == 0 {
+        return 0;
+    }
+    if value >= max_val {
+        return total_dot_rows;
+    }
+    let v = u128::from(value);
+    let m = u128::from(max_val);
+    let n = total_dot_rows as u128;
+    let scaled = ((v * n * 2 + m) / (m * 2)) as usize;
+    scaled.clamp(1, total_dot_rows)
+}
+
+fn braille_gradient_color(row_from_bottom: usize, cell_dots: u8, total_dot_rows: usize) -> Color {
+    if cell_dots == 0 || total_dot_rows == 0 {
+        return Color::Reset;
+    }
+    if total_dot_rows <= 4 {
+        return match cell_dots {
+            1 => BRAILLE_COLOR_LOW,
+            2 | 3 => BRAILLE_COLOR_MID,
+            _ => BRAILLE_COLOR_HIGH,
+        };
+    }
+    let center_twice = row_from_bottom * 8 + cell_dots as usize;
+    let total_twice = total_dot_rows * 2;
+    if center_twice * 3 < total_twice {
+        BRAILLE_COLOR_LOW
+    } else if center_twice * 3 < total_twice * 2 {
+        BRAILLE_COLOR_MID
+    } else {
+        BRAILLE_COLOR_HIGH
+    }
+}
+
+fn format_speed_tick(kib_s: f64, use_kib: bool) -> String {
+    let kib_s = if kib_s.is_finite() && kib_s > 0.0 {
+        kib_s
+    } else {
+        0.0
+    };
+    if use_kib {
+        if kib_s < 99.95 {
+            return format!("{:>4.1}K", kib_s);
+        }
+        return format!("{:>4.0}K", kib_s.min(9999.0));
+    }
+    let mbs = kib_s / SPEED_KIB_PER_MIB;
+    let gib = mbs / 1024.0;
+    if gib >= 99.95 {
+        format!("{:>4.0}G", gib.min(9999.0))
+    } else if mbs >= 999.5 {
+        format!("{:>4.1}G", gib)
+    } else if mbs >= 99.95 {
+        format!("{:>4.0}M", mbs)
+    } else {
+        format!("{:>4.1}M", mbs)
+    }
+}
+
+fn build_braille_grid(samples: &[u64], width: usize, height: usize) -> Vec<Vec<BrailleCell>> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let total_slots = width * 2;
+    let total_dot_rows = height * 4;
+    let visible = if samples.len() > total_slots {
+        &samples[samples.len() - total_slots..]
+    } else {
+        samples
+    };
+    let pad_slots = total_slots - visible.len();
+    let max_val = visible.iter().copied().max().unwrap_or(0);
+
+    let mut dot_heights = vec![0usize; total_slots];
+    if max_val > 0 {
+        for (i, &val) in visible.iter().enumerate() {
+            dot_heights[pad_slots + i] = scale_sample_to_dots(val, max_val, total_dot_rows);
+        }
+    }
+
+    let mut rows = Vec::with_capacity(height);
+    for row_idx in 0..height {
+        let row_from_bottom = height - 1 - row_idx;
+        let base_dot = row_from_bottom * 4;
+        let mut row = Vec::with_capacity(width);
+        for col in 0..width {
+            let left_dots = dot_heights[col * 2].saturating_sub(base_dot).min(4) as u8;
+            let right_dots = dot_heights[col * 2 + 1].saturating_sub(base_dot).min(4) as u8;
+            let ch = braille_cell(left_dots, right_dots);
+            let color =
+                braille_gradient_color(row_from_bottom, left_dots.max(right_dots), total_dot_rows);
+            row.push(BrailleCell { ch, color });
+        }
+        rows.push(row);
+    }
+    rows
+}
+
+struct BrailleChart<'a> {
+    data: &'a [u64],
+    block: Option<Block<'a>>,
+}
+
+impl<'a> BrailleChart<'a> {
+    fn new(data: &'a [u64]) -> Self {
+        Self { data, block: None }
+    }
+
+    fn block(mut self, block: Block<'a>) -> Self {
+        self.block = Some(block);
+        self
+    }
+}
+
+impl Widget for BrailleChart<'_> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        let inner = match self.block {
+            Some(block) => {
+                let inner = block.inner(area);
+                block.render(area, buf);
+                inner
+            }
+            None => area,
+        };
+        let width = inner.width as usize;
+        let height = inner.height as usize;
+        if width == 0 || height == 0 {
+            return;
+        }
+        let show_axis = width >= BRAILLE_AXIS_MIN_INNER_W;
+        let axis_w = if show_axis { BRAILLE_AXIS_WIDTH } else { 0 };
+        let plot_w = width - axis_w;
+        let total_slots = plot_w * 2;
+        let visible = if self.data.len() > total_slots {
+            &self.data[self.data.len() - total_slots..]
+        } else {
+            self.data
+        };
+        let visible_max = visible.iter().copied().max().unwrap_or(0);
+
+        if show_axis {
+            let use_kib = visible_max > 0 && visible_max < 1024;
+            let axis_style = Style::default().fg(Color::DarkGray);
+            for row_idx in 0..height {
+                let y = inner.y + row_idx as u16;
+                let label = if row_idx == 0 {
+                    format_speed_tick(visible_max as f64, use_kib)
+                } else if row_idx + 1 == height {
+                    format_speed_tick(0.0, use_kib)
+                } else if height >= 3 && row_idx == height / 2 {
+                    format_speed_tick(visible_max as f64 / 2.0, use_kib)
+                } else {
+                    "     ".to_string()
+                };
+                for (i, ch) in label.chars().enumerate() {
+                    let dst = &mut buf[(inner.x + i as u16, y)];
+                    dst.set_char(ch);
+                    dst.set_style(axis_style);
+                }
+                let sep = &mut buf[(inner.x + 5, y)];
+                sep.set_char('▏');
+                sep.set_style(axis_style);
+            }
+        }
+
+        let grid = build_braille_grid(self.data, plot_w, height);
+        for (row_idx, row) in grid.iter().enumerate() {
+            let y = inner.y + row_idx as u16;
+            for (col_idx, cell) in row.iter().enumerate() {
+                let x = inner.x + axis_w as u16 + col_idx as u16;
+                let dst = &mut buf[(x, y)];
+                dst.set_char(cell.ch);
+                dst.set_fg(cell.color);
+            }
+        }
+    }
+}
+
+fn format_mirror_health_line(prefix: &str, m: &LiveMirror, right_m_inner: usize) -> Line<'static> {
+    let cd = if m.cooldown { " [cooldown]" } else { "" };
+    let badge = m
+        .custom_repo
+        .as_deref()
+        .filter(|r| !r.is_empty())
+        .map(|r| format!(" [custom:{}]", sanitize_display_text(r)))
+        .unwrap_or_default();
+    let host_budget = 24usize
+        .min(right_m_inner.saturating_sub(disp_width(prefix) + disp_width(&badge) + 8))
+        .max(1);
+    let mut spans = vec![
+        Span::styled(prefix.to_string(), Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            trunc_display(&m.host, host_budget),
+            Style::default().fg(Color::White),
+        ),
+    ];
+    if !badge.is_empty() {
+        spans.push(Span::styled(badge, Style::default().fg(Color::Magenta)));
+    }
+    spans.push(Span::styled(
+        format!(
+            " {:.1} MiB/s ({}ok/{}f){}",
+            m.ewma_mbs, m.downloads, m.failures, cd
+        ),
+        Style::default().fg(if m.failures > 0 {
+            Color::Yellow
+        } else {
+            Color::Green
+        }),
+    ));
+    budget_line(Line::from(spans), right_m_inner)
+}
+
 /// Ratatui cell-accurate observability dashboard renderer.
 pub fn draw_ui(f: &mut Frame, s: &UiState) {
     let area = f.area();
@@ -1732,6 +1998,7 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
         .unwrap_or(now_ms)
         .max(1000);
 
+    let metrics_height: u16 = if area.height >= 26 { 5 } else { 4 };
     let completed_outcome = s.finish_outcome.as_ref();
     let inner_w_full = area.width.saturating_sub(2) as usize;
     let (show_metrics_bar, results_lines, log_h, show_log_pane, main_min) =
@@ -1761,12 +2028,12 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
                 (r_lines.len() as u16) + 2
             };
             let lh = if area.height < 30 { 6u16 } else { 8u16 };
-            let show_l =
-                s.show_logs && area.height >= 3 + 1 + r_h + if show_m { 4 } else { 0 } + 6 + lh;
+            let show_l = s.show_logs
+                && area.height >= 3 + 1 + r_h + if show_m { metrics_height } else { 0 } + 6 + lh;
             (show_m, r_lines, lh, show_l, 4u16)
         } else {
             let show_m = s.show_metrics && area.height >= 18;
-            let show_l = s.show_logs && area.height >= if show_m { 22 } else { 16 };
+            let show_l = s.show_logs && area.height >= if show_m { 24 } else { 20 };
             (show_m, Vec::new(), 8u16, show_l, 8u16)
         };
 
@@ -1775,7 +2042,7 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
         constraints.push(Constraint::Length((results_lines.len() as u16) + 2));
     }
     if show_metrics_bar {
-        constraints.push(Constraint::Length(4));
+        constraints.push(Constraint::Length(metrics_height));
     }
     constraints.push(Constraint::Min(main_min));
     if show_log_pane {
@@ -2036,7 +2303,7 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
         f.render_widget(Paragraph::new(results_lines).block(r_block), ra);
     }
 
-    // 2. Observability Telemetry Strip (Sparkline + Mirror/System/AUR Health)
+    // 2. Observability Telemetry Strip (Braille chart + Mirror/System/AUR Health)
     if let Some(ma) = metrics_area {
         let m_split = Layout::default()
             .direction(Direction::Horizontal)
@@ -2050,13 +2317,50 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
         };
         let left_m_inner = m_split[0].width.saturating_sub(2) as usize;
         let right_m_inner = m_split[1].width.saturating_sub(2) as usize;
-        let left_title = fit_title(
-            &format!(
+        let right_m_inner_h = m_split[1].height.saturating_sub(2) as usize;
+        let has_braille =
+            s.fetch_active && !s.speed_history.is_empty() && s.speed_history.iter().any(|&v| v > 0);
+        let raw_left_title = if has_braille {
+            let axis_w = if left_m_inner >= BRAILLE_AXIS_MIN_INNER_W {
+                BRAILLE_AXIS_WIDTH
+            } else {
+                0
+            };
+            let plot_slots = left_m_inner.saturating_sub(axis_w) * 2;
+            let vis = if plot_slots > 0 && s.speed_history.len() > plot_slots {
+                &s.speed_history[s.speed_history.len() - plot_slots..]
+            } else {
+                &s.speed_history[..]
+            };
+            let avg_mbs = if vis.is_empty() {
+                0.0
+            } else {
+                let sum: u128 = vis.iter().map(|&v| u128::from(v)).sum();
+                (sum as f64 / vis.len() as f64) / SPEED_KIB_PER_MIB
+            };
+            if left_m_inner >= 62 {
+                format!(
+                    " TELEMETRY · {:.1} MiB/s · avg {:.1} · peak {:.1} · cache {:.0}% · fail {} ",
+                    s.speed_mbs, avg_mbs, s.peak_speed_mbs, cache_pct, s.mirror_failovers
+                )
+            } else if left_m_inner >= 42 {
+                format!(
+                    " TELEMETRY · {:.1} · avg {:.1} · peak {:.1} MiB/s ",
+                    s.speed_mbs, avg_mbs, s.peak_speed_mbs
+                )
+            } else {
+                format!(
+                    " TELEMETRY · {:.1}/{:.1} MiB/s ",
+                    s.speed_mbs, s.peak_speed_mbs
+                )
+            }
+        } else {
+            format!(
                 " TELEMETRY · peak {:.1} MiB/s · cache {:.0}% · failovers {} ",
                 s.peak_speed_mbs, cache_pct, s.mirror_failovers
-            ),
-            left_m_inner,
-        );
+            )
+        };
+        let left_title = fit_title(&raw_left_title, left_m_inner);
         let left_m_block = Block::default()
             .title(Span::styled(
                 left_title,
@@ -2068,12 +2372,9 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(Color::DarkGray));
 
-        if s.fetch_active && !s.speed_history.is_empty() && s.speed_history.iter().any(|&v| v > 0) {
-            let spark = Sparkline::default()
-                .block(left_m_block)
-                .data(&s.speed_history)
-                .style(Style::default().fg(Color::Green));
-            f.render_widget(spark, m_split[0]);
+        if has_braille {
+            let chart = BrailleChart::new(&s.speed_history).block(left_m_block);
+            f.render_widget(chart, m_split[0]);
         } else {
             let done_nodes = s
                 .nodes
@@ -2106,7 +2407,7 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
             );
             let line_two = budget_line(
                 Line::from(Span::styled(
-                    " throughput sparkline activates during network fetch",
+                    " throughput Braille chart activates during network fetch",
                     Style::default().fg(Color::DarkGray),
                 )),
                 left_m_inner,
@@ -2119,38 +2420,16 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
         let mut health_lines: Vec<Line> = Vec::new();
         if s.fetch_active {
             if let Some(m) = s.top_mirrors.first() {
-                let cd = if m.cooldown { " [cooldown]" } else { "" };
-                let badge = m
-                    .custom_repo
-                    .as_deref()
-                    .filter(|r| !r.is_empty())
-                    .map(|r| format!(" [custom:{}]", sanitize_display_text(r)))
-                    .unwrap_or_default();
-                let host_budget = 24usize
-                    .min(right_m_inner.saturating_sub(9 + disp_width(&badge) + 8))
-                    .max(1);
-                let mut spans = vec![
-                    Span::styled(" mirror: ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(
-                        trunc_display(&m.host, host_budget),
-                        Style::default().fg(Color::White),
-                    ),
-                ];
-                if !badge.is_empty() {
-                    spans.push(Span::styled(badge, Style::default().fg(Color::Magenta)));
+                health_lines.push(format_mirror_health_line(" mirror: ", m, right_m_inner));
+                if right_m_inner_h >= 3 {
+                    if let Some(m2) = s.top_mirrors.get(1) {
+                        health_lines.push(format_mirror_health_line(
+                            " mirror: ",
+                            m2,
+                            right_m_inner,
+                        ));
+                    }
                 }
-                spans.push(Span::styled(
-                    format!(
-                        " {:.1} MiB/s ({}ok/{}f){}",
-                        m.ewma_mbs, m.downloads, m.failures, cd
-                    ),
-                    Style::default().fg(if m.failures > 0 {
-                        Color::Yellow
-                    } else {
-                        Color::Green
-                    }),
-                ));
-                health_lines.push(budget_line(Line::from(spans), right_m_inner));
             } else {
                 health_lines.push(budget_line(
                     Line::from(Span::styled(
@@ -2208,6 +2487,52 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
             ]),
             right_m_inner,
         ));
+        if right_m_inner_h >= 3 && health_lines.len() < 3 {
+            let mut spans = vec![
+                Span::styled(" peak: ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    format!("RSS {:.1} MiB", s.peak_rss_kib as f64 / 1024.0),
+                    Style::default().fg(Color::Cyan),
+                ),
+            ];
+            if s.total_pkgs > 0 {
+                spans.push(Span::styled(
+                    "  cache: ",
+                    Style::default().fg(Color::DarkGray),
+                ));
+                spans.push(Span::styled(
+                    format!("{}/{} pkgs", s.cached_pkgs, s.total_pkgs),
+                    Style::default().fg(Color::Green),
+                ));
+                spans.push(Span::styled(
+                    "  failovers: ",
+                    Style::default().fg(Color::DarkGray),
+                ));
+                spans.push(Span::styled(
+                    format!("{}", s.mirror_failovers),
+                    Style::default().fg(if s.mirror_failovers > 0 {
+                        Color::Yellow
+                    } else {
+                        Color::DarkGray
+                    }),
+                ));
+            } else {
+                let done_nodes = s
+                    .nodes
+                    .iter()
+                    .filter(|n| n.status == NodeStatus::Done)
+                    .count();
+                spans.push(Span::styled(
+                    "  spans: ",
+                    Style::default().fg(Color::DarkGray),
+                ));
+                spans.push(Span::styled(
+                    format!("{}/{} done", done_nodes, s.nodes.len()),
+                    Style::default().fg(Color::Green),
+                ));
+            }
+            health_lines.push(budget_line(Line::from(spans), right_m_inner));
+        }
 
         let right_title = fit_title(" SYSTEM & MIRROR HEALTH ", right_m_inner);
         let right_m_block = Block::default()
@@ -2838,7 +3163,7 @@ mod tests {
         s.bytes_total = 140 * 1024 * 1024;
         s.speed_mbs = 19.4;
         s.peak_speed_mbs = 24.8;
-        s.speed_history = vec![40, 120, 180, 248, 194];
+        s.speed_history = vec![4_096, 12_288, 18_432, 25_395, 19_866];
         s.mirror_failovers = 2;
         s.active_workers = 6;
         s.top_mirrors = vec![LiveMirror {
@@ -3030,7 +3355,7 @@ mod tests {
         s.bytes_total = 120 * 1024 * 1024;
         s.speed_mbs = 18.2;
         s.peak_speed_mbs = 22.7;
-        s.speed_history = vec![20, 80, 182];
+        s.speed_history = vec![2_048, 8_192, 18_637];
         s.fetch_active = true;
         s.active_workers = 4;
         s.mirror_failovers = 1;
@@ -3100,7 +3425,7 @@ mod tests {
             ewma_mbs: 19.4,
             cooldown: false,
         }];
-        s.speed_history = vec![50, 194];
+        s.speed_history = vec![5_120, 19_866];
         s.aur_outdated = 2;
         s.aur_built = 1;
         s.aur_cached = 1;
@@ -4023,5 +4348,501 @@ mod tests {
                 text
             );
         }
+    }
+
+    #[test]
+    fn braille_bitmask_encoding_and_display_width() {
+        assert_eq!(BRAILLE_LEFT_DOTS, [0x01, 0x02, 0x04, 0x40]);
+        assert_eq!(BRAILLE_RIGHT_DOTS, [0x08, 0x10, 0x20, 0x80]);
+        for cp in 0x2800u32..=0x28FFu32 {
+            let ch = char::from_u32(cp).expect("valid braille scalar");
+            assert_eq!(char_display_width(ch), 1, "U+{:04X}", cp);
+        }
+
+        let cases = [
+            ((0, 0), '\u{2800}'),
+            ((1, 0), '\u{2840}'),
+            ((2, 0), '\u{2844}'),
+            ((3, 0), '\u{2846}'),
+            ((4, 0), '\u{2847}'),
+            ((0, 1), '\u{2880}'),
+            ((0, 2), '\u{28A0}'),
+            ((0, 3), '\u{28B0}'),
+            ((0, 4), '\u{28B8}'),
+            ((1, 1), '\u{28C0}'),
+            ((1, 2), '\u{28E0}'),
+            ((3, 4), '\u{28FE}'),
+            ((1, 4), '\u{28F8}'),
+            ((4, 1), '\u{28C7}'),
+            ((4, 4), '\u{28FF}'),
+        ];
+        for ((l, r), expected) in cases {
+            assert_eq!(
+                braille_cell(l, r),
+                expected,
+                "braille_cell({}, {}) expected U+{:04X}",
+                l,
+                r,
+                expected as u32
+            );
+        }
+    }
+
+    #[test]
+    fn braille_scaling_accuracy_zero_tiny_flat_and_spike() {
+        // Empty and all-zero stay completely blank with Color::Reset.
+        for samples in [&[][..], &[0, 0, 0, 0][..]] {
+            let grid = build_braille_grid(samples, 2, 2);
+            assert_eq!(grid.len(), 2);
+            for row in grid {
+                assert_eq!(row.len(), 2);
+                for cell in row {
+                    assert_eq!(cell.ch, '\u{2800}');
+                    assert_eq!(cell.color, Color::Reset);
+                }
+            }
+        }
+
+        // Exact sub-dot percentage accuracy for 12-dot (3-row) and 8-dot (2-row).
+        let pct_12 = [
+            (0, 0),
+            (1, 1),
+            (20, 2),
+            (25, 3),
+            (50, 6),
+            (75, 9),
+            (100, 12),
+        ];
+        for (pct, expected) in pct_12 {
+            assert_eq!(
+                scale_sample_to_dots(pct, 100, 12),
+                expected,
+                "{}% of 12 dots",
+                pct
+            );
+        }
+        let pct_8 = [(0, 0), (1, 1), (20, 2), (25, 2), (50, 4), (75, 6), (100, 8)];
+        for (pct, expected) in pct_8 {
+            assert_eq!(
+                scale_sample_to_dots(pct, 100, 8),
+                expected,
+                "{}% of 8 dots",
+                pct
+            );
+        }
+
+        // Tiny non-zero next to huge spike still lights bottom-left dot.
+        let tiny_spike = build_braille_grid(&[1, 1_000_000], 1, 2);
+        assert_eq!(tiny_spike[0][0].ch, '\u{28B8}');
+        assert_eq!(tiny_spike[1][0].ch, '\u{28F8}');
+
+        // Zero next to huge spike stays blank in the left column.
+        let zero_spike = build_braille_grid(&[0, 1_000_000], 1, 2);
+        assert_eq!(zero_spike[0][0].ch, '\u{28B8}');
+        assert_eq!(zero_spike[1][0].ch, '\u{28B8}');
+
+        // Flat positive samples fill full height.
+        for h in [2usize, 3usize] {
+            let flat = build_braille_grid(&[50, 50, 50, 50], 2, h);
+            for row in flat {
+                for cell in row {
+                    assert_eq!(cell.ch, '\u{28FF}');
+                }
+            }
+        }
+
+        // Linear ramp 1..=8 across (4, 2).
+        let ramp8 = build_braille_grid(&[1, 2, 3, 4, 5, 6, 7, 8], 4, 2);
+        let top8: String = ramp8[0].iter().map(|c| c.ch).collect();
+        let bot8: String = ramp8[1].iter().map(|c| c.ch).collect();
+        assert_eq!(top8, "\u{2800}\u{2800}\u{28E0}\u{28FE}");
+        assert_eq!(bot8, "\u{28E0}\u{28FE}\u{28FF}\u{28FF}");
+
+        // Linear ramp 1..=12 across (6, 3).
+        let ramp12 = build_braille_grid(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], 6, 3);
+        let top12: String = ramp12[0].iter().map(|c| c.ch).collect();
+        let mid12: String = ramp12[1].iter().map(|c| c.ch).collect();
+        let bot12: String = ramp12[2].iter().map(|c| c.ch).collect();
+        assert_eq!(top12, "\u{2800}\u{2800}\u{2800}\u{2800}\u{28E0}\u{28FE}");
+        assert_eq!(mid12, "\u{2800}\u{2800}\u{28E0}\u{28FE}\u{28FF}\u{28FF}");
+        assert_eq!(bot12, "\u{28E0}\u{28FE}\u{28FF}\u{28FF}\u{28FF}\u{28FF}");
+
+        // Y-axis tick formatter always emits exactly 5 ASCII chars.
+        let ticks = [
+            (0.0, true, " 0.0K"),
+            (0.5, true, " 0.5K"),
+            (1.0, true, " 1.0K"),
+            (99.9, true, "99.9K"),
+            (100.0, true, " 100K"),
+            (512.0, true, " 512K"),
+            (1023.0, true, "1023K"),
+            (0.0, false, " 0.0M"),
+            (1024.0, false, " 1.0M"),
+            (2151.0 / 2.0, false, " 1.1M"),
+            (102_348.0, false, "99.9M"),
+            (102_349.0, false, " 100M"),
+            (102_400.0, false, " 100M"),
+            (1_023_487.0, false, " 999M"),
+            (1_023_488.0, false, " 1.0G"),
+            (1_024_000.0, false, " 1.0G"),
+            (10_905_190.0, false, "10.4G"),
+            (104_805_171.0, false, "99.9G"),
+            (104_857_600.0, false, " 100G"),
+            (u64::MAX as f64, false, "9999G"),
+            (f64::NAN, false, " 0.0M"),
+            (f64::INFINITY, true, " 0.0K"),
+            (-5.0, false, " 0.0M"),
+        ];
+        for (kib, use_kib, expected) in ticks {
+            let formatted = format_speed_tick(kib, use_kib);
+            assert_eq!(formatted.len(), 5, "tick len for ({}, {})", kib, use_kib);
+            assert!(formatted.is_ascii(), "tick ASCII for {:?}", formatted);
+            assert_eq!(formatted, expected, "tick ({}, {})", kib, use_kib);
+        }
+    }
+
+    #[test]
+    fn braille_right_aligned_scrolling_and_256_history_cap() {
+        // Single sample lands in rightmost dot-column of rightmost cell.
+        let g1 = build_braille_grid(&[100], 4, 2);
+        assert_eq!(g1[0][0].ch, '\u{2800}');
+        assert_eq!(g1[0][1].ch, '\u{2800}');
+        assert_eq!(g1[0][2].ch, '\u{2800}');
+        assert_eq!(g1[0][3].ch, '\u{28B8}');
+        assert_eq!(g1[1][3].ch, '\u{28B8}');
+
+        // Appending shifts previous samples left by 1 dot-column per sample.
+        let g2 = build_braille_grid(&[100, 0], 4, 2);
+        assert_eq!(g2[0][3].ch, '\u{2847}');
+        assert_eq!(g2[1][3].ch, '\u{2847}');
+        let g3 = build_braille_grid(&[100, 0, 0], 4, 2);
+        assert_eq!(g3[0][2].ch, '\u{28B8}');
+        assert_eq!(g3[0][3].ch, '\u{2800}');
+
+        // 60 samples (> old 36 cap) fill all 30 columns cleanly.
+        let s60: Vec<u64> = (1..=60).collect();
+        let g60 = build_braille_grid(&s60, 30, 2);
+        assert!(
+            g60[1].iter().all(|c| c.ch != '\u{2800}'),
+            "expected all 30 columns populated with 60 samples"
+        );
+
+        // 260 samples in 128 cols renders only newest 256 samples.
+        let mut s260 = vec![10_000u64; 4];
+        s260.extend(vec![100u64; 256]);
+        let g260 = build_braille_grid(&s260, 128, 3);
+        assert!(
+            g260.iter()
+                .all(|row| row.iter().all(|c| c.ch == '\u{28FF}')),
+            "old 4 spikes must scroll off past 256 visible slots"
+        );
+
+        // set_download_telemetry keeps 256 samples in KiB/s precision.
+        let cancel = Cancel::new();
+        let ui = UpdateUi::start_titled(&cancel, false, "cap test");
+        for i in 0..300u64 {
+            let speed_mbs = if i == 297 {
+                0.0
+            } else if i == 298 {
+                0.0002
+            } else if i == 299 {
+                0.25
+            } else {
+                (i + 1) as f64 / 100.0
+            };
+            ui.set_download_telemetry(1, 2, 0, 10, 20, speed_mbs, 0, 1, 0, Vec::new());
+        }
+        let st = ui.state.lock().unwrap();
+        assert_eq!(st.speed_history.len(), 256);
+        assert_eq!(st.speed_history[253], 0);
+        assert_eq!(st.speed_history[254], 1);
+        assert_eq!(st.speed_history[255], 256); // 0.25 MiB/s = 256 KiB/s
+        assert_eq!(
+            st.speed_history[0],
+            ((45.0 / 100.0) * 1024.0_f64).round() as u64
+        );
+        drop(st);
+        ui.set_download_telemetry(1, 2, 0, 10, 20, 0.5, 0, 1, 0, Vec::new());
+        {
+            let st2 = ui.state.lock().unwrap();
+            assert_eq!(st2.speed_history.len(), 256);
+            assert_eq!(st2.speed_history[255], 512); // 0.50 MiB/s = 512 KiB/s
+        }
+
+        // Non-finite and negative speeds sanitize to 0.0 without corrupting peak or ETA.
+        for bad in [f64::NAN, f64::INFINITY, -5.0] {
+            ui.set_download_telemetry(1, 2, 0, 10, 20, bad, 0, 1, 0, Vec::new());
+            let st_bad = ui.state.lock().unwrap();
+            assert_eq!(st_bad.speed_mbs, 0.0, "bad speed={:?}", bad);
+            assert!(st_bad.peak_speed_mbs.is_finite());
+            assert_eq!(st_bad.speed_history[255], 0);
+        }
+        assert_eq!(compute_eta(0, 100, f64::NAN), None);
+        assert_eq!(compute_eta(0, 100, f64::INFINITY), None);
+
+        // Sub-KiB/s positive speed intentionally records at the 1 KiB/s floor.
+        ui.set_download_telemetry(1, 2, 0, 10, 20, 0.0001, 0, 1, 0, Vec::new());
+        assert_eq!(ui.state.lock().unwrap().speed_history[255], 1);
+        assert_eq!(format_speed_tick(1.0, true), " 1.0K");
+        assert_eq!(format_speed_tick(0.5, true), " 0.5K");
+        assert_eq!(format_speed_tick(0.0, true), " 0.0K");
+    }
+
+    #[test]
+    fn braille_vertical_color_gradient() {
+        // 3-row chart (12 dots): bottom=LOW, middle=MID, top=HIGH.
+        let g3 = build_braille_grid(&[12, 12], 1, 3);
+        assert_eq!(g3[2][0].color, BRAILLE_COLOR_LOW);
+        assert_eq!(g3[1][0].color, BRAILLE_COLOR_MID);
+        assert_eq!(g3[0][0].color, BRAILLE_COLOR_HIGH);
+
+        // 2-row chart (8 dots) ramp 1..=8: bottom=LOW, top dots 1..=2=MID, top dots 3..=4=HIGH.
+        let g2 = build_braille_grid(&[1, 2, 3, 4, 5, 6, 7, 8], 4, 2);
+        for cell in &g2[1] {
+            assert_eq!(cell.color, BRAILLE_COLOR_LOW);
+        }
+        assert_eq!(g2[0][0].color, Color::Reset);
+        assert_eq!(g2[0][1].color, Color::Reset);
+        assert_eq!(g2[0][2].color, BRAILLE_COLOR_MID);
+        assert_eq!(g2[0][3].color, BRAILLE_COLOR_HIGH);
+    }
+
+    #[test]
+    fn braille_telemetry_borders_y_axis_and_heights_across_widths() {
+        let history: Vec<u64> = (0..160u64)
+            .map(|i| {
+                let wave = ((i as f64 / 8.0).sin() * 0.45 + 0.55) * 20_480.0;
+                wave.round() as u64
+            })
+            .collect();
+
+        let make_state = |two_mirrors: bool| {
+            let mut s = UiState::new("pacbolt update");
+            s.total_pkgs = 24;
+            s.done_pkgs = 16;
+            s.cached_pkgs = 6;
+            s.bytes_done = 120 * 1024 * 1024;
+            s.bytes_total = 180 * 1024 * 1024;
+            s.speed_mbs = 18.4;
+            s.peak_speed_mbs = 20.0;
+            s.fetch_active = true;
+            s.speed_history = history.clone();
+            s.active_workers = 4;
+            s.mirror_failovers = 1;
+            s.peak_rss_kib = 64 * 1024;
+            s.top_mirrors = vec![LiveMirror {
+                host: "geo.mirror.pkgbuild.com".to_string(),
+                custom_repo: Some("rex".to_string()),
+                downloads: 12,
+                failures: 0,
+                ewma_mbs: 19.2,
+                cooldown: false,
+            }];
+            if two_mirrors {
+                s.top_mirrors.push(LiveMirror {
+                    host: "mirror.rackspace.com".to_string(),
+                    custom_repo: None,
+                    downloads: 4,
+                    failures: 1,
+                    ewma_mbs: 11.5,
+                    cooldown: false,
+                });
+            }
+            s.nodes.push(test_node(
+                "fetch",
+                "[fetch]",
+                "downloading packages",
+                NodeStatus::Running,
+                Some(0),
+                None,
+            ));
+            s.show_logs = true;
+            s
+        };
+
+        let s_two = make_state(true);
+        for w in [60u16, 80u16, 100u16, 145u16] {
+            for h in [18u16, 22u16, 23u16, 24u16, 25u16, 26u16, 32u16] {
+                let buf = render_buf(&s_two, w, h);
+                let expected_inner_h = if h >= 26 { 3u16 } else { 2u16 };
+                let expected_bottom = 3 + expected_inner_h + 1;
+                let text = buf_text(&buf);
+                assert_eq!(
+                    text.contains("LOG PEEK"),
+                    h >= 24,
+                    "LOG PEEK gate mismatch at {}x{}",
+                    w,
+                    h
+                );
+
+                // Header and outer telemetry corners intact.
+                assert_eq!(buf[(0, 0)].symbol(), "╭", "{}x{}", w, h);
+                assert_eq!(buf[(w - 1, 0)].symbol(), "╮", "{}x{}", w, h);
+                assert_eq!(buf[(0, 2)].symbol(), "╰", "{}x{}", w, h);
+                assert_eq!(buf[(w - 1, 2)].symbol(), "╯", "{}x{}", w, h);
+                assert_eq!(buf[(0, 3)].symbol(), "╭", "{}x{}", w, h);
+                assert_eq!(buf[(w - 1, 3)].symbol(), "╮", "{}x{}", w, h);
+                assert_eq!(buf[(0, expected_bottom)].symbol(), "╰", "{}x{}", w, h);
+                assert_eq!(buf[(w - 1, expected_bottom)].symbol(), "╯", "{}x{}", w, h);
+
+                // Find split border between left Braille chart and right health panel.
+                let split_r = (1..w - 1)
+                    .find(|&x| buf[(x, 3)].symbol() == "╮")
+                    .expect("left telemetry pane right corner");
+                assert_eq!(buf[(split_r + 1, 3)].symbol(), "╭", "{}x{}", w, h);
+                assert_eq!(buf[(split_r, expected_bottom)].symbol(), "╯", "{}x{}", w, h);
+                assert_eq!(
+                    buf[(split_r + 1, expected_bottom)].symbol(),
+                    "╰",
+                    "{}x{}",
+                    w,
+                    h
+                );
+                for y in 4..expected_bottom {
+                    assert_eq!(buf[(split_r, y)].symbol(), "│", "{}x{} y={}", w, h, y);
+                    assert_eq!(buf[(split_r + 1, y)].symbol(), "│", "{}x{} y={}", w, h, y);
+                }
+
+                // Every outer right border cell stays intact.
+                for y in 0..h - 1 {
+                    let sym = buf[(w - 1, y)].symbol();
+                    assert!(
+                        matches!(sym, "│" | "╮" | "╯"),
+                        "outer right border at {}x{} y={}: {:?}",
+                        w,
+                        h,
+                        y,
+                        sym
+                    );
+                }
+
+                // Check Y-axis gutter and Braille cells inside left telemetry pane.
+                let left_inner_w = (split_r - 1) as usize;
+                assert!(left_inner_w >= BRAILLE_AXIS_MIN_INNER_W);
+                let plot_w = left_inner_w - BRAILLE_AXIS_WIDTH;
+                let plot_slots = plot_w * 2;
+                let vis = &history[history.len().saturating_sub(plot_slots)..];
+                let vis_max = vis.iter().copied().max().unwrap_or(0);
+                let use_kib = vis_max > 0 && vis_max < 1024;
+                let top_tick: String = (1..6).map(|x| buf[(x, 4)].symbol()).collect();
+                let bot_tick: String = (1..6)
+                    .map(|x| buf[(x, expected_bottom - 1)].symbol())
+                    .collect();
+                assert_eq!(top_tick, format_speed_tick(vis_max as f64, use_kib));
+                assert_eq!(bot_tick, format_speed_tick(0.0, use_kib));
+                if expected_inner_h == 3 {
+                    let mid_tick: String = (1..6).map(|x| buf[(x, 5)].symbol()).collect();
+                    assert_eq!(mid_tick, format_speed_tick(vis_max as f64 / 2.0, use_kib));
+                }
+
+                let mut saw_non_blank = false;
+                let mut saw_low = false;
+                let mut saw_mid = false;
+                let mut saw_high = false;
+                for y in 4..expected_bottom {
+                    assert_eq!(buf[(6, y)].symbol(), "▏", "{}x{} y={}", w, h, y);
+                    for x in 7..split_r {
+                        let cell = &buf[(x, y)];
+                        let ch = cell.symbol().chars().next().expect("braille char");
+                        assert!(
+                            ('\u{2800}'..='\u{28FF}').contains(&ch),
+                            "non-braille cell {:?} at {}x{} ({},{})",
+                            ch,
+                            w,
+                            h,
+                            x,
+                            y
+                        );
+                        if ch > '\u{2800}' {
+                            saw_non_blank = true;
+                        }
+                        match cell.fg {
+                            BRAILLE_COLOR_LOW => saw_low = true,
+                            BRAILLE_COLOR_MID => saw_mid = true,
+                            BRAILLE_COLOR_HIGH => saw_high = true,
+                            _ => {}
+                        }
+                    }
+                }
+                assert!(saw_non_blank, "empty braille plot at {}x{}", w, h);
+                assert!(saw_low && saw_high, "missing gradient at {}x{}", w, h);
+                if h >= 26 {
+                    assert!(saw_mid, "missing mid gradient at {}x{}", w, h);
+                    assert!(
+                        text.contains("mirror.rack"),
+                        "2nd mirror missing at {}x{}: {}",
+                        w,
+                        h,
+                        text
+                    );
+                }
+            }
+        }
+
+        // With metrics hidden, LOG PEEK requires height >= 20 to avoid crushing borders/footer.
+        let mut s_no_metrics = make_state(false);
+        s_no_metrics.show_metrics = false;
+        let buf_h19 = render_buf(&s_no_metrics, 80, 19);
+        assert!(!buf_text(&buf_h19).contains("LOG PEEK"));
+        let buf_h20 = render_buf(&s_no_metrics, 80, 20);
+        assert!(buf_text(&buf_h20).contains("LOG PEEK"));
+        assert_eq!(buf_h20[(0, 18)].symbol(), "╰");
+        assert_eq!(buf_h20[(79, 18)].symbol(), "╯");
+
+        // Ultra-narrow widths hide the Y-axis gutter and render pure Braille without panics.
+        for w in [24u16, 30u16] {
+            let buf = render_buf(&s_two, w, 26);
+            assert_eq!(buf[(0, 3)].symbol(), "╭", "narrow w={}", w);
+            assert_eq!(buf[(w - 1, 3)].symbol(), "╮", "narrow w={}", w);
+            let split_r = (1..w - 1)
+                .find(|&x| buf[(x, 3)].symbol() == "╮")
+                .expect("narrow split border");
+            assert!((split_r - 1) as usize <= BRAILLE_AXIS_MIN_INNER_W);
+            for y in 4..7 {
+                for x in 1..split_r {
+                    let sym = buf[(x, y)].symbol();
+                    assert_ne!(sym, "▏", "unexpected axis sep at w={}", w);
+                    let ch = sym.chars().next().expect("braille char");
+                    assert!(
+                        ('\u{2800}'..='\u{28FF}').contains(&ch),
+                        "non-braille {:?} at w={} ({},{})",
+                        ch,
+                        w,
+                        x,
+                        y
+                    );
+                }
+            }
+        }
+
+        // Single-mirror tall terminal renders fallback 3rd row ("peak: RSS ...").
+        let s_one = make_state(false);
+        let buf_one = render_buf(&s_one, 100, 28);
+        assert!(buf_text(&buf_one).contains("peak: RSS 64.0 MiB"));
+
+        // Slow KiB/s mirror renders exact KiB/s Y-axis ticks.
+        let mut s_slow = make_state(false);
+        s_slow.speed_history = vec![200, 500, 800];
+        let buf_slow = render_buf(&s_slow, 100, 28);
+        let slow_top: String = (1..6).map(|x| buf_slow[(x, 4)].symbol()).collect();
+        let slow_mid: String = (1..6).map(|x| buf_slow[(x, 5)].symbol()).collect();
+        let slow_bot: String = (1..6).map(|x| buf_slow[(x, 6)].symbol()).collect();
+        assert_eq!(slow_top, " 800K");
+        assert_eq!(slow_mid, " 400K");
+        assert_eq!(slow_bot, " 0.0K");
+
+        // Off-screen spike does not inflate visible Y-axis ceiling.
+        let mut s_honest = make_state(false);
+        let mut spikes = vec![100_000u64];
+        spikes.extend(vec![10_240u64; 200]); // 10.0 MiB/s
+        s_honest.speed_history = spikes;
+        let buf_honest = render_buf(&s_honest, 100, 28);
+        let honest_top: String = (1..6).map(|x| buf_honest[(x, 4)].symbol()).collect();
+        assert_eq!(honest_top, "10.0M");
+
+        // --plain mode and render_receipt remain intact.
+        assert!(!should_enable_tui(true, false));
+        let receipt = render_receipt(&s_one, 96);
+        assert!(receipt.contains("pacbolt update waterfall"));
     }
 }
