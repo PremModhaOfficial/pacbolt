@@ -36,6 +36,8 @@ pub struct SpanRecord {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct MirrorMetric {
     pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_repo: Option<String>,
     pub downloads: usize,
     pub failures: usize,
     pub bytes: i64,
@@ -1750,6 +1752,7 @@ mod tests {
             }],
             mirrors: vec![MirrorMetric {
                 host: "geo.mirror.pkgbuild.com".to_string(),
+                custom_repo: None,
                 downloads: 4,
                 failures: 1,
                 bytes: 20 * 1024 * 1024,
@@ -1968,6 +1971,7 @@ mod tests {
             mirror_failovers: fail,
             mirrors: vec![MirrorMetric {
                 host: "flaky.example".to_string(),
+                custom_repo: None,
                 downloads: 2,
                 failures: fail,
                 bytes: 1024,

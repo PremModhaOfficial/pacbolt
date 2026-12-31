@@ -77,6 +77,8 @@ impl Accent {
 #[derive(Clone, Debug)]
 pub struct LiveMirror {
     pub host: String,
+    #[allow(dead_code)]
+    pub custom_repo: Option<String>,
     pub downloads: usize,
     pub failures: usize,
     pub ewma_mbs: f64,
@@ -1464,6 +1466,7 @@ mod tests {
         s.active_workers = 6;
         s.top_mirrors = vec![LiveMirror {
             host: "geo.mirror.pkgbuild.com".to_string(),
+            custom_repo: None,
             downloads: 10,
             failures: 0,
             ewma_mbs: 21.3,

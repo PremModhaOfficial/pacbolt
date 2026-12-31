@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::config::expand_repo_url;
+use crate::config::{append_before_query_fragment, append_url_path, expand_repo_url};
 use crate::net::{
     header_str, io_error_is_timeout, read_limited, status_u16, HttpClient, RequestOptions,
 };
@@ -24,6 +24,7 @@ const MIN_DRIP_BYTES_PER_SEC: f64 = 32.0 * 1024.0;
 #[derive(Clone, Debug, Default)]
 pub struct Task {
     pub repo: String,
+    pub custom_repo: Option<String>,
     pub arch: String,
     pub file_name: String,
     pub expected_size: i64,
@@ -49,6 +50,7 @@ pub struct Progress {
 #[derive(Clone, Debug, Default)]
 pub struct MirrorStat {
     pub url: String,
+    pub custom_repo: Option<String>,
     pub downloads: usize,
     pub failures: usize,
     pub bytes: i64,
@@ -84,14 +86,17 @@ pub struct Options {
     pub on_progress: Option<Arc<dyn Fn(Progress) + Send + Sync>>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct CandidatePair {
     mirror_key: String,
+    repo_key: String,
+    custom_repo: Option<String>,
     full_url: String,
 }
 
 #[derive(Default)]
 struct MirrorEntry {
+    custom_repo: Option<String>,
     ewma_bytes_sec: f64,
     downloads: usize,
     failures: usize,
@@ -135,6 +140,9 @@ pub fn classify_mirror_error(err: &str) -> &'static str {
     if lower.contains("http 404") {
         return "http_404";
     }
+    if lower.contains("http 401") || lower.contains("http 403") {
+        return "auth_required";
+    }
     if has_http_status_class(&lower, "http 5") {
         return "http_5xx";
     }
@@ -164,6 +172,7 @@ pub fn classify_mirror_error(err: &str) -> &'static str {
         || lower.contains("failed to lookup")
         || lower.contains("lookup address")
         || lower.contains("no such host")
+        || lower.contains("could not resolve host")
         || lower.contains("name or service not known")
         || lower.contains("temporary failure in name resolution")
         || lower.contains("failed to resolve")
@@ -176,12 +185,62 @@ pub fn classify_mirror_error(err: &str) -> &'static str {
 
 #[derive(Default)]
 struct PoolState {
-    entries: HashMap<String, MirrorEntry>,
-    order: Vec<String>,
+    entries: HashMap<(String, String), MirrorEntry>,
+    order: Vec<(String, String)>,
 }
 
 struct MirrorPool {
     state: Mutex<PoolState>,
+}
+
+fn candidate_pool_key(c: &CandidatePair) -> (String, String) {
+    (c.mirror_key.clone(), c.repo_key.clone())
+}
+
+fn redact_url(raw: &str) -> String {
+    if let Ok(u) = crate::net::parse_url(raw) {
+        return format!("{}://{}{}", u.scheme, u.host_port(), u.path);
+    }
+    let cut = match raw.find(['?', '#']) {
+        Some(i) => &raw[..i],
+        None => raw,
+    };
+    if let Some(pos) = cut.find("://") {
+        let scheme = &cut[..pos + 3];
+        let rest = &cut[pos + 3..];
+        let auth_end = rest.find('/').unwrap_or(rest.len());
+        let auth = &rest[..auth_end];
+        let hostpart = auth.rsplit_once('@').map(|(_, h)| h).unwrap_or(auth);
+        let path = &rest[auth_end..];
+        format!("{}{}{}", scheme, hostpart, path)
+    } else {
+        cut.to_string()
+    }
+}
+
+fn redact_urls_in_text(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < text.len() {
+        if lower[i..].starts_with("http://") || lower[i..].starts_with("https://") {
+            let mut end = i;
+            for (off, ch) in text[i..].char_indices() {
+                if ch.is_whitespace() || matches!(ch, '\'' | '"' | '`' | '<' | '>' | ')' | '(') {
+                    end = i + off;
+                    break;
+                }
+                end = i + off + ch.len_utf8();
+            }
+            out.push_str(&redact_url(&text[i..end]));
+            i = end;
+        } else {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
 }
 
 impl MirrorPool {
@@ -194,15 +253,26 @@ impl MirrorPool {
     fn ensure(&self, candidates: &[CandidatePair]) {
         let mut st = self.state.lock().unwrap();
         for c in candidates {
-            if !st.entries.contains_key(&c.mirror_key) {
-                st.entries
-                    .insert(c.mirror_key.clone(), MirrorEntry::default());
-                st.order.push(c.mirror_key.clone());
+            let key = candidate_pool_key(c);
+            if !st.entries.contains_key(&key) {
+                st.entries.insert(
+                    key.clone(),
+                    MirrorEntry {
+                        custom_repo: c.custom_repo.clone(),
+                        ..Default::default()
+                    },
+                );
+                st.order.push(key);
             }
         }
     }
 
-    fn pick(&self, candidates: &[CandidatePair], tried: &HashSet<String>) -> Option<CandidatePair> {
+    fn pick(
+        &self,
+        candidates: &[CandidatePair],
+        tried: &HashSet<String>,
+        auth_blocked: &HashSet<String>,
+    ) -> Option<CandidatePair> {
         let mut st = self.state.lock().unwrap();
         let now = Instant::now();
         let mut best: Option<CandidatePair> = None;
@@ -210,25 +280,31 @@ impl MirrorPool {
         let mut fallback: Option<CandidatePair> = None;
 
         for (idx, c) in candidates.iter().enumerate() {
-            if tried.contains(&c.full_url) {
+            if tried.contains(&c.full_url) || auth_blocked.contains(&c.full_url) {
                 continue;
             }
             if fallback.is_none() {
                 fallback = Some(c.clone());
             }
-            if !st.entries.contains_key(&c.mirror_key) {
-                st.entries
-                    .insert(c.mirror_key.clone(), MirrorEntry::default());
-                st.order.push(c.mirror_key.clone());
+            let key = candidate_pool_key(c);
+            if !st.entries.contains_key(&key) {
+                st.entries.insert(
+                    key.clone(),
+                    MirrorEntry {
+                        custom_repo: c.custom_repo.clone(),
+                        ..Default::default()
+                    },
+                );
+                st.order.push(key.clone());
             }
             let skip = matches!(
-                st.entries.get(&c.mirror_key).unwrap().cooldown_at,
+                st.entries.get(&key).unwrap().cooldown_at,
                 Some(t) if now < t
             );
             if skip {
                 continue;
             }
-            let e = st.entries.get(&c.mirror_key).unwrap();
+            let e = st.entries.get(&key).unwrap();
             let base_score = if e.ewma_bytes_sec > 0.0 {
                 e.ewma_bytes_sec
             } else {
@@ -241,13 +317,13 @@ impl MirrorPool {
             }
         }
         if let Some(b) = best {
-            if let Some(e) = st.entries.get_mut(&b.mirror_key) {
+            if let Some(e) = st.entries.get_mut(&candidate_pool_key(&b)) {
                 e.inflight += 1;
             }
             return Some(b);
         }
         if let Some(f) = fallback {
-            if let Some(e) = st.entries.get_mut(&f.mirror_key) {
+            if let Some(e) = st.entries.get_mut(&candidate_pool_key(&f)) {
                 e.inflight += 1;
             }
             return Some(f);
@@ -255,9 +331,9 @@ impl MirrorPool {
         None
     }
 
-    fn record_success(&self, mirror_key: &str, bytes: i64, dur: Duration) {
+    fn record_success(&self, c: &CandidatePair, bytes: i64, dur: Duration) {
         let mut st = self.state.lock().unwrap();
-        let e = match st.entries.get_mut(mirror_key) {
+        let e = match st.entries.get_mut(&candidate_pool_key(c)) {
             Some(e) => e,
             None => return,
         };
@@ -279,9 +355,9 @@ impl MirrorPool {
         }
     }
 
-    fn record_failure(&self, mirror_key: &str, err: &str) {
+    fn record_failure(&self, c: &CandidatePair, err: &str) {
         let mut st = self.state.lock().unwrap();
-        let e = match st.entries.get_mut(mirror_key) {
+        let e = match st.entries.get_mut(&candidate_pool_key(c)) {
             Some(e) => e,
             None => return,
         };
@@ -297,6 +373,21 @@ impl MirrorPool {
             let cooldown_secs = (e.consec_fails as u64 * 15).min(120);
             e.cooldown_at = Some(Instant::now() + Duration::from_secs(cooldown_secs));
         }
+    }
+
+    fn record_auth_failure(&self, c: &CandidatePair) {
+        let mut st = self.state.lock().unwrap();
+        let e = match st.entries.get_mut(&candidate_pool_key(c)) {
+            Some(e) => e,
+            None => return,
+        };
+        if e.inflight > 0 {
+            e.inflight -= 1;
+        }
+        e.failures += 1;
+        *e.error_counts
+            .entry("auth_required".to_string())
+            .or_insert(0) += 1;
     }
 
     fn failure_total(&self) -> usize {
@@ -319,7 +410,8 @@ impl MirrorPool {
                     continue;
                 }
                 out.push(MirrorStat {
-                    url: k.clone(),
+                    url: k.0.clone(),
+                    custom_repo: e.custom_repo.clone(),
                     downloads: e.downloads,
                     failures: e.failures,
                     bytes: e.total_bytes,
@@ -350,7 +442,7 @@ fn mirror_origin(raw_url: &str) -> String {
                 u.host_port().to_ascii_lowercase()
             )
         }
-        _ => raw_url.to_string(),
+        _ => redact_url(raw_url),
     }
 }
 
@@ -370,6 +462,11 @@ pub fn validate_file_name(name: &str) -> Result<(), String> {
 fn build_candidate_pairs(t: &Task) -> Vec<CandidatePair> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<CandidatePair> = Vec::new();
+    let repo_key = match &t.custom_repo {
+        Some(r) => format!("custom:{}", r),
+        None => format!("repo:{}", t.repo),
+    };
+    let custom_repo = t.custom_repo.clone();
     let mut add = |u: &str| {
         let u = u.trim();
         if u.is_empty() || seen.contains(u) {
@@ -378,12 +475,14 @@ fn build_candidate_pairs(t: &Task) -> Vec<CandidatePair> {
         seen.insert(u.to_string());
         out.push(CandidatePair {
             mirror_key: mirror_origin(u),
+            repo_key: repo_key.clone(),
+            custom_repo: custom_repo.clone(),
             full_url: u.to_string(),
         });
     };
     for m in &t.mirrors {
         let base = expand_repo_url(m, &t.repo, &t.arch);
-        add(&format!("{}/{}", base, t.file_name));
+        add(&append_url_path(&base, &t.file_name));
     }
     add(&t.primary_url);
     out
@@ -530,6 +629,7 @@ fn fetch_task(
     };
     let stall = Duration::from_nanos(opts.stall_timeout_ns.max(1) as u64);
     let mut tried: HashSet<String> = HashSet::new();
+    let mut auth_blocked: HashSet<String> = HashSet::new();
     let mut last_err: Option<String> = None;
 
     for _attempt in 0..max_attempts {
@@ -537,9 +637,15 @@ fn fetch_task(
             let _ = fs::remove_file(&part_path);
             return Err("context canceled".to_string());
         }
-        let cp = match pool.pick(candidates, &tried) {
+        let cp = match pool.pick(candidates, &tried, &auth_blocked) {
             Some(cp) => cp,
             None => {
+                if !candidates
+                    .iter()
+                    .any(|c| !auth_blocked.contains(&c.full_url))
+                {
+                    break;
+                }
                 tried.clear();
                 let start = Instant::now();
                 while start.elapsed() < Duration::from_millis(400) {
@@ -549,7 +655,7 @@ fn fetch_task(
                     }
                     std::thread::sleep(Duration::from_millis(25));
                 }
-                match pool.pick(candidates, &tried) {
+                match pool.pick(candidates, &tried, &auth_blocked) {
                     Some(cp) => cp,
                     None => break,
                 }
@@ -575,16 +681,25 @@ fn fetch_task(
                 }
                 if let Err(e) = fs::rename(&part_path, dst) {
                     let msg = format!("rename {}: {}", t.file_name, io_err_string(&e));
-                    pool.record_failure(&cp.mirror_key, &msg);
+                    pool.record_failure(&cp, &msg);
                     let _ = fs::remove_file(&part_path);
                     return Err(msg);
                 }
-                pool.record_success(&cp.mirror_key, delta, attempt_start.elapsed());
+                pool.record_success(&cp, delta, attempt_start.elapsed());
                 return Ok(cp);
             }
             Err(e) => {
-                pool.record_failure(&cp.mirror_key, &e);
-                last_err = Some(format!("{}: {}", cp.full_url, e));
+                if classify_mirror_error(&e) == "auth_required" {
+                    auth_blocked.insert(cp.full_url.clone());
+                    pool.record_auth_failure(&cp);
+                } else {
+                    pool.record_failure(&cp, &e);
+                }
+                last_err = Some(format!(
+                    "{}: {}",
+                    redact_url(&cp.full_url),
+                    redact_urls_in_text(&e)
+                ));
             }
         }
     }
@@ -857,6 +972,7 @@ impl SigQueue {
 fn download_optional_sig_with_failover(
     cancel: &crate::util::Cancel,
     client: &HttpClient,
+    pool: &MirrorPool,
     candidates: &[CandidatePair],
     dst: &str,
     stall: Duration,
@@ -865,14 +981,24 @@ fn download_optional_sig_with_failover(
         return Ok(());
     }
     let mut last_err: Option<String> = None;
+    let mut auth_blocked: HashSet<String> = HashSet::new();
     for c in candidates.iter().take(3) {
         if cancel.is_cancelled() {
             return Err("context canceled".to_string());
         }
-        let sig_url = format!("{}.sig", c.full_url);
+        if auth_blocked.contains(&c.full_url) {
+            continue;
+        }
+        let sig_url = append_before_query_fragment(&c.full_url, ".sig");
         match download_optional_sig(client, &sig_url, dst, stall) {
             Ok(()) => return Ok(()),
-            Err(e) => last_err = Some(e),
+            Err(e) => {
+                if classify_mirror_error(&e) == "auth_required" {
+                    auth_blocked.insert(c.full_url.clone());
+                    pool.record_auth_failure(c);
+                }
+                last_err = Some(e);
+            }
         }
     }
     match last_err {
@@ -888,19 +1014,30 @@ fn download_optional_sig(
     stall: Duration,
 ) -> Result<(), String> {
     let opts = RequestOptions::total(stall);
+    let safe_sig_url = redact_url(sig_url);
     let mut resp = client
         .get(sig_url, &[], &opts)
-        .map_err(|e| format!("sig fetch: {}", e))?;
+        .map_err(|e| format!("sig fetch {}: {}", safe_sig_url, redact_urls_in_text(&e)))?;
     let code = status_u16(&resp);
     if code != 200 {
-        return Err(format!("sig HTTP {}", code));
+        return Err(format!("sig HTTP {} for {}", code, safe_sig_url));
     }
     let (body, _) = {
         let mut reader = resp.body_mut().as_reader();
-        read_limited(&mut reader, MAX_SIG_BYTES + 1).map_err(|e| e.to_string())?
+        read_limited(&mut reader, MAX_SIG_BYTES + 1).map_err(|e| {
+            format!(
+                "sig read {}: {}",
+                safe_sig_url,
+                redact_urls_in_text(&e.to_string())
+            )
+        })?
     };
     if body.is_empty() || body.len() as u64 > MAX_SIG_BYTES {
-        return Err(format!("invalid sig size {}", body.len()));
+        return Err(format!(
+            "invalid sig size {} from {}",
+            body.len(),
+            safe_sig_url
+        ));
     }
     let parent = path_dir(dst);
     let (mut tmp, tmp_path) = create_temp_file(Path::new(&parent), ".pacbolt-sig-", 0o644)
@@ -1035,6 +1172,7 @@ pub fn run(
         let queue = sig_queue.clone();
         let client = client.clone();
         let cancel = cancel.clone();
+        let pool = pool.clone();
         sig_handles.push(std::thread::spawn(move || {
             while let Some(job) = queue.pop() {
                 if cancel.is_cancelled() {
@@ -1043,6 +1181,7 @@ pub fn run(
                 let _ = download_optional_sig_with_failover(
                     &cancel,
                     &client,
+                    pool.as_ref(),
                     &job.candidates,
                     &job.dst,
                     stall,
@@ -1502,14 +1641,17 @@ mod tests {
         let a = CandidatePair {
             mirror_key: "a".to_string(),
             full_url: "a".to_string(),
+            ..Default::default()
         };
         let b = CandidatePair {
             mirror_key: "b".to_string(),
             full_url: "b".to_string(),
+            ..Default::default()
         };
         let c = CandidatePair {
             mirror_key: "c".to_string(),
             full_url: "c".to_string(),
+            ..Default::default()
         };
         let reordered = prioritize_candidate(&[a.clone(), b.clone(), c.clone()], &c);
         assert_eq!(
@@ -1522,6 +1664,7 @@ mod tests {
         let empty_pair = CandidatePair {
             mirror_key: String::new(),
             full_url: String::new(),
+            ..Default::default()
         };
         let unchanged = prioritize_candidate(&[a.clone(), b.clone()], &empty_pair);
         assert_eq!(unchanged.len(), 2);
@@ -1606,6 +1749,7 @@ mod tests {
         mirrors.push(format!("{}/good", srv.url));
         let tasks = vec![Task {
             repo: "extra".to_string(),
+            custom_repo: None,
             arch: "x86_64".to_string(),
             file_name: "pkg-1.0-1-x86_64.pkg.tar.zst".to_string(),
             expected_size: data.len() as i64,
@@ -1648,6 +1792,8 @@ mod tests {
             "slow_drip"
         );
         assert_eq!(classify_mirror_error("HTTP 404"), "http_404");
+        assert_eq!(classify_mirror_error("HTTP 401"), "auth_required");
+        assert_eq!(classify_mirror_error("HTTP 403"), "auth_required");
         assert_eq!(classify_mirror_error("HTTP 503"), "http_5xx");
         assert_eq!(classify_mirror_error("HTTP 502"), "http_5xx");
         assert_eq!(classify_mirror_error("HTTP 429"), "http_4xx");
@@ -1668,6 +1814,10 @@ mod tests {
             "dns"
         );
         assert_eq!(
+            classify_mirror_error("Could not resolve host: mirror.example"),
+            "dns"
+        );
+        assert_eq!(
             classify_mirror_error("timeout waiting for headers (8s)"),
             "connect_timeout"
         );
@@ -1681,5 +1831,162 @@ mod tests {
             classify_mirror_error("timeout resolving host"),
             "connect_timeout"
         );
+    }
+
+    #[test]
+    fn auth_errors_single_mirror_no_retry_and_url_redacted() {
+        let hits = Arc::new(StdAtomicUsize::new(0));
+        let hits2 = hits.clone();
+        let srv = TestServer::start(move |_p, _h, _| {
+            hits2.fetch_add(1, Ordering::SeqCst);
+            TestResponse::text(401, "unauthorized")
+        });
+        let cache = temp_dir("dl-auth401");
+        let tasks = vec![Task {
+            repo: "extra".to_string(),
+            custom_repo: None,
+            arch: "x86_64".to_string(),
+            file_name: "pkg-1.0-1-x86_64.pkg.tar.zst".to_string(),
+            expected_size: 0,
+            primary_url: String::new(),
+            mirrors: vec![format!("{}/$repo/os/$arch?token=secret", srv.url)],
+            download_sig: false,
+        }];
+        let cancel = crate::util::Cancel::new();
+        let res = run(
+            &cancel,
+            tasks,
+            Options {
+                cache_dir: cache.to_string_lossy().into_owned(),
+                concurrency: 1,
+                stall_timeout_ns: 2 * crate::util::NS_PER_SEC,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(res.downloaded, 0);
+        assert_eq!(res.failed.len(), 1);
+        assert!(
+            !res.failed[0].err.contains("secret"),
+            "{}",
+            res.failed[0].err
+        );
+        assert!(res.failed[0]
+            .err
+            .contains("/extra/os/x86_64/pkg-1.0-1-x86_64.pkg.tar.zst"));
+        let stat = res.mirrors.iter().find(|m| m.url == srv.url).unwrap();
+        assert_eq!(stat.error_counts.get("auth_required").copied(), Some(1));
+        assert_eq!(stat.failures, 1);
+        assert!(!stat.cooldown);
+    }
+
+    #[test]
+    fn mirror_pool_separates_same_host_official_and_custom_repo() {
+        let build = |custom: Option<&str>| Task {
+            repo: "extra".to_string(),
+            custom_repo: custom.map(|s| s.to_string()),
+            arch: "x86_64".to_string(),
+            file_name: "p.pkg.tar.zst".to_string(),
+            mirrors: vec!["https://shared.example/$repo/os/$arch".to_string()],
+            ..Default::default()
+        };
+        let official = build_candidate_pairs(&build(None));
+        let custom = build_candidate_pairs(&build(Some("archlinuxcn")));
+        assert_eq!(official[0].mirror_key, custom[0].mirror_key);
+        assert_ne!(official[0].repo_key, custom[0].repo_key);
+        let pool = MirrorPool::new();
+        pool.ensure(&official);
+        pool.ensure(&custom);
+        pool.record_success(&official[0], 1000, Duration::from_secs(1));
+        pool.record_failure(&custom[0], "HTTP 503");
+        let stats = pool.stats();
+        assert_eq!(stats.len(), 2, "{:?}", stats);
+        let off = stats.iter().find(|m| m.custom_repo.is_none()).unwrap();
+        let cus = stats
+            .iter()
+            .find(|m| m.custom_repo.as_deref() == Some("archlinuxcn"))
+            .unwrap();
+        assert_eq!(off.downloads, 1);
+        assert_eq!(off.failures, 0);
+        assert_eq!(cus.downloads, 0);
+        assert_eq!(cus.failures, 1);
+    }
+
+    #[test]
+    fn redact_url_and_query_safe_joins() {
+        assert_eq!(
+            redact_url("https://user:pass@mirror.example:8443/repo/pkg?token=secret#frag"),
+            "https://mirror.example:8443/repo/pkg"
+        );
+        assert_eq!(
+            mirror_origin("https://user:pass@Mirror.Example/x?token=secret#f"),
+            "https://mirror.example"
+        );
+        assert_eq!(mirror_origin("not a url?token=secret"), "not a url");
+        assert_eq!(
+            crate::config::expand_repo_url(
+                "https://m.example/$repo/os/$arch/?token=abc#frag",
+                "extra",
+                "x86_64"
+            ),
+            "https://m.example/extra/os/x86_64?token=abc#frag"
+        );
+        assert_eq!(
+            crate::config::append_before_query_fragment(
+                "https://m.example/p.pkg.tar.zst?token=abc#frag",
+                ".sig"
+            ),
+            "https://m.example/p.pkg.tar.zst.sig?token=abc#frag"
+        );
+        let task = Task {
+            repo: "extra".to_string(),
+            arch: "x86_64".to_string(),
+            file_name: "p.pkg.tar.zst".to_string(),
+            mirrors: vec![
+                "https://m.example/$repo/os/$arch?token=abc".to_string(),
+                "https://m2.example/$repo/os/$arch#frag".to_string(),
+            ],
+            ..Default::default()
+        };
+        let pairs = build_candidate_pairs(&task);
+        assert_eq!(
+            pairs[0].full_url,
+            "https://m.example/extra/os/x86_64/p.pkg.tar.zst?token=abc"
+        );
+        assert_eq!(
+            pairs[1].full_url,
+            "https://m2.example/extra/os/x86_64/p.pkg.tar.zst#frag"
+        );
+
+        let srv = TestServer::start(|path, _h, _| {
+            if path == "/p.pkg.tar.zst.sig?token=abc" {
+                TestResponse::new(200, "application/octet-stream", b"SIG".to_vec())
+            } else {
+                TestResponse::text(404, "not found")
+            }
+        });
+        let cache = temp_dir("dl-sig-query");
+        let dst = cache.join("p.pkg.tar.zst.sig");
+        let pair = CandidatePair {
+            mirror_key: srv.url.clone(),
+            repo_key: "repo:extra".to_string(),
+            custom_repo: None,
+            full_url: format!("{}/p.pkg.tar.zst?token=abc", srv.url),
+        };
+        let pool = MirrorPool::new();
+        pool.ensure(std::slice::from_ref(&pair));
+        let cancel = crate::util::Cancel::new();
+        let client = HttpClient::new();
+        download_optional_sig_with_failover(
+            &cancel,
+            &client,
+            &pool,
+            &[pair],
+            dst.to_str().unwrap(),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"SIG");
     }
 }

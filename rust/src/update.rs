@@ -1,6 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
+use std::net::ToSocketAddrs;
 use std::os::unix::fs::OpenOptionsExt;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -197,8 +198,10 @@ pub fn parse_upgrade_plan(
     let mut repo_mirrors: HashMap<String, Vec<String>> = HashMap::new();
     for r in &pc.repos {
         let mut list: Vec<String> = r.servers.clone();
-        for inc in &r.includes {
-            list.extend(load_include(inc));
+        if !r.includes_resolved {
+            for inc in &r.includes {
+                list.extend(load_include(inc));
+            }
         }
         if max_mirrors > 0 && list.len() as i64 > max_mirrors {
             list.truncate(max_mirrors as usize);
@@ -222,8 +225,14 @@ pub fn parse_upgrade_plan(
                 continue;
             }
             if let Some(fname) = extract_safe_url_file_name(&primary) {
+                let custom_repo = if !config::is_official_repo(&repo) {
+                    Some(repo.clone())
+                } else {
+                    None
+                };
                 plan.tasks.push(Task {
                     repo: repo.clone(),
+                    custom_repo,
                     arch: arch.to_string(),
                     file_name: fname,
                     expected_size: size,
@@ -241,6 +250,7 @@ pub fn parse_upgrade_plan(
         if let Some(fname) = extract_safe_url_file_name(line) {
             plan.tasks.push(Task {
                 repo: String::new(),
+                custom_repo: None,
                 arch: arch.to_string(),
                 file_name: fname,
                 expected_size: 0,
@@ -306,57 +316,216 @@ fn copy_file(src: &str, dst: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-fn is_transient_retrieval_error(line: &str) -> bool {
+fn retrieval_failure_body(line: &str) -> Option<&str> {
     let trimmed = line.trim();
     let rest = trimmed
         .strip_prefix("error:")
-        .or_else(|| trimmed.strip_prefix("warning:"))
-        .map(|s| s.trim_start());
-    match rest {
-        Some(r) => {
-            r.starts_with("failed retrieving file '") || r.starts_with("failed to retrieve file '")
-        }
-        None => false,
+        .or_else(|| trimmed.strip_prefix("warning:"))?
+        .trim_start();
+    if rest.starts_with("failed retrieving file '") || rest.starts_with("failed to retrieve file '")
+    {
+        Some(rest)
+    } else {
+        None
     }
 }
 
-fn non_transient_sync_errors(stderr: &str) -> Vec<String> {
+fn is_transient_retrieval_error(line: &str) -> bool {
+    retrieval_failure_body(line).is_some()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SyncFailure {
+    Canceled,
+    OfflineDns(String),
+    Fallback(String),
+}
+
+fn is_sync_dns_text(lower: &str) -> bool {
+    lower.contains("dns")
+        || lower.contains("could not resolve host")
+        || lower.contains("failed to lookup")
+        || lower.contains("lookup address")
+        || lower.contains("no such host")
+        || lower.contains("name or service not known")
+        || lower.contains("temporary failure in name resolution")
+        || lower.contains("failed to resolve")
+        || lower.contains("nodename nor servname")
+}
+
+fn dns_retrieval_errors(stderr: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in stderr.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || is_transient_retrieval_error(trimmed) {
-            continue;
-        }
-        if trimmed.starts_with("error:") {
-            out.push(trimmed.to_string());
+        if let Some(rest) = retrieval_failure_body(trimmed) {
+            if is_sync_dns_text(&rest.to_ascii_lowercase()) {
+                out.push(trimmed.to_string());
+            }
         }
     }
     out
 }
 
-fn isolated_sync_error_from_stderr(stderr: &str) -> Option<String> {
-    let errors = non_transient_sync_errors(stderr);
+fn disqualifies_offline_dns(stderr: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "sandbox",
+        "setuid",
+        "landlock",
+        "gpg",
+        "gpgme",
+        "fakeroot",
+        "unrecognized option",
+        "cancel",
+        "unable to lock database",
+    ];
+    let has_marker = |s: &str| {
+        let lower = s.to_ascii_lowercase();
+        MARKERS.iter().any(|m| lower.contains(m))
+    };
+    for line in stderr.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = retrieval_failure_body(trimmed) {
+            let reason = rest.rsplit_once(" : ").map(|(_, r)| r).unwrap_or(rest);
+            if has_marker(reason) {
+                return true;
+            }
+        } else if has_marker(trimmed) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_sync_wrapper_line(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("warning: fatal error from")
+        || lower.starts_with("error: failed to synchronize all databases (invalid url for server)")
+}
+
+fn configured_repo_hosts(pc: &PacmanConfig) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut hosts: Vec<String> = Vec::new();
+    for repo in &pc.repos {
+        for server in &repo.servers {
+            let s = server.trim();
+            if s.to_ascii_lowercase().starts_with("file://") {
+                continue;
+            }
+            if let Ok(u) = crate::net::parse_url(s) {
+                let host = u.host.to_ascii_lowercase();
+                if !host.is_empty() && seen.insert(host.clone()) {
+                    hosts.push(host);
+                }
+            }
+        }
+    }
+    hosts
+}
+
+fn host_is_local_or_ip(host: &str) -> bool {
+    let bare = host.trim_matches(|c| c == '[' || c == ']');
+    if bare.eq_ignore_ascii_case("localhost") || bare.to_ascii_lowercase().ends_with(".localhost") {
+        return true;
+    }
+    bare.parse::<std::net::IpAddr>().is_ok()
+}
+
+fn all_hosts_fail_dns_with<F: Fn(&str) -> bool>(pc: &PacmanConfig, resolver: F) -> bool {
+    let hosts = configured_repo_hosts(pc);
+    if hosts.is_empty() || hosts.len() > 32 {
+        return false;
+    }
+    for h in &hosts {
+        if host_is_local_or_ip(h) {
+            // localhost and IP literals count as resolvable, so DNS cannot be the sole failure.
+            return false;
+        }
+        if resolver(h) {
+            return false;
+        }
+    }
+    true
+}
+
+fn host_dns_resolves_bounded(host: &str) -> bool {
+    let host_owned = host.to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let ok = (host_owned.as_str(), 443u16)
+            .to_socket_addrs()
+            .map(|mut it| it.next().is_some())
+            .unwrap_or(false);
+        let _ = tx.send(ok);
+    });
+    // Timeout is uncertain, not confirmed failure; treat as resolvable to fail closed to Fallback.
+    rx.recv_timeout(Duration::from_millis(600)).unwrap_or(true)
+}
+
+fn classify_sync_stderr<F: Fn(&str) -> bool>(
+    stderr: &str,
+    pc: &PacmanConfig,
+    resolver: F,
+) -> Option<SyncFailure> {
+    let dns = dns_retrieval_errors(stderr);
+    let ignore_wrappers = !dns.is_empty();
+    let mut errors: Vec<String> = Vec::new();
+    for line in stderr.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || is_transient_retrieval_error(trimmed) {
+            continue;
+        }
+        if ignore_wrappers && is_sync_wrapper_line(trimmed) {
+            continue;
+        }
+        if trimmed.starts_with("error:") {
+            errors.push(trimmed.to_string());
+        }
+    }
+    if disqualifies_offline_dns(stderr) {
+        if !errors.is_empty() {
+            return Some(SyncFailure::Fallback(errors.join("\n")));
+        }
+        if let Some(first) = stderr.lines().map(|l| l.trim()).find(|l| !l.is_empty()) {
+            return Some(SyncFailure::Fallback(first.to_string()));
+        }
+        return None;
+    }
+    if errors.is_empty() && !dns.is_empty() {
+        if all_hosts_fail_dns_with(pc, resolver) {
+            return Some(SyncFailure::OfflineDns(dns.join("\n")));
+        }
+        return None;
+    }
     if errors.is_empty() {
         None
     } else {
-        Some(errors.join("\n"))
+        Some(SyncFailure::Fallback(errors.join("\n")))
     }
 }
 
-fn create_isolated_sync_db(cancel: &Cancel, quiet: bool) -> Result<(String, IsolatedDb), String> {
+fn create_isolated_sync_db(
+    cancel: &Cancel,
+    quiet: bool,
+    pc: &PacmanConfig,
+) -> Result<(String, IsolatedDb), SyncFailure> {
     if which("fakeroot").is_none() {
-        return Err("fakeroot not found".to_string());
+        return Err(SyncFailure::Fallback("fakeroot not found".to_string()));
     }
-    let tmp_path = mkdir_temp("pacbolt-db-").map_err(|e| io_err_string(&e))?;
+    let tmp_path =
+        mkdir_temp("pacbolt-db-").map_err(|e| SyncFailure::Fallback(io_err_string(&e)))?;
     let guard = IsolatedDb {
         path: tmp_path.clone(),
     };
     let tmp_str = tmp_path.to_string_lossy().into_owned();
-    crate::util::chmod_path(&tmp_path, 0o700).map_err(|e| io_err_string(&e))?;
+    crate::util::chmod_path(&tmp_path, 0o700)
+        .map_err(|e| SyncFailure::Fallback(io_err_string(&e)))?;
     std::os::unix::fs::symlink("/var/lib/pacman/local", tmp_path.join("local"))
-        .map_err(|e| io_err_string(&e))?;
+        .map_err(|e| SyncFailure::Fallback(io_err_string(&e)))?;
     let sync_dir = tmp_path.join("sync");
-    create_dir_all_mode(&sync_dir, 0o700).map_err(|e| io_err_string(&e))?;
+    create_dir_all_mode(&sync_dir, 0o700).map_err(|e| SyncFailure::Fallback(io_err_string(&e)))?;
     if let Ok(entries) = fs::read_dir("/var/lib/pacman/sync") {
         for entry in entries.flatten() {
             let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
@@ -370,7 +539,7 @@ fn create_isolated_sync_db(cancel: &Cancel, quiet: bool) -> Result<(String, Isol
         }
     }
     if cancel.is_cancelled() {
-        return Err("context canceled".to_string());
+        return Err(SyncFailure::Canceled);
     }
     if !quiet {
         println!("==> [pacman] Syncing isolated database (safe checkupdates mode)...");
@@ -394,23 +563,27 @@ fn create_isolated_sync_db(cancel: &Cancel, quiet: bool) -> Result<(String, Isol
             .output()
             .map_err(|e| e.to_string())
     };
-    let mut output = run_sync(true)?;
+    let mut output = run_sync(true).map_err(SyncFailure::Fallback)?;
     let mut stderr_text = String::from_utf8_lossy(&output.stderr).into_owned();
     if !output.status.success() && stderr_text.contains("unrecognized option '--disable-sandbox'") {
-        output = run_sync(false)?;
+        output = run_sync(false).map_err(SyncFailure::Fallback)?;
         stderr_text = String::from_utf8_lossy(&output.stderr).into_owned();
     }
+    if cancel.is_cancelled() {
+        return Err(SyncFailure::Canceled);
+    }
+    let classified = classify_sync_stderr(&stderr_text, pc, host_dns_resolves_bounded);
     if !output.status.success() {
-        if let Some(msg) = isolated_sync_error_from_stderr(&stderr_text) {
-            return Err(format!("isolated sync failed: {}", msg));
+        if let Some(failure) = classified {
+            return Err(failure);
         }
-        return Err(format!(
+        return Err(SyncFailure::Fallback(format!(
             "isolated sync failed: {}",
             exit_status_message(output.status)
-        ));
+        )));
     }
-    if let Some(msg) = isolated_sync_error_from_stderr(&stderr_text) {
-        return Err(format!("isolated sync failed: {}", msg));
+    if let Some(failure) = classified {
+        return Err(failure);
     }
     Ok((tmp_str, guard))
 }
@@ -453,7 +626,6 @@ fn run_pacman_install(
     if cancel.is_cancelled() {
         return Err("context canceled".to_string());
     }
-    println!("==> [pacman] Handing off to pacman for atomic GPG verification and installation...");
     // Always -Syu: live DB sync and upgrade happen atomically inside pacman (no partial upgrades).
     let mut args: Vec<String> = vec!["-Syu".to_string(), "--needed".to_string()];
     if using_custom_cache && !staging_cache.is_empty() {
@@ -576,10 +748,16 @@ fn run_aur_phase(
 }
 
 fn short_host(raw: &str) -> String {
+    if let Ok(u) = crate::net::parse_url(raw) {
+        return u.host_port();
+    }
     let mut s = raw.strip_prefix("https://").unwrap_or(raw);
     s = s.strip_prefix("http://").unwrap_or(s);
-    if let Some(idx) = s.find('/') {
+    if let Some(idx) = s.find(['/', '?', '#']) {
         s = &s[..idx];
+    }
+    if let Some(idx) = s.rfind('@') {
+        s = &s[idx + 1..];
     }
     s.to_string()
 }
@@ -619,7 +797,12 @@ fn run_pacman_install_attributed(
     let log_path = PacmanLogCursor::resolve_path(&pc.log_file);
     let cursor = PacmanLogCursor::capture(&log_path);
     let syu_start_ms = ui.elapsed_ms();
-    ui.suspend(banner);
+    if ui.is_interactive() {
+        ui.suspend(banner);
+    } else {
+        println!("==> {}", banner);
+        let _ = std::io::stdout().flush();
+    }
     let syu_res = run_pacman_install(cancel, pc, cache_dir, using_custom_cache);
     let syu_end_unix = metrics::now_unix_secs() as i64;
     let syu_end_ms = ui.elapsed_ms().max(syu_start_ms);
@@ -967,7 +1150,7 @@ fn run_inner(
     let mut isolated_sync_failed = false;
     if opts.sync {
         ui.start_node("sync", "fakeroot pacman -Sy --disable-sandbox...");
-        match create_isolated_sync_db(cancel, ui.is_interactive()) {
+        match create_isolated_sync_db(cancel, ui.is_interactive(), &pc) {
             Ok((path, guard)) => {
                 db_path = path;
                 db_guard = Some(guard);
@@ -977,7 +1160,18 @@ fn run_inner(
                     &format!("{} repo(s) synced cleanly", pc.repos.len()),
                 );
             }
-            Err(e) => {
+            Err(SyncFailure::Canceled) => {
+                ui.push_log("sync", "context canceled");
+                ui.finish_node("sync", NodeStatus::Failed, "context canceled");
+                return Err("context canceled".to_string());
+            }
+            Err(SyncFailure::OfflineDns(e)) => {
+                let msg = format!("offline DNS failure: {}", e);
+                ui.push_log("sync", &msg);
+                ui.finish_node("sync", NodeStatus::Failed, &msg);
+                return Err(msg);
+            }
+            Err(SyncFailure::Fallback(e)) => {
                 ui.push_log("sync", &e);
                 // Issue #2: never silently plan against a stale local DB for --no-install/--dry-run;
                 // for live update, hand off directly to atomic `sudo pacman -Syu --needed`.
@@ -1161,6 +1355,7 @@ fn run_inner(
                             .iter()
                             .map(|m| LiveMirror {
                                 host: short_host(&m.url),
+                                custom_repo: m.custom_repo.clone(),
                                 downloads: m.downloads,
                                 failures: m.failures,
                                 ewma_mbs: m.ewma_speed / (1024.0 * 1024.0),
@@ -1258,6 +1453,7 @@ fn run_inner(
                     .take(8)
                     .map(|m| MirrorMetric {
                         host: short_host(&m.url),
+                        custom_repo: m.custom_repo.clone(),
                         downloads: m.downloads,
                         failures: m.failures,
                         bytes: m.bytes,
@@ -1573,6 +1769,11 @@ mod tests {
         assert_eq!(short_host("https://a.example/x/y"), "a.example");
         assert_eq!(short_host("http://b.example"), "b.example");
         assert_eq!(short_host("plain.example/path"), "plain.example");
+        assert_eq!(
+            short_host("https://user:pass@mirror.example:8443/x?token=abc"),
+            "mirror.example:8443"
+        );
+        assert_eq!(short_host("http://u:p@b.example"), "b.example");
     }
 
     #[test]
@@ -1612,19 +1813,112 @@ mod tests {
 
     #[test]
     fn isolated_sync_transient_mirror_errors_ignored_real_errors_fail_closed() {
+        let pc = PacmanConfig::default();
         let transient = "error: failed retrieving file 'extra.db' from 127.0.0.1:18083 : The requested URL returned error: 503\nwarning: failed retrieving file 'extra.db.sig' from 127.0.0.1:18083 : 503\n";
-        assert!(isolated_sync_error_from_stderr(transient).is_none());
+        assert!(classify_sync_stderr(transient, &pc, |_| false).is_none());
 
         let mixed = "error: failed retrieving file 'extra.db' from 127.0.0.1:18083 : The requested URL returned error: 503\nerror: GPGME error: No data\n";
         assert_eq!(
-            isolated_sync_error_from_stderr(mixed).as_deref(),
-            Some("error: GPGME error: No data")
+            classify_sync_stderr(mixed, &pc, |_| false),
+            Some(SyncFailure::Fallback(
+                "error: GPGME error: No data".to_string()
+            ))
         );
 
         let dberr = "error: failed retrieving file 'extra.db' from m1 : 503\nerror: failed to synchronize all databases (invalid or corrupted database)\n";
         assert_eq!(
-            isolated_sync_error_from_stderr(dberr).as_deref(),
-            Some("error: failed to synchronize all databases (invalid or corrupted database)")
+            classify_sync_stderr(dberr, &pc, |_| false),
+            Some(SyncFailure::Fallback(
+                "error: failed to synchronize all databases (invalid or corrupted database)"
+                    .to_string()
+            ))
         );
+    }
+
+    #[test]
+    fn upgrade_plan_honors_includes_resolved_fallback_only_when_unresolved() {
+        let pc = PacmanConfig {
+            repos: vec![Repo {
+                name: "core".to_string(),
+                servers: vec!["https://resolved.example/$repo/os/$arch".to_string()],
+                includes: vec!["/etc/pacman.d/mirrorlist".to_string()],
+                includes_resolved: true,
+            }],
+            ..Default::default()
+        };
+        let default_mirrors = vec!["https://fallback.example/$repo/os/$arch".to_string()];
+        let out = "core|alpha|1.0-1|1048576|https://resolved.example/core/os/x86_64/alpha-1.0-1-x86_64.pkg.tar.zst";
+        let plan = parse_upgrade_plan(out, &pc, &default_mirrors, "x86_64", 10, true);
+        assert_eq!(plan.tasks.len(), 1);
+        assert_eq!(
+            plan.tasks[0].mirrors,
+            vec!["https://resolved.example/$repo/os/$arch"]
+        );
+        assert_eq!(plan.tasks[0].custom_repo, None);
+    }
+
+    #[test]
+    fn sync_failure_dns_classification_ignores_wrappers_and_mixed_repos_not_offline() {
+        let pc_bad = PacmanConfig {
+            repos: vec![Repo {
+                name: "core".to_string(),
+                servers: vec!["https://bad.example/$repo/os/$arch".to_string()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let stderr = "error: failed retrieving file 'core.db' from bad.example : Could not resolve host: bad.example\nwarning: fatal error from bad.example: failed to sync\nerror: failed to synchronize all databases (invalid url for server)\n";
+        let res = classify_sync_stderr(stderr, &pc_bad, |_| false);
+        match res {
+            Some(SyncFailure::OfflineDns(msg)) => {
+                assert!(msg.contains("failed retrieving file 'core.db'"));
+            }
+            other => panic!("expected OfflineDns, got {:?}", other),
+        }
+
+        let pc_mixed = PacmanConfig {
+            repos: vec![
+                Repo {
+                    name: "core".to_string(),
+                    servers: vec!["https://bad.example/$repo/os/$arch".to_string()],
+                    ..Default::default()
+                },
+                Repo {
+                    name: "custom".to_string(),
+                    servers: vec!["https://good.example/$repo/os/$arch".to_string()],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let mixed = classify_sync_stderr(stderr, &pc_mixed, |h| h == "good.example");
+        assert!(
+            !matches!(mixed, Some(SyncFailure::OfflineDns(_))),
+            "mixed= {:?}",
+            mixed
+        );
+
+        let pc_ip = PacmanConfig {
+            repos: vec![Repo {
+                name: "local".to_string(),
+                servers: vec!["https://127.0.0.1/$repo/os/$arch".to_string()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let ip_res = classify_sync_stderr(stderr, &pc_ip, |_| false);
+        assert!(!matches!(ip_res, Some(SyncFailure::OfflineDns(_))));
+
+        let gpg = format!("{}error: GPGME error: No data\n", stderr);
+        let gpg_res = classify_sync_stderr(&gpg, &pc_bad, |_| false);
+        assert!(
+            matches!(gpg_res, Some(SyncFailure::Fallback(ref m)) if m.contains("GPGME")),
+            "gpg_res={:?}",
+            gpg_res
+        );
+
+        let wrapper_only = "error: failed to synchronize all databases (invalid url for server)\n";
+        let wrapper_res = classify_sync_stderr(wrapper_only, &pc_bad, |_| false);
+        assert!(matches!(wrapper_res, Some(SyncFailure::Fallback(_))));
     }
 }
