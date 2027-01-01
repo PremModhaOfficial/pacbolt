@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -19,8 +18,9 @@ use crate::metrics::{self, AurPkgMetric, HookMetric, PacmanLogCursor};
 use crate::net::{read_limited, status_line, status_u16, HttpClient, RequestOptions};
 use crate::tui::{Accent, NodeStatus, UpdateUi};
 use crate::util::{
-    clean_path, detect_arch, euid, exit_status_message, go_query_escape, join_paths, num_cpus,
-    path_base, path_dir, user_cache_dir, Cancel,
+    clean_path, configure_process_group, detect_arch, euid, exit_status_message, go_query_escape,
+    join_paths, kill_process_group, num_cpus, path_base, path_dir, run_command_output_cancelable,
+    user_cache_dir, wait_child_cancelable, Cancel, CommandError,
 };
 
 pub const RPC_URL: &str = "https://aur.archlinux.org/rpc/v5/info";
@@ -661,10 +661,9 @@ fn load_repo_catalog(cancel: &Cancel, sync_dir: &str) -> Result<KnownRepos, Stri
         return Err("context canceled".to_string());
     }
     // Fail-closed fallback via `pacman -Ssq` when sync DBs use non-gzip compression (e.g. zstd).
-    let out = Command::new("pacman")
-        .arg("-Ssq")
-        .output()
-        .map_err(|e| format!("pacman -Ssq failed: {}", e))?;
+    let mut cmd = Command::new("pacman");
+    cmd.arg("-Ssq");
+    let out = run_command_output_cancelable(cancel, cmd).map_err(CommandError::into_message)?;
     if !out.status.success() {
         return Err(format!(
             "pacman -Ssq failed: {}",
@@ -797,10 +796,9 @@ pub fn list_foreign(cancel: &Cancel) -> Result<Vec<ForeignPkg>, String> {
             }
         }
     }
-    let output = Command::new("pacman")
-        .arg("-Qm")
-        .output()
-        .map_err(|e| e.to_string())?;
+    let mut cmd = Command::new("pacman");
+    cmd.arg("-Qm");
+    let output = run_command_output_cancelable(cancel, cmd).map_err(CommandError::into_message)?;
     if output.status.success() {
         return Ok(parse_foreign_list(&String::from_utf8_lossy(&output.stdout)));
     }
@@ -989,16 +987,13 @@ pub fn check_outdated_with_vcs(
 /// Exit 0 with empty stdout => all satisfied.
 /// Exit 127 => returns strictly validated missing specs from stdout.
 /// Any other exit status or spawn error => fails closed.
-fn pacman_t_missing(specs: &[String]) -> Result<Vec<String>, String> {
+fn pacman_t_missing(cancel: &Cancel, specs: &[String]) -> Result<Vec<String>, String> {
     if specs.is_empty() {
         return Ok(Vec::new());
     }
-    let out = Command::new("pacman")
-        .arg("-T")
-        .arg("--")
-        .args(specs)
-        .output()
-        .map_err(|e| format!("pacman -T spawn failed: {}", e))?;
+    let mut cmd = Command::new("pacman");
+    cmd.arg("-T").arg("--").args(specs);
+    let out = run_command_output_cancelable(cancel, cmd).map_err(CommandError::into_message)?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     if out.status.success() && stdout.trim().is_empty() {
@@ -1162,14 +1157,9 @@ pub fn resolve_transitive_aur_deps(
         return Ok(Vec::new());
     }
     let repos = load_repo_catalog(cancel, "/var/lib/pacman/sync")?;
-    resolve_transitive_with_checker(
-        cancel,
-        initial,
-        rpc_url,
-        known_info,
-        &repos,
-        pacman_t_missing,
-    )
+    resolve_transitive_with_checker(cancel, initial, rpc_url, known_info, &repos, |specs| {
+        pacman_t_missing(cancel, specs)
+    })
 }
 
 fn resolve_transitive_with_checker<F>(
@@ -1755,6 +1745,15 @@ fn emit_ui(ui: Option<&Arc<UpdateUi>>, node_id: &str, msg: &str) {
     }
 }
 
+fn finish_canceled_node(ui: Option<&Arc<UpdateUi>>, node_id: &str) -> String {
+    let err_s = "context canceled".to_string();
+    if let Some(u) = ui {
+        u.finish_node(node_id, NodeStatus::Failed, &err_s);
+        u.resume();
+    }
+    err_s
+}
+
 fn aur_node_id(base: &str) -> String {
     format!("aur-pkg:{}", base)
 }
@@ -1826,11 +1825,10 @@ fn drop_sudo_ticket() -> Result<(), String> {
     Ok(())
 }
 
-fn list_explicit_pkg_names() -> Result<HashSet<String>, String> {
-    let out = Command::new("pacman")
-        .arg("-Qqe")
-        .output()
-        .map_err(|e| format!("pacman -Qqe failed: {}", e))?;
+fn list_explicit_pkg_names(cancel: &Cancel) -> Result<HashSet<String>, String> {
+    let mut cmd = Command::new("pacman");
+    cmd.arg("-Qqe");
+    let out = run_command_output_cancelable(cancel, cmd).map_err(CommandError::into_message)?;
     if !out.status.success() {
         return Err(format!(
             "pacman -Qqe failed: {}",
@@ -1844,11 +1842,10 @@ fn list_explicit_pkg_names() -> Result<HashSet<String>, String> {
         .collect())
 }
 
-fn list_installed_pkg_names() -> Result<HashSet<String>, String> {
-    let out = Command::new("pacman")
-        .arg("-Qq")
-        .output()
-        .map_err(|e| format!("pacman -Qq failed: {}", e))?;
+fn list_installed_pkg_names(cancel: &Cancel) -> Result<HashSet<String>, String> {
+    let mut cmd = Command::new("pacman");
+    cmd.arg("-Qq");
+    let out = run_command_output_cancelable(cancel, cmd).map_err(CommandError::into_message)?;
     if !out.status.success() {
         return Err(format!(
             "pacman -Qq failed: {}",
@@ -2635,6 +2632,9 @@ pub fn run(cancel: &Cancel, opts: BuildOptions) -> Result<BuildResult, String> {
         if let Err(dep_err) =
             install_missing_repo_deps(cancel, &all_reachable_bases, &outdated, 0, ui_ref)
         {
+            if cancel.is_cancelled() {
+                return Err("context canceled".to_string());
+            }
             upfront_deps_ok = false;
             emit_ui(
                 ui_ref,
@@ -2775,6 +2775,9 @@ pub fn run(cancel: &Cancel, opts: BuildOptions) -> Result<BuildResult, String> {
             if let Err(dep_err) =
                 install_missing_repo_deps(cancel, &to_build, &outdated, li + 1, ui_ref)
             {
+                if cancel.is_cancelled() {
+                    return Err("context canceled".to_string());
+                }
                 emit_ui(
                     ui_ref,
                     "aur-check",
@@ -2848,6 +2851,12 @@ pub fn run(cancel: &Cancel, opts: BuildOptions) -> Result<BuildResult, String> {
             ui_ref,
         );
         gate.end_foreground();
+        if cancel.is_cancelled() {
+            if let Some(pf) = prefetch.as_mut() {
+                pf.stop_and_join();
+            }
+            return Err("context canceled".to_string());
+        }
         built_total += layer_out.built_count;
         cached_total += layer_out.cached_count;
         failed_total += layer_out.fails.len();
@@ -2892,7 +2901,7 @@ pub fn run(cancel: &Cancel, opts: BuildOptions) -> Result<BuildResult, String> {
             }
             // Snapshot already-installed package names (fail-closed!) so `--asdeps` is applied ONLY
             // to genuinely new transitive dependencies (never demoting an already-explicit package!).
-            let installed_before = list_installed_pkg_names()?;
+            let installed_before = list_installed_pkg_names(cancel)?;
             let has_devel_rebuild = to_build
                 .iter()
                 .any(|p| devel_rebuilt_bases.contains(&p.package_base));
@@ -2920,6 +2929,9 @@ pub fn run(cancel: &Cancel, opts: BuildOptions) -> Result<BuildResult, String> {
                     li + 1
                 );
             }
+            if cancel.is_cancelled() {
+                return Err(finish_canceled_node(ui_ref, &inst_id));
+            }
             let mut u_cmd = Command::new("sudo");
             u_cmd.arg("pacman").arg("-U");
             if !has_devel_rebuild {
@@ -2934,6 +2946,9 @@ pub fn run(cancel: &Cancel, opts: BuildOptions) -> Result<BuildResult, String> {
             let log_path = PacmanLogCursor::resolve_path(&opts.log_file);
             let cursor = PacmanLogCursor::capture(&log_path);
             let txn_start_ms = ui_ref.map(|u| u.elapsed_ms()).unwrap_or(0);
+            if cancel.is_cancelled() {
+                return Err(finish_canceled_node(ui_ref, &inst_id));
+            }
             let status_res = u_cmd.status();
             let txn_end_ms = ui_ref.map(|u| u.elapsed_ms()).unwrap_or(txn_start_ms);
             let txn_end_unix = metrics::now_unix_secs() as i64;
@@ -2992,6 +3007,9 @@ pub fn run(cancel: &Cancel, opts: BuildOptions) -> Result<BuildResult, String> {
             let mut asdeps_err: Option<String> = None;
             let install_ok = matches!(&status_res, Ok(st) if st.success());
             if install_ok {
+                if cancel.is_cancelled() {
+                    return Err(finish_canceled_node(ui_ref, &inst_id));
+                }
                 let mut new_dep_names: Vec<String> = layer_files
                     .iter()
                     .map(|f| parse_pkg_name_from_filename(&path_base(f)))
@@ -3005,6 +3023,9 @@ pub fn run(cancel: &Cancel, opts: BuildOptions) -> Result<BuildResult, String> {
                 new_dep_names.sort();
                 new_dep_names.dedup();
                 if !new_dep_names.is_empty() {
+                    if cancel.is_cancelled() {
+                        return Err(finish_canceled_node(ui_ref, &inst_id));
+                    }
                     match Command::new("sudo")
                         .arg("pacman")
                         .arg("-D")
@@ -3147,53 +3168,60 @@ fn review_pkgbuilds(
         );
         if let Some(prev) = synced.prev_commits.get(&base) {
             if !prev.is_empty() {
-                let stat_out = Command::new("git")
-                    .args([
-                        "-C",
-                        &dir,
-                        "diff",
-                        "--no-ext-diff",
-                        &format!("{}..HEAD", prev),
-                        "--stat",
-                        "--",
-                        ".",
-                    ])
-                    .output();
-                if let Ok(out) = stat_out {
-                    if out.status.success() && !out.stdout.trim_ascii().is_empty() {
-                        print!(
-                            "{}",
-                            sanitize_terminal_text(&String::from_utf8_lossy(&out.stdout))
-                        );
+                let mut stat_cmd = Command::new("git");
+                stat_cmd.args([
+                    "-C",
+                    &dir,
+                    "diff",
+                    "--no-ext-diff",
+                    &format!("{}..HEAD", prev),
+                    "--stat",
+                    "--",
+                    ".",
+                ]);
+                match run_command_output_cancelable(cancel, stat_cmd) {
+                    Ok(out) => {
+                        if out.status.success() && !out.stdout.trim_ascii().is_empty() {
+                            print!(
+                                "{}",
+                                sanitize_terminal_text(&String::from_utf8_lossy(&out.stdout))
+                            );
+                        }
                     }
+                    Err(CommandError::Canceled) => {
+                        return Err("context canceled".to_string());
+                    }
+                    Err(CommandError::Io(_)) => {}
                 }
-                let diff_out = Command::new("git")
-                    .args([
-                        "-C",
-                        &dir,
-                        "diff",
-                        "--no-ext-diff",
-                        &format!("{}..HEAD", prev),
-                        "--",
-                        ".",
-                    ])
-                    .output();
-                match diff_out {
+                let mut diff_cmd = Command::new("git");
+                diff_cmd.args([
+                    "-C",
+                    &dir,
+                    "diff",
+                    "--no-ext-diff",
+                    &format!("{}..HEAD", prev),
+                    "--",
+                    ".",
+                ]);
+                match run_command_output_cancelable(cancel, diff_cmd) {
                     Ok(out) if out.status.success() => {
                         print_full(&sanitize_terminal_text(&String::from_utf8_lossy(
                             &out.stdout,
                         )));
                     }
+                    Err(CommandError::Canceled) => {
+                        return Err("context canceled".to_string());
+                    }
                     _ => {
                         // Fail-closed fallback: display full bounded tracked tree if git diff fails.
-                        print_repo_scripts(&dir);
+                        print_repo_scripts(cancel, &dir)?;
                     }
                 }
             } else {
-                print_repo_scripts(&dir);
+                print_repo_scripts(cancel, &dir)?;
             }
         } else {
-            print_repo_scripts(&dir);
+            print_repo_scripts(cancel, &dir)?;
         }
         print!("Approve building {}? [y/N/a(ll)/q(uit)]: ", base);
         let _ = std::io::stdout().flush();
@@ -3264,23 +3292,29 @@ fn read_bounded_regular_file(path: &str) -> Result<String, String> {
     Ok(sanitize_terminal_text(&String::from_utf8_lossy(&buf)))
 }
 
-fn print_repo_scripts(dir: &str) {
+fn print_repo_scripts(cancel: &Cancel, dir: &str) -> Result<(), String> {
+    if cancel.is_cancelled() {
+        return Err("context canceled".to_string());
+    }
     let mut rel_files: Vec<String> = Vec::new();
-    if let Ok(out) = Command::new("git")
-        .args(["-C", dir, "ls-files", "-z"])
-        .output()
-    {
-        if out.status.success() {
-            for part in out.stdout.split(|&b| b == 0) {
-                if part.is_empty() {
-                    continue;
-                }
-                let rel = String::from_utf8_lossy(part).into_owned();
-                if !rel.starts_with('/') && !rel.contains("..") {
-                    rel_files.push(rel);
+    let mut cmd = Command::new("git");
+    cmd.args(["-C", dir, "ls-files", "-z"]);
+    match run_command_output_cancelable(cancel, cmd) {
+        Ok(out) => {
+            if out.status.success() {
+                for part in out.stdout.split(|&b| b == 0) {
+                    if part.is_empty() {
+                        continue;
+                    }
+                    let rel = String::from_utf8_lossy(part).into_owned();
+                    if !rel.starts_with('/') && !rel.contains("..") {
+                        rel_files.push(rel);
+                    }
                 }
             }
         }
+        Err(CommandError::Canceled) => return Err("context canceled".to_string()),
+        Err(CommandError::Io(_)) => {}
     }
     if rel_files.is_empty() {
         for name in ["PKGBUILD", ".SRCINFO"] {
@@ -3311,6 +3345,7 @@ fn print_repo_scripts(dir: &str) {
             Err(e) => println!("[{}]", sanitize_terminal_text(&e)),
         }
     }
+    Ok(())
 }
 
 fn install_missing_repo_deps(
@@ -3351,7 +3386,7 @@ fn install_missing_repo_deps(
     if dep_specs.is_empty() {
         return Ok(());
     }
-    let missing_specs = pacman_t_missing(&dep_specs)?;
+    let missing_specs = pacman_t_missing(cancel, &dep_specs)?;
     let mut missing_names: Vec<String> = Vec::new();
     for spec in &missing_specs {
         if let Ok(parsed) = validate_dep_spec(spec) {
@@ -3397,7 +3432,18 @@ fn install_missing_repo_deps(
             missing_names.join(" ")
         );
     }
-    let explicit_before = list_explicit_pkg_names()?;
+    let explicit_before = match list_explicit_pkg_names(cancel) {
+        Ok(v) => v,
+        Err(e) => {
+            if cancel.is_cancelled() {
+                return Err(finish_canceled_node(ui, &dep_id));
+            }
+            return Err(e);
+        }
+    };
+    if cancel.is_cancelled() {
+        return Err(finish_canceled_node(ui, &dep_id));
+    }
     let status_res = Command::new("sudo")
         .arg("pacman")
         .arg("-S")
@@ -3419,6 +3465,9 @@ fn install_missing_repo_deps(
             .cloned()
             .collect();
         if !to_restore.is_empty() {
+            if cancel.is_cancelled() {
+                return Err(finish_canceled_node(ui, &dep_id));
+            }
             match Command::new("sudo")
                 .arg("pacman")
                 .arg("-D")
@@ -3453,7 +3502,6 @@ fn install_missing_repo_deps(
         }
         e.to_string()
     })?;
-    let _ = cancel;
     if !status.success() {
         let msg = exit_status_message(status);
         if let Some(u) = ui {
@@ -3468,7 +3516,7 @@ fn install_missing_repo_deps(
         return Err(msg);
     }
     // Re-verify versioned specs with `pacman -T` after installing base names.
-    let still_missing = pacman_t_missing(&dep_specs)?;
+    let still_missing = pacman_t_missing(cancel, &dep_specs)?;
     if !still_missing.is_empty() {
         let msg = format!(
             "official repo deps still unsatisfied after pacman -S: {}",
@@ -3812,7 +3860,14 @@ impl BackgroundPrefetch {
                     u.set_active_workers(act);
                 }
                 let fetch_start = Instant::now();
-                let res = run_verifysource(dir, &pkg_dest, Some(&pool), ui.as_ref(), Some(&nid));
+                let res = run_verifysource(
+                    &cancel,
+                    dir,
+                    &pkg_dest,
+                    Some(&pool),
+                    ui.as_ref(),
+                    Some(&nid),
+                );
                 let fetch_ms = fetch_start.elapsed().as_millis() as u64;
                 let act_after = active_workers
                     .fetch_sub(1, Ordering::SeqCst)
@@ -3870,24 +3925,6 @@ impl Drop for BackgroundPrefetch {
     }
 }
 
-fn configure_process_group(cmd: &mut Command) {
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setpgid(0, 0) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-}
-
-fn kill_process_group(pid: libc::pid_t, sig: libc::c_int) {
-    unsafe {
-        libc::kill(-pid, sig);
-        libc::kill(pid, sig);
-    }
-}
-
 const OUTPUT_TAIL_LINES: usize = 40;
 const ERROR_TAIL_CHARS: usize = 400;
 
@@ -3905,6 +3942,7 @@ fn spawn_stream_reader<R: Read + Send + 'static>(
     nid: Option<String>,
     tail: Arc<Mutex<Vec<String>>>,
     update_phase: bool,
+    done: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         if let Some(s) = pipe {
@@ -3926,35 +3964,129 @@ fn spawn_stream_reader<R: Read + Send + 'static>(
                 line.clear();
             }
         }
+        done.store(true, Ordering::SeqCst);
     })
 }
 
+fn stream_drains_done(out_done: &AtomicBool, err_done: &AtomicBool) -> bool {
+    out_done.load(Ordering::SeqCst) && err_done.load(Ordering::SeqCst)
+}
+
+fn join_finished_streams(
+    out_thread: &mut Option<std::thread::JoinHandle<()>>,
+    err_thread: &mut Option<std::thread::JoinHandle<()>>,
+    out_done: &AtomicBool,
+    err_done: &AtomicBool,
+) {
+    if out_done.load(Ordering::SeqCst) {
+        if let Some(h) = out_thread.take() {
+            let _ = h.join();
+        }
+    }
+    if err_done.load(Ordering::SeqCst) {
+        if let Some(h) = err_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn cancel_and_drain_streams(pid: libc::pid_t, out_done: &AtomicBool, err_done: &AtomicBool) {
+    if pid > 0 {
+        unsafe {
+            libc::kill(-pid, libc::SIGTERM);
+        }
+    }
+    let deadline = Instant::now() + Duration::from_millis(150);
+    while !stream_drains_done(out_done, err_done) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    if !stream_drains_done(out_done, err_done) {
+        if pid > 0 {
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while !stream_drains_done(out_done, err_done) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+}
+
+fn wait_stream_drains(
+    cancel: &Cancel,
+    pid: libc::pid_t,
+    out_thread: &mut Option<std::thread::JoinHandle<()>>,
+    err_thread: &mut Option<std::thread::JoinHandle<()>>,
+    out_done: &Arc<AtomicBool>,
+    err_done: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    loop {
+        if cancel.is_cancelled() {
+            cancel_and_drain_streams(pid, out_done.as_ref(), err_done.as_ref());
+            join_finished_streams(out_thread, err_thread, out_done.as_ref(), err_done.as_ref());
+            return Err("context canceled".to_string());
+        }
+        if stream_drains_done(out_done.as_ref(), err_done.as_ref()) {
+            join_finished_streams(out_thread, err_thread, out_done.as_ref(), err_done.as_ref());
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
 fn stream_child_to_tail(
+    cancel: &Cancel,
     mut child: Child,
     ui: Option<&Arc<UpdateUi>>,
     nid: Option<&str>,
     update_phase: bool,
 ) -> Result<(ExitStatus, String), String> {
     let tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let h_out = spawn_stream_reader(
+    let out_done = Arc::new(AtomicBool::new(false));
+    let err_done = Arc::new(AtomicBool::new(false));
+    let mut out_thread = Some(spawn_stream_reader(
         child.stdout.take(),
         ui.cloned(),
         nid.map(str::to_string),
         tail.clone(),
         update_phase,
-    );
-    let h_err = spawn_stream_reader(
+        out_done.clone(),
+    ));
+    let mut err_thread = Some(spawn_stream_reader(
         child.stderr.take(),
         ui.cloned(),
         nid.map(str::to_string),
         tail.clone(),
         update_phase,
-    );
-    let status = child.wait().map_err(|e| e.to_string())?;
-    let _ = h_out.join();
-    let _ = h_err.join();
-    let joined = tail.lock().unwrap().join("\n");
-    Ok((status, joined))
+        err_done.clone(),
+    ));
+    let pid = child.id() as libc::pid_t;
+    let wait_res = wait_child_cancelable(cancel, &mut child, true);
+    match wait_res {
+        Ok(status) => {
+            wait_stream_drains(
+                cancel,
+                pid,
+                &mut out_thread,
+                &mut err_thread,
+                &out_done,
+                &err_done,
+            )?;
+            let joined = tail.lock().unwrap().join("\n");
+            Ok((status, joined))
+        }
+        Err(e) => {
+            cancel_and_drain_streams(pid, out_done.as_ref(), err_done.as_ref());
+            join_finished_streams(
+                &mut out_thread,
+                &mut err_thread,
+                out_done.as_ref(),
+                err_done.as_ref(),
+            );
+            Err(e.into_message())
+        }
+    }
 }
 
 fn bound_error_tail(text: &str) -> String {
@@ -3983,6 +4115,7 @@ fn format_process_failure(status: ExitStatus, output_text: &str) -> String {
 }
 
 fn run_verifysource(
+    cancel: &Cancel,
     dir: &str,
     pkg_dest: &str,
     pool: Option<&PrefetchPool>,
@@ -4006,7 +4139,7 @@ fn run_verifysource(
         }
     };
     let pid = child.id() as libc::pid_t;
-    let streamed = stream_child_to_tail(child, ui, nid, false);
+    let streamed = stream_child_to_tail(cancel, child, ui, nid, false);
     if let Some(pool) = pool {
         pool.unregister(pid);
     }
@@ -4125,7 +4258,8 @@ fn build_layer_parallel(
                         u.start_node(&nid, "verifysource · fetching & verifying sources...");
                     }
                     let fetch_start = Instant::now();
-                    let vres = run_verifysource(dir.as_str(), pkg_dest, None, ui, Some(&nid));
+                    let vres =
+                        run_verifysource(cancel, dir.as_str(), pkg_dest, None, ui, Some(&nid));
                     let ms = fetch_start.elapsed().as_millis() as u64;
                     match vres {
                         Ok(()) => ms,
@@ -4176,6 +4310,7 @@ fn build_layer_parallel(
                 }
                 let pkg_start = Instant::now();
                 let result = build_one(
+                    cancel,
                     dir.as_str(),
                     pkg_dest,
                     &wanted,
@@ -4280,7 +4415,9 @@ fn build_layer_parallel(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_one(
+    cancel: &Cancel,
     dir: &str,
     pkg_dest: &str,
     wanted: &HashSet<String>,
@@ -4289,15 +4426,23 @@ fn build_one(
     stream_to_tty: bool,
     tui_hook: Option<(&Arc<UpdateUi>, &str)>,
 ) -> Result<(Vec<String>, bool), String> {
+    if cancel.is_cancelled() {
+        return Err("context canceled".to_string());
+    }
     let clean_dest = clean_path(pkg_dest);
     let makeflags = format!("-j{}", make_jobs);
 
     if !is_vcs && has_matching_built_candidates(&clean_dest, wanted) {
-        if let Ok(existing) = list_built_matching_packages(dir, &clean_dest, wanted, &makeflags) {
+        if let Ok(existing) =
+            list_built_matching_packages(cancel, dir, &clean_dest, wanted, &makeflags)
+        {
             if existing.len() >= wanted.len() && !existing.is_empty() {
                 return Ok((existing, true));
             }
         }
+    }
+    if cancel.is_cancelled() {
+        return Err("context canceled".to_string());
     }
 
     let before = built_dir_snapshot(&clean_dest);
@@ -4315,7 +4460,9 @@ fn build_one(
         cmd.stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
-        let status = cmd.status().map_err(|e| e.to_string())?;
+        let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+        let status =
+            wait_child_cancelable(cancel, &mut child, false).map_err(CommandError::into_message)?;
         (status, Vec::new())
     } else {
         cmd.stdin(Stdio::null())
@@ -4325,7 +4472,7 @@ fn build_one(
         let child = cmd.spawn().map_err(|e| e.to_string())?;
         let ui_ref = tui_hook.map(|(u, _)| u);
         let nid = tui_hook.map(|(_, n)| n);
-        let (status, joined) = stream_child_to_tail(child, ui_ref, nid, true)?;
+        let (status, joined) = stream_child_to_tail(cancel, child, ui_ref, nid, true)?;
         (status, joined.into_bytes())
     };
 
@@ -4338,7 +4485,8 @@ fn build_one(
     let files = if status.success() {
         let scanned = scan_new_built_packages(&clean_dest, wanted, &before);
         if scanned.is_empty() || (!wanted.is_empty() && scanned.len() < wanted.len()) {
-            let listed = list_built_matching_packages(dir, &clean_dest, wanted, &makeflags)?;
+            let listed =
+                list_built_matching_packages(cancel, dir, &clean_dest, wanted, &makeflags)?;
             filter_unmodified_preexisting(listed, &before)
         } else {
             scanned
@@ -4346,7 +4494,7 @@ fn build_one(
     } else {
         // makepkg exits 13 (E_ALREADY_BUILT) when the exact current package
         // already exists in PKGDEST; reuse that authoritative listed output.
-        list_built_matching_packages(dir, &clean_dest, wanted, &makeflags)?
+        list_built_matching_packages(cancel, dir, &clean_dest, wanted, &makeflags)?
     };
     if files.is_empty() {
         return Err(format!(
@@ -4358,6 +4506,7 @@ fn build_one(
 }
 
 fn list_built_matching_packages(
+    cancel: &Cancel,
     dir: &str,
     clean_dest: &str,
     wanted: &HashSet<String>,
@@ -4369,10 +4518,7 @@ fn list_built_matching_packages(
         .env("PKGDEST", clean_dest)
         .env("PKGEXT", ".pkg.tar")
         .env("MAKEFLAGS", makeflags);
-    configure_process_group(&mut cmd);
-    let output = cmd
-        .output()
-        .map_err(|e| format!("makepkg --packagelist: {}", e))?;
+    let output = run_command_output_cancelable(cancel, cmd).map_err(CommandError::into_message)?;
     if !output.status.success() {
         return Err(format!(
             "makepkg --packagelist: {}",

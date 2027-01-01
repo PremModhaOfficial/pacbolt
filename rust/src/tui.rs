@@ -266,16 +266,57 @@ impl UiState {
     }
 }
 
+static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PANIC_HOOK_ONCE: std::sync::Once = std::sync::Once::new();
+
+fn install_panic_restore_hook() {
+    PANIC_HOOK_ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            // panic="abort" in release still runs the hook even though Drop does not.
+            if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
+                let mut out = io::stdout();
+                let _ = out.write_all(b"\x1b[?25h\x1b[?1049l");
+                let _ = out.flush();
+                let _ = disable_raw_mode();
+            }
+            prev(info);
+        }));
+    });
+}
+
 type RatatuiTerm = Terminal<CrosstermBackend<io::Stdout>>;
 
 fn enter_terminal() -> io::Result<RatatuiTerm> {
+    install_panic_restore_hook();
     enable_raw_mode()?;
+    TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
     let mut stdout = io::stdout();
-    stdout.execute(EnterAlternateScreen)?;
+    if let Err(e) = stdout.execute(EnterAlternateScreen) {
+        let _ = disable_raw_mode();
+        let _ = stdout.flush();
+        TERMINAL_ACTIVE.store(false, Ordering::SeqCst);
+        return Err(e);
+    }
     let backend = CrosstermBackend::new(stdout);
-    let mut term = Terminal::new(backend)?;
-    term.hide_cursor()?;
-    term.clear()?;
+    let mut term = match Terminal::new(backend) {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = io::stdout().execute(LeaveAlternateScreen);
+            let _ = disable_raw_mode();
+            let _ = io::stdout().flush();
+            TERMINAL_ACTIVE.store(false, Ordering::SeqCst);
+            return Err(e);
+        }
+    };
+    if let Err(e) = term.hide_cursor().and_then(|_| term.clear()) {
+        let _ = io::stdout().execute(crossterm::cursor::Show);
+        let _ = io::stdout().execute(LeaveAlternateScreen);
+        let _ = disable_raw_mode();
+        let _ = io::stdout().flush();
+        TERMINAL_ACTIVE.store(false, Ordering::SeqCst);
+        return Err(e);
+    }
     Ok(term)
 }
 
@@ -284,6 +325,37 @@ fn leave_terminal(term: &mut RatatuiTerm) {
     let _ = term.backend_mut().execute(LeaveAlternateScreen);
     let _ = disable_raw_mode();
     let _ = io::stdout().flush();
+    TERMINAL_ACTIVE.store(false, Ordering::SeqCst);
+}
+
+// Abstraction so unit tests can verify cancel/resume/drop terminal lifecycle without a TTY.
+trait TerminalBackend: Send {
+    fn draw_state(&mut self, snapshot: &UiState);
+    fn restore(&mut self);
+}
+
+struct RatatuiBackend(RatatuiTerm);
+
+impl TerminalBackend for RatatuiBackend {
+    fn draw_state(&mut self, snapshot: &UiState) {
+        let _ = self.0.draw(|f| draw_ui(f, snapshot));
+    }
+
+    fn restore(&mut self) {
+        leave_terminal(&mut self.0);
+    }
+}
+
+trait TerminalFactory: Send + Sync {
+    fn enter(&self) -> io::Result<Box<dyn TerminalBackend>>;
+}
+
+struct RealTerminalFactory;
+
+impl TerminalFactory for RealTerminalFactory {
+    fn enter(&self) -> io::Result<Box<dyn TerminalBackend>> {
+        enter_terminal().map(|t| Box::new(RatatuiBackend(t)) as Box<dyn TerminalBackend>)
+    }
 }
 
 pub fn should_enable_tui(plain_flag: bool, dry_run: bool) -> bool {
@@ -395,16 +467,26 @@ pub struct UpdateUi {
     cancel: Cancel,
     state: Arc<Mutex<UiState>>,
     stop: Arc<AtomicBool>,
-    terminal: Arc<Mutex<Option<RatatuiTerm>>>,
+    terminal: Arc<Mutex<Option<Box<dyn TerminalBackend>>>>,
+    factory: Arc<dyn TerminalFactory>,
     render_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl UpdateUi {
     pub fn start_titled(cancel: &Cancel, interactive: bool, title: &str) -> Arc<Self> {
+        Self::start_with_factory(cancel, interactive, title, Arc::new(RealTerminalFactory))
+    }
+
+    fn start_with_factory(
+        cancel: &Cancel,
+        interactive: bool,
+        title: &str,
+        factory: Arc<dyn TerminalFactory>,
+    ) -> Arc<Self> {
         let state = Arc::new(Mutex::new(UiState::new(title)));
         let stop = Arc::new(AtomicBool::new(false));
         let (active, term_opt) = if interactive {
-            match enter_terminal() {
+            match factory.enter() {
                 Ok(t) => (true, Some(t)),
                 Err(_) => (false, None),
             }
@@ -418,6 +500,7 @@ impl UpdateUi {
             state: state.clone(),
             stop: stop.clone(),
             terminal: terminal.clone(),
+            factory,
             render_thread: Mutex::new(None),
         });
 
@@ -471,8 +554,15 @@ impl UpdateUi {
                     if let Some(snapshot) = snap {
                         let mut tg = term_ref.lock().unwrap();
                         if let Some(term) = tg.as_mut() {
-                            let _ = term.draw(|f| draw_ui(f, &snapshot));
+                            term.draw_state(&snapshot);
                         }
+                    }
+                }
+                // Restore raw mode/alt-screen synchronously on cancel, before callers unwind
+                // or wait on subprocess cleanup.
+                if cancel_clone.is_cancelled() {
+                    if let Some(mut term) = term_ref.lock().unwrap().take() {
+                        term.restore();
                     }
                 }
             });
@@ -801,7 +891,7 @@ impl UpdateUi {
         }
         thread::sleep(Duration::from_millis(80));
         if let Some(mut term) = self.terminal.lock().unwrap().take() {
-            leave_terminal(&mut term);
+            term.restore();
         }
         if !banner.is_empty() {
             println!("\x1b[38;5;75m==>\x1b[0m \x1b[1m{}\x1b[0m", banner);
@@ -814,8 +904,20 @@ impl UpdateUi {
         if !self.interactive {
             return;
         }
-        if let Ok(t) = enter_terminal() {
-            *self.terminal.lock().unwrap() = Some(t);
+        let mut slot = self.terminal.lock().unwrap();
+        if self.cancel.is_cancelled() || self.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if slot.is_some() {
+            return;
+        }
+        if let Ok(mut t) = self.factory.enter() {
+            if self.cancel.is_cancelled() || self.stop.load(Ordering::Relaxed) {
+                t.restore();
+                return;
+            }
+            *slot = Some(t);
+            drop(slot);
             let mut s = self.state.lock().unwrap();
             s.suspended = false;
         }
@@ -900,7 +1002,7 @@ impl UpdateUi {
             {
                 let mut tg = self.terminal.lock().unwrap();
                 if let Some(term) = tg.as_mut() {
-                    let _ = term.draw(|f| draw_ui(f, &snap));
+                    term.draw_state(&snap);
                 }
             }
             while !self.cancel.is_cancelled() {
@@ -918,7 +1020,7 @@ impl UpdateUi {
                             if let Some(rs) = redraw_snap {
                                 let mut tg = self.terminal.lock().unwrap();
                                 if let Some(term) = tg.as_mut() {
-                                    let _ = term.draw(|f| draw_ui(f, &rs));
+                                    term.draw_state(&rs);
                                 }
                             }
                         }
@@ -926,7 +1028,7 @@ impl UpdateUi {
                             let rs = self.state.lock().unwrap().clone();
                             let mut tg = self.terminal.lock().unwrap();
                             if let Some(term) = tg.as_mut() {
-                                let _ = term.draw(|f| draw_ui(f, &rs));
+                                term.draw_state(&rs);
                             }
                         }
                         Ok(_) => {}
@@ -937,7 +1039,7 @@ impl UpdateUi {
         }
 
         if let Some(mut term) = self.terminal.lock().unwrap().take() {
-            leave_terminal(&mut term);
+            term.restore();
         }
         if self.interactive {
             let s = self.state.lock().unwrap();
@@ -993,8 +1095,13 @@ impl UpdateUi {
 impl Drop for UpdateUi {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.render_thread.lock().unwrap().take() {
+            if h.thread().id() != thread::current().id() {
+                let _ = h.join();
+            }
+        }
         if let Some(mut term) = self.terminal.lock().unwrap().take() {
-            leave_terminal(&mut term);
+            term.restore();
         }
     }
 }
@@ -4844,5 +4951,190 @@ mod tests {
         assert!(!should_enable_tui(true, false));
         let receipt = render_receipt(&s_one, 96);
         assert!(receipt.contains("pacbolt update waterfall"));
+    }
+
+    struct FakeTerminalState {
+        restored: AtomicBool,
+        draws: std::sync::atomic::AtomicUsize,
+        enters: std::sync::atomic::AtomicUsize,
+    }
+
+    struct FakeBackend {
+        state: Arc<FakeTerminalState>,
+    }
+
+    impl TerminalBackend for FakeBackend {
+        fn draw_state(&mut self, _snapshot: &UiState) {
+            self.state.draws.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn restore(&mut self) {
+            self.state.restored.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct FakeFactory {
+        state: Arc<FakeTerminalState>,
+    }
+
+    impl TerminalFactory for FakeFactory {
+        fn enter(&self) -> io::Result<Box<dyn TerminalBackend>> {
+            self.state.enters.fetch_add(1, Ordering::SeqCst);
+            self.state.restored.store(false, Ordering::SeqCst);
+            Ok(Box::new(FakeBackend {
+                state: self.state.clone(),
+            }))
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum EnterFlip {
+        Cancel,
+        Stop,
+    }
+
+    struct FlipOnEnterFactory {
+        state: Arc<FakeTerminalState>,
+        cancel: Cancel,
+        stop_slot: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+        flip: EnterFlip,
+    }
+
+    impl TerminalFactory for FlipOnEnterFactory {
+        fn enter(&self) -> io::Result<Box<dyn TerminalBackend>> {
+            let attempt = self.state.enters.fetch_add(1, Ordering::SeqCst) + 1;
+            self.state.restored.store(false, Ordering::SeqCst);
+            if attempt >= 2 {
+                match self.flip {
+                    EnterFlip::Cancel => self.cancel.cancel(),
+                    EnterFlip::Stop => {
+                        if let Some(stop) = self.stop_slot.lock().unwrap().as_ref() {
+                            stop.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            Ok(Box::new(FakeBackend {
+                state: self.state.clone(),
+            }))
+        }
+    }
+
+    fn fake_state() -> Arc<FakeTerminalState> {
+        Arc::new(FakeTerminalState {
+            restored: AtomicBool::new(false),
+            draws: std::sync::atomic::AtomicUsize::new(0),
+            enters: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    #[test]
+    fn cancel_restores_terminal_immediately_while_ui_running() {
+        let state = fake_state();
+        let factory: Arc<dyn TerminalFactory> = Arc::new(FakeFactory {
+            state: state.clone(),
+        });
+        let cancel = Cancel::new();
+        let ui = UpdateUi::start_with_factory(&cancel, true, "cancel-test", factory);
+        assert_eq!(state.enters.load(Ordering::SeqCst), 1);
+        assert!(!state.restored.load(Ordering::SeqCst));
+        assert!(ui.render_thread.lock().unwrap().is_some());
+        cancel.cancel();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !state.restored.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "terminal was not restored on cancel"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Restored before finish_with_outcome: slot empty while UI is still alive.
+        assert!(ui.terminal.lock().unwrap().is_none());
+        drop(ui);
+    }
+
+    #[test]
+    fn resume_after_cancel_or_stop_does_not_reenter_terminal() {
+        let state = fake_state();
+        let factory: Arc<dyn TerminalFactory> = Arc::new(FakeFactory {
+            state: state.clone(),
+        });
+        let cancel = Cancel::new();
+        let ui = UpdateUi::start_with_factory(&cancel, true, "resume-test", factory);
+        assert_eq!(state.enters.load(Ordering::SeqCst), 1);
+        ui.suspend("");
+        assert!(ui.terminal.lock().unwrap().is_none());
+        cancel.cancel();
+        ui.resume();
+        assert_eq!(state.enters.load(Ordering::SeqCst), 1);
+        assert!(ui.terminal.lock().unwrap().is_none());
+        drop(ui);
+
+        let state2 = fake_state();
+        let factory2: Arc<dyn TerminalFactory> = Arc::new(FakeFactory {
+            state: state2.clone(),
+        });
+        let cancel2 = Cancel::new();
+        let ui2 = UpdateUi::start_with_factory(&cancel2, true, "resume-stop-test", factory2);
+        assert_eq!(state2.enters.load(Ordering::SeqCst), 1);
+        ui2.suspend("");
+        assert!(ui2.terminal.lock().unwrap().is_none());
+        ui2.stop.store(true, Ordering::Relaxed);
+        ui2.resume();
+        assert_eq!(state2.enters.load(Ordering::SeqCst), 1);
+        assert!(ui2.terminal.lock().unwrap().is_none());
+        drop(ui2);
+    }
+
+    fn assert_resume_flip_during_enter(flip: EnterFlip) {
+        let state = fake_state();
+        let cancel = Cancel::new();
+        let stop_slot: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
+        let factory = Arc::new(FlipOnEnterFactory {
+            state: state.clone(),
+            cancel: cancel.clone(),
+            stop_slot: stop_slot.clone(),
+            flip,
+        });
+        let trait_factory: Arc<dyn TerminalFactory> = factory.clone();
+        let ui = UpdateUi::start_with_factory(&cancel, true, "resume-flip", trait_factory);
+        assert_eq!(state.enters.load(Ordering::SeqCst), 1);
+        ui.suspend("");
+        assert!(ui.terminal.lock().unwrap().is_none());
+        assert!(ui.state.lock().unwrap().suspended);
+        *stop_slot.lock().unwrap() = Some(ui.stop.clone());
+        ui.resume();
+        assert_eq!(state.enters.load(Ordering::SeqCst), 2);
+        assert!(state.restored.load(Ordering::SeqCst));
+        assert!(ui.terminal.lock().unwrap().is_none());
+        assert!(ui.state.lock().unwrap().suspended);
+        drop(ui);
+    }
+
+    #[test]
+    fn resume_leaves_new_terminal_when_cancel_or_stop_flips_during_enter() {
+        assert_resume_flip_during_enter(EnterFlip::Cancel);
+        assert_resume_flip_during_enter(EnterFlip::Stop);
+    }
+
+    #[test]
+    fn drop_joins_render_thread_and_restores_terminal() {
+        let state = fake_state();
+        let factory: Arc<dyn TerminalFactory> = Arc::new(FakeFactory {
+            state: state.clone(),
+        });
+        let cancel = Cancel::new();
+        let ui = UpdateUi::start_with_factory(&cancel, true, "drop-test", factory);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while state.draws.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "render thread never drew");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!state.restored.load(Ordering::SeqCst));
+        drop(ui);
+        assert!(state.restored.load(Ordering::SeqCst));
+        let draws_after_drop = state.draws.load(Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(state.draws.load(Ordering::SeqCst), draws_after_drop);
     }
 }
