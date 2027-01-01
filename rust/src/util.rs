@@ -1,11 +1,14 @@
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const NS_PER_US: i64 = 1_000;
@@ -16,8 +19,13 @@ pub const NS_PER_HOUR: i64 = 60 * NS_PER_MIN;
 
 static SIGNALED: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn handle_signal(_sig: libc::c_int) {
-    SIGNALED.store(true, AtomicOrdering::SeqCst);
+extern "C" fn handle_signal(sig: libc::c_int) {
+    if SIGNALED.swap(true, AtomicOrdering::SeqCst) {
+        unsafe {
+            libc::signal(sig, libc::SIG_DFL);
+            libc::raise(sig);
+        }
+    }
 }
 
 pub fn install_signal_handlers() {
@@ -87,6 +95,279 @@ impl Cancel {
 impl Default for Cancel {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommandError {
+    Canceled,
+    Io(String),
+}
+
+impl CommandError {
+    pub fn into_message(self) -> String {
+        match self {
+            CommandError::Canceled => "context canceled".to_string(),
+            CommandError::Io(msg) => msg,
+        }
+    }
+}
+
+pub fn configure_process_group(cmd: &mut Command) {
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+pub fn kill_process_group(pid: libc::pid_t, sig: libc::c_int) {
+    if pid > 0 {
+        unsafe {
+            libc::kill(-pid, sig);
+            libc::kill(pid, sig);
+        }
+    }
+}
+
+fn process_group_alive(pid: libc::pid_t) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    if unsafe { libc::kill(-pid, 0) == 0 } {
+        return true;
+    }
+    io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+fn wait_process_group_gone(pid: libc::pid_t, max_wait: Duration) {
+    let deadline = Instant::now() + max_wait;
+    while process_group_alive(pid) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+struct PipeDrains {
+    out_thread: Option<thread::JoinHandle<Vec<u8>>>,
+    err_thread: Option<thread::JoinHandle<Vec<u8>>>,
+    out_done: Arc<AtomicBool>,
+    err_done: Arc<AtomicBool>,
+}
+
+impl PipeDrains {
+    fn both_done(&self) -> bool {
+        self.out_done.load(AtomicOrdering::SeqCst) && self.err_done.load(AtomicOrdering::SeqCst)
+    }
+
+    fn join_finished(&mut self) -> (Vec<u8>, Vec<u8>) {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        if self.out_done.load(AtomicOrdering::SeqCst) {
+            if let Some(h) = self.out_thread.take() {
+                stdout = h.join().unwrap_or_default();
+            }
+        }
+        if self.err_done.load(AtomicOrdering::SeqCst) {
+            if let Some(h) = self.err_thread.take() {
+                stderr = h.join().unwrap_or_default();
+            }
+        }
+        (stdout, stderr)
+    }
+
+    // Kill surviving group members (minus `-pid` only: the leader is already reaped),
+    // then join completed drains and detach any still blocked on an escaped fd holder.
+    fn cancel_and_drain(&mut self, pid: libc::pid_t, pgid_isolated: bool) {
+        if pgid_isolated && pid > 0 {
+            unsafe {
+                libc::kill(-pid, libc::SIGTERM);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(150);
+        while !self.both_done() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(15));
+        }
+        if !self.both_done() {
+            if pgid_isolated && pid > 0 {
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+            }
+            let deadline = Instant::now() + Duration::from_millis(250);
+            while !self.both_done() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(15));
+            }
+        }
+        let _ = self.join_finished();
+    }
+
+    fn wait_after_leader(
+        &mut self,
+        cancel: &Cancel,
+        pid: libc::pid_t,
+        pgid_isolated: bool,
+    ) -> Result<(Vec<u8>, Vec<u8>), CommandError> {
+        loop {
+            if cancel.is_cancelled() {
+                self.cancel_and_drain(pid, pgid_isolated);
+                return Err(CommandError::Canceled);
+            }
+            if self.both_done() {
+                return Ok(self.join_finished());
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+}
+
+pub fn terminate_child_process_group(
+    child: &mut Child,
+    pid: libc::pid_t,
+    pgid_isolated: bool,
+    grace: Duration,
+) {
+    let send = |sig: libc::c_int| {
+        if pid <= 0 {
+            return;
+        }
+        if pgid_isolated {
+            kill_process_group(pid, sig);
+        } else {
+            unsafe {
+                libc::kill(pid, sig);
+            }
+        }
+    };
+    send(libc::SIGTERM);
+    let deadline = Instant::now() + grace;
+    let mut exited = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                exited = true;
+                break;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => break,
+        }
+    }
+    if !exited {
+        send(libc::SIGKILL);
+        let _ = child.wait();
+        if pgid_isolated && pid > 0 {
+            wait_process_group_gone(pid, Duration::from_millis(100));
+        }
+    } else if pgid_isolated && pid > 0 && process_group_alive(pid) {
+        let deadline = Instant::now() + Duration::from_millis(50);
+        while process_group_alive(pid) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if process_group_alive(pid) {
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+            wait_process_group_gone(pid, Duration::from_millis(100));
+        }
+    }
+}
+
+pub fn wait_child_cancelable(
+    cancel: &Cancel,
+    child: &mut Child,
+    pgid_isolated: bool,
+) -> Result<ExitStatus, CommandError> {
+    let pid = child.id() as libc::pid_t;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return Ok(st),
+            Ok(None) => {
+                if cancel.is_cancelled() {
+                    terminate_child_process_group(
+                        child,
+                        pid,
+                        pgid_isolated,
+                        Duration::from_millis(250),
+                    );
+                    return Err(CommandError::Canceled);
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                terminate_child_process_group(
+                    child,
+                    pid,
+                    pgid_isolated,
+                    Duration::from_millis(250),
+                );
+                return Err(CommandError::Io(e.to_string()));
+            }
+        }
+    }
+}
+
+pub fn run_command_output_cancelable(
+    cancel: &Cancel,
+    mut cmd: Command,
+) -> Result<Output, CommandError> {
+    if cancel.is_cancelled() {
+        return Err(CommandError::Canceled);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_process_group(&mut cmd);
+    let mut child = cmd.spawn().map_err(|e| CommandError::Io(e.to_string()))?;
+    let pid = child.id() as libc::pid_t;
+    let out_done = Arc::new(AtomicBool::new(false));
+    let err_done = Arc::new(AtomicBool::new(false));
+    let out_done_thread = out_done.clone();
+    let err_done_thread = err_done.clone();
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stdout_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        out_done_thread.store(true, AtomicOrdering::SeqCst);
+        buf
+    });
+    let err_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        err_done_thread.store(true, AtomicOrdering::SeqCst);
+        buf
+    });
+    let mut drains = PipeDrains {
+        out_thread: Some(out_thread),
+        err_thread: Some(err_thread),
+        out_done,
+        err_done,
+    };
+    let wait_res = wait_child_cancelable(cancel, &mut child, true);
+    match wait_res {
+        Ok(status) => {
+            let (stdout, stderr) = drains.wait_after_leader(cancel, pid, true)?;
+            Ok(Output {
+                status,
+                stdout,
+                stderr,
+            })
+        }
+        Err(e) => {
+            drains.cancel_and_drain(pid, true);
+            Err(e)
+        }
     }
 }
 
@@ -1238,5 +1519,182 @@ mod tests {
         assert_eq!(strip_inline_comment("a='#' # c"), "a='#'");
         assert_eq!(days_in_month(2028, 2), 29);
         assert_eq!(days_in_month(2100, 2), 28);
+    }
+
+    fn poll_pidfile_nonempty(path: &Path, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if fs::read_to_string(path)
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+            {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    fn assert_group_gone(pid: libc::pid_t) {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let rc = unsafe { libc::kill(-pid, 0) };
+            if rc == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "process group {} still alive (rc={})",
+                pid,
+                rc
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn cancelable_command_cancels_sleep() {
+        let cancel = Cancel::new();
+        let c2 = cancel.clone();
+        let canceller = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            c2.cancel();
+        });
+        let start = Instant::now();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30"]);
+        let res = run_command_output_cancelable(&cancel, cmd);
+        let elapsed = start.elapsed();
+        let _ = canceller.join();
+        assert_eq!(res.unwrap_err(), CommandError::Canceled);
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "elapsed={:?}",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn cancelable_command_kills_term_ignoring_process_group() {
+        let dir = mkdir_temp("cancel-group").unwrap();
+        let pidfile = dir.join("pid");
+        let cancel = Cancel::new();
+        let c2 = cancel.clone();
+        let pidfile_c = pidfile.clone();
+        let canceller = thread::spawn(move || {
+            let _ = poll_pidfile_nonempty(&pidfile_c, Duration::from_secs(2));
+            c2.cancel();
+        });
+        let start = Instant::now();
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "trap '' TERM; sleep 30 & echo $$ > \"$1\"; wait",
+            "sh",
+        ])
+        .arg(&pidfile);
+        let res = run_command_output_cancelable(&cancel, cmd);
+        let elapsed = start.elapsed();
+        let _ = canceller.join();
+        assert_eq!(res.unwrap_err(), CommandError::Canceled);
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "elapsed={:?}",
+            elapsed
+        );
+        let pid: libc::pid_t = fs::read_to_string(&pidfile)
+            .unwrap_or_default()
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        assert!(pid > 0, "missing leader pid");
+        assert_group_gone(pid);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn terminate_cleans_group_after_leader_exits_early() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "trap '' TERM; sleep 30 & exit 0"]);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        configure_process_group(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(Some(_)) = child.try_wait() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "leader did not exit");
+            thread::sleep(Duration::from_millis(10));
+        }
+        terminate_child_process_group(&mut child, pid, true, Duration::from_millis(250));
+        assert_group_gone(pid);
+    }
+
+    #[test]
+    fn cancelable_command_joins_pipes_when_leader_exits_leaving_grandchild() {
+        let dir = mkdir_temp("cancel-early-leader").unwrap();
+        let pidfile = dir.join("pid");
+        let cancel = Cancel::new();
+        let c2 = cancel.clone();
+        let pidfile_c = pidfile.clone();
+        let canceller = thread::spawn(move || {
+            let _ = poll_pidfile_nonempty(&pidfile_c, Duration::from_secs(2));
+            c2.cancel();
+        });
+        let start = Instant::now();
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "(trap '' TERM; exec sleep 30) & echo $$ > \"$1\"; exit 0",
+            "sh",
+        ])
+        .arg(&pidfile);
+        let res = run_command_output_cancelable(&cancel, cmd);
+        let elapsed = start.elapsed();
+        let _ = canceller.join();
+        assert_eq!(res.unwrap_err(), CommandError::Canceled);
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "elapsed={:?}",
+            elapsed
+        );
+        let pid: libc::pid_t = fs::read_to_string(&pidfile)
+            .unwrap_or_default()
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        assert!(pid > 0, "missing leader pid");
+        assert_group_gone(pid);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelable_command_captures_stdout_stderr_and_status() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "printf out; printf err >&2; exit 3"]);
+        let out = run_command_output_cancelable(&Cancel::new(), cmd).unwrap();
+        assert_eq!(out.status.code(), Some(3));
+        assert_eq!(out.stdout, b"out");
+        assert_eq!(out.stderr, b"err");
+    }
+
+    #[test]
+    fn precancelled_command_fast_fails_without_executing() {
+        let dir = mkdir_temp("cancel-pre").unwrap();
+        let marker = dir.join("ran");
+        let cancel = Cancel::new();
+        cancel.cancel();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo ran > \"$1\"", "sh"]).arg(&marker);
+        let start = Instant::now();
+        let res = run_command_output_cancelable(&cancel, cmd);
+        assert_eq!(res.unwrap_err(), CommandError::Canceled);
+        assert!(start.elapsed() < Duration::from_millis(200));
+        assert!(!marker.exists(), "command executed despite precancel");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

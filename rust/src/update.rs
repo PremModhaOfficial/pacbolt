@@ -546,6 +546,16 @@ fn classify_sync_stderr<F: Fn(&str) -> bool>(
     }
 }
 
+fn run_isolated_sync_cmd(
+    cancel: &Cancel,
+    cmd: Command,
+) -> Result<std::process::Output, SyncFailure> {
+    crate::util::run_command_output_cancelable(cancel, cmd).map_err(|e| match e {
+        crate::util::CommandError::Canceled => SyncFailure::Canceled,
+        crate::util::CommandError::Io(msg) => SyncFailure::Fallback(msg),
+    })
+}
+
 fn create_isolated_sync_db(
     cancel: &Cancel,
     quiet: bool,
@@ -587,7 +597,7 @@ fn create_isolated_sync_db(
     // pacman 7+ enables Landlock + DownloadUser=alpm sandboxing when it sees euid==0
     // (which fakeroot emulates), causing `setuid(alpm)` / Landlock to fail for non-root users.
     // Pass `--disable-sandbox` (falling back for pacman < 7 if unrecognized).
-    let run_sync = |disable_sandbox: bool| -> Result<std::process::Output, String> {
+    let run_sync = |disable_sandbox: bool| -> Result<std::process::Output, SyncFailure> {
         let mut cmd = Command::new("fakeroot");
         cmd.arg("--").arg("pacman").arg("-Sy");
         if disable_sandbox {
@@ -596,17 +606,13 @@ fn create_isolated_sync_db(
         cmd.arg("--dbpath")
             .arg(&tmp_str)
             .arg("--logfile")
-            .arg("/dev/null")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|e| e.to_string())
+            .arg("/dev/null");
+        run_isolated_sync_cmd(cancel, cmd)
     };
-    let mut output = run_sync(true).map_err(SyncFailure::Fallback)?;
+    let mut output = run_sync(true)?;
     let mut stderr_text = String::from_utf8_lossy(&output.stderr).into_owned();
     if !output.status.success() && stderr_text.contains("unrecognized option '--disable-sandbox'") {
-        output = run_sync(false).map_err(SyncFailure::Fallback)?;
+        output = run_sync(false)?;
         stderr_text = String::from_utf8_lossy(&output.stderr).into_owned();
     }
     if cancel.is_cancelled() {
@@ -1322,10 +1328,19 @@ fn run_inner(
             plan_args.push("--dbpath".to_string());
             plan_args.push(db_path.clone());
         }
-        let plan_out = Command::new("pacman")
-            .args(&plan_args)
-            .output()
-            .map_err(|e| format!("pacman -Sup failed: {}", e))?;
+        let mut plan_cmd = Command::new("pacman");
+        plan_cmd.args(&plan_args);
+        let plan_out = match crate::util::run_command_output_cancelable(cancel, plan_cmd) {
+            Ok(out) => out,
+            Err(crate::util::CommandError::Canceled) => {
+                ui.push_log("plan", "context canceled");
+                ui.finish_node("plan", NodeStatus::Failed, "context canceled");
+                return Err("context canceled".to_string());
+            }
+            Err(crate::util::CommandError::Io(e)) => {
+                return Err(format!("pacman -Sup failed: {}", e));
+            }
+        };
         if !plan_out.status.success() {
             let msg = String::from_utf8_lossy(&plan_out.stderr).trim().to_string();
             let err_s = if !msg.is_empty() {
@@ -2058,5 +2073,25 @@ mod tests {
             isolated_sync_exit0_error(&exit0_gpg),
             Some(SyncFailure::Fallback(ref m)) if m.contains("GPGME")
         ));
+    }
+
+    #[test]
+    fn isolated_sync_cancel_maps_to_canceled_never_fallback() {
+        let cancel = Cancel::new();
+        cancel.cancel();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exit 0"]);
+        match run_isolated_sync_cmd(&cancel, cmd) {
+            Err(SyncFailure::Canceled) => {}
+            Err(other) => panic!("expected Canceled, got {:?}", other),
+            Ok(_) => panic!("expected Canceled, got Ok"),
+        }
+
+        let cancel = Cancel::new();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "printf ok; exit 0"]);
+        let out = run_isolated_sync_cmd(&cancel, cmd).unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"ok");
     }
 }
