@@ -86,6 +86,23 @@ pub struct LiveMirror {
     pub cooldown: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhaseKind {
+    Metadata,
+    VerifySource,
+    Build,
+    Package,
+    Install,
+    Generic,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpanPhase {
+    pub start_ms: u64,
+    pub end_ms: Option<u64>,
+    pub kind: PhaseKind,
+}
+
 #[derive(Clone, Debug)]
 pub struct TaskNode {
     pub id: String,
@@ -98,6 +115,7 @@ pub struct TaskNode {
     pub end_ms: Option<u64>,
     pub logs: Vec<String>,
     pub parent_id: Option<String>,
+    pub phases: Vec<SpanPhase>,
 }
 
 impl TaskNode {
@@ -109,6 +127,74 @@ impl TaskNode {
             NodeStatus::Queued => 0,
             NodeStatus::Running => now_ms.saturating_sub(st),
             _ => self.end_ms.unwrap_or(now_ms).saturating_sub(st),
+        }
+    }
+}
+
+fn classify_node_phase(id: &str, detail: &str) -> PhaseKind {
+    let d = detail.to_lowercase();
+    let id_l = id.to_lowercase();
+    let is_metadata_id =
+        id_l == "sync" || id_l == "plan" || id_l == "aur-check" || id_l.starts_with("aur-check");
+    let is_install_id =
+        id_l == "syu" || id_l.starts_with("alpm:") || id_l.starts_with("aur-install");
+    if is_metadata_id {
+        PhaseKind::Metadata
+    } else if is_install_id {
+        PhaseKind::Install
+    } else if d.contains("verifysource")
+        || d.contains("retrieving sources")
+        || d.contains("validating checksums")
+        || d.contains("extracting sources")
+    {
+        PhaseKind::VerifySource
+    } else if d.contains("prepare()")
+        || d.contains("build()")
+        || d.contains("check()")
+        || d.contains("pkgver()")
+        || d.contains("fakeroot")
+        || d.contains("build ·")
+        || d.contains("compiling")
+    {
+        PhaseKind::Build
+    } else if d.contains("package()")
+        || d.contains("tidying")
+        || d.contains("creating .pkg.tar")
+        || d.contains("finished making")
+    {
+        PhaseKind::Package
+    } else {
+        PhaseKind::Generic
+    }
+}
+
+fn record_node_phase(n: &mut TaskNode, now_ms: u64, kind: PhaseKind) {
+    let mut boundary = now_ms;
+    if let Some(last) = n.phases.last_mut() {
+        if last.end_ms.is_none() && last.kind == kind {
+            return;
+        }
+        boundary = now_ms
+            .max(last.start_ms)
+            .max(last.end_ms.unwrap_or(last.start_ms));
+        if last.end_ms.is_none() {
+            last.end_ms = Some(boundary);
+        }
+    }
+    if n.phases.len() >= PHASE_CAP {
+        n.phases.remove(0);
+    }
+    n.phases.push(SpanPhase {
+        start_ms: boundary,
+        end_ms: None,
+        kind,
+    });
+}
+
+fn close_node_phases(n: &mut TaskNode, now_ms: u64) {
+    if let Some(last) = n.phases.last_mut() {
+        if last.end_ms.is_none() {
+            last.end_ms = Some(now_ms.max(last.start_ms));
         }
     }
 }
@@ -153,6 +239,8 @@ impl FinishOutcome {
 }
 
 const SPEED_HISTORY_CAP: usize = 256;
+const SPEED_TIMELINE_CAP: usize = 512;
+const PHASE_CAP: usize = 64;
 const SPEED_KIB_PER_MIB: f64 = 1024.0;
 
 #[derive(Clone, Debug)]
@@ -168,6 +256,7 @@ pub struct UiState {
     pub peak_speed_mbs: f64,
     pub fetch_active: bool,
     pub speed_history: Vec<u64>, // throughput samples in KiB/s (1024 = 1.0 MiB/s) for Braille chart
+    pub speed_timeline: Vec<(u64, u64)>, // (timestamp_ms, KiB/s sample) for measured waveform bars
     pub active_workers: usize,
     pub mirror_failovers: usize,
     pub top_mirrors: Vec<LiveMirror>,
@@ -189,6 +278,7 @@ pub struct UiState {
     pub show_logs: bool,
     pub show_done: bool,
     pub show_metrics: bool,
+    pub zoom_selected: bool,
     pub suspended: bool,
     pub tick: u64,
     pub finished_ms: Option<u64>,
@@ -210,6 +300,7 @@ impl UiState {
             peak_speed_mbs: 0.0,
             fetch_active: false,
             speed_history: Vec::new(),
+            speed_timeline: Vec::new(),
             active_workers: 0,
             mirror_failovers: 0,
             top_mirrors: Vec::new(),
@@ -231,6 +322,7 @@ impl UiState {
             show_logs: false,
             show_done: true,
             show_metrics: true,
+            zoom_selected: false,
             suspended: false,
             tick: 0,
             finished_ms: None,
@@ -453,6 +545,10 @@ fn handle_key_event(s: &mut UiState, code: KeyCode, modifiers: KeyModifiers) -> 
             s.show_metrics = !s.show_metrics;
             KeyAction::Redraw
         }
+        KeyCode::Char('z') => {
+            s.zoom_selected = !s.zoom_selected;
+            KeyAction::Redraw
+        }
         KeyCode::Tab => {
             s.show_done = !s.show_done;
             s.clamp_selected();
@@ -585,8 +681,13 @@ impl UpdateUi {
             existing.label = clean_label;
             existing.accent = accent;
             existing.status = status;
-            if status == NodeStatus::Running && existing.start_ms.is_none() {
-                existing.start_ms = Some(now_ms);
+            if status == NodeStatus::Running {
+                existing.end_ms = None;
+                if existing.start_ms.is_none() {
+                    existing.start_ms = Some(now_ms);
+                }
+                let kind = classify_node_phase(id, &existing.detail);
+                record_node_phase(existing, now_ms, kind);
             }
             return;
         }
@@ -605,7 +706,14 @@ impl UpdateUi {
             end_ms: None,
             logs: Vec::new(),
             parent_id: None,
+            phases: Vec::new(),
         });
+        if status == NodeStatus::Running {
+            let kind = classify_node_phase(id, "");
+            if let Some(n) = s.nodes.last_mut() {
+                record_node_phase(n, now_ms, kind);
+            }
+        }
     }
 
     pub fn start_node(&self, id: &str, detail: &str) {
@@ -620,6 +728,8 @@ impl UpdateUi {
             if !detail.is_empty() {
                 n.detail = sanitize_display_text(detail);
             }
+            let kind = classify_node_phase(id, &n.detail);
+            record_node_phase(n, now_ms, kind);
         }
         if let Some(vis_pos) = s
             .visible_indices()
@@ -632,8 +742,13 @@ impl UpdateUi {
 
     pub fn update_detail(&self, id: &str, detail: &str) {
         let mut s = self.state.lock().unwrap();
+        let now_ms = s.now_ms();
         if let Some(n) = s.nodes.iter_mut().find(|n| n.id == id) {
             n.detail = sanitize_display_text(detail);
+            if n.status == NodeStatus::Running {
+                let kind = classify_node_phase(id, &n.detail);
+                record_node_phase(n, now_ms, kind);
+            }
         }
     }
 
@@ -673,6 +788,7 @@ impl UpdateUi {
             if !detail.is_empty() {
                 n.detail = sanitize_display_text(detail);
             }
+            close_node_phases(n, now_ms);
             if status == NodeStatus::Failed {
                 n.accent = Accent::Red;
                 s.show_logs = true;
@@ -720,6 +836,7 @@ impl UpdateUi {
             end_ms: Some(clamped_end),
             logs: Vec::new(),
             parent_id: Some(after_id.to_string()),
+            phases: Vec::new(),
         };
         if let Some(anchor) = s.nodes.iter().position(|n| n.id == after_id) {
             let mut insert_at = anchor + 1;
@@ -780,6 +897,16 @@ impl UpdateUi {
             s.speed_history.drain(..overflow);
         }
         s.speed_history.push(sample);
+        let timeline_now = s.now_ms();
+        let overflow_timeline = s
+            .speed_timeline
+            .len()
+            .saturating_add(1)
+            .saturating_sub(SPEED_TIMELINE_CAP);
+        if overflow_timeline > 0 {
+            s.speed_timeline.drain(..overflow_timeline);
+        }
+        s.speed_timeline.push((timeline_now, sample));
         s.failed_cnt = failed;
         s.active_workers = active_workers;
         s.mirror_failovers = mirror_failovers;
@@ -1425,53 +1552,59 @@ fn compute_eta(bytes_done: i64, bytes_total: i64, speed_mbs: f64) -> Option<Stri
     Some(fmt_dur_ms(eta_ms))
 }
 
-fn build_ruler(bar_w: usize, mid_lbl: &str, end_lbl: &str) -> String {
+fn place_ruler_label(cells: &mut [char], col: usize, text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() || chars.len() > cells.len() {
+        return false;
+    }
+    let start = col.min(cells.len() - chars.len());
+    if cells[start..start + chars.len()].iter().any(|&c| c != ' ') {
+        return false;
+    }
+    for (i, c) in chars.into_iter().enumerate() {
+        cells[start + i] = c;
+    }
+    true
+}
+
+fn place_ruler_centered(cells: &mut [char], text: &str, pct: usize) {
+    let len = disp_width(text);
+    if len == 0 || len > cells.len() {
+        return;
+    }
+    let target = cells.len().saturating_mul(pct) / 100;
+    let col = target
+        .saturating_sub(len / 2)
+        .min(cells.len().saturating_sub(len));
+    let _ = place_ruler_label(cells, col, text);
+}
+
+fn build_ruler_range(bar_w: usize, view_start_ms: u64, view_end_ms: u64) -> String {
     if bar_w == 0 {
         return String::new();
     }
-    if bar_w <= 2 {
-        return trunc_display("0s", bar_w);
-    }
-    let end_w = disp_width(end_lbl);
-    if 2 + 1 + end_w > bar_w {
-        let max_end = bar_w.saturating_sub(2);
-        return format!("0s{}", trunc_display(end_lbl, max_end));
-    }
-    let mut pad1 = (bar_w / 2).saturating_sub(2);
-    pad1 = pad1.min(bar_w.saturating_sub(2 + 1 + end_w));
-    let room_mid = bar_w.saturating_sub(2 + pad1 + 1 + end_w);
-    let mut mid = if disp_width(mid_lbl) <= room_mid {
-        mid_lbl.to_string()
-    } else if room_mid >= 2 {
-        trunc_display(mid_lbl, room_mid)
-    } else {
-        String::new()
+    let span = view_end_ms.saturating_sub(view_start_ms);
+    let pct_label = |pct: u128| -> String {
+        let offset = (span as u128 * pct / 100) as u64;
+        fmt_dur_ms(view_start_ms.saturating_add(offset))
     };
-    if mid.is_empty() && pad1 > 0 {
-        pad1 = pad1.min(bar_w.saturating_sub(2 + end_w));
+    let start_lbl = trunc_display(&fmt_dur_ms(view_start_ms), bar_w);
+    let end_lbl = trunc_display(&fmt_dur_ms(view_end_ms), bar_w);
+    let mut cells = vec![' '; bar_w];
+    let start_chars: Vec<char> = start_lbl.chars().collect();
+    for (i, &c) in start_chars.iter().enumerate().take(bar_w) {
+        cells[i] = c;
     }
-    let mut pad2 = bar_w.saturating_sub(2 + pad1 + disp_width(&mid) + end_w);
-    if pad2 == 0 && !mid.is_empty() {
-        if pad1 > 0 {
-            pad1 -= 1;
-            pad2 = 1;
-        } else {
-            let cur_w = disp_width(&mid);
-            if cur_w > 1 {
-                mid = trunc_display(&mid, cur_w - 1);
-            } else {
-                mid.clear();
-            }
-            pad2 = 1;
-        }
+    let end_w = end_lbl.chars().count();
+    let _ = place_ruler_label(&mut cells, bar_w.saturating_sub(end_w), &end_lbl);
+    if bar_w >= 42 {
+        place_ruler_centered(&mut cells, &pct_label(25), 25);
+        place_ruler_centered(&mut cells, &pct_label(50), 50);
+        place_ruler_centered(&mut cells, &pct_label(75), 75);
+    } else {
+        place_ruler_centered(&mut cells, &pct_label(50), 50);
     }
-    format!(
-        "0s{}{}{}{}",
-        " ".repeat(pad1),
-        mid,
-        " ".repeat(pad2),
-        end_lbl
-    )
+    cells.into_iter().collect()
 }
 
 fn outcome_badge_style(kind: FinishKind) -> (&'static str, Color) {
@@ -1908,6 +2041,489 @@ fn braille_gradient_color(row_from_bottom: usize, cell_dots: u8, total_dot_rows:
     } else {
         BRAILLE_COLOR_HIGH
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CanvasCell {
+    ch: char,
+    fg: Option<Color>,
+    bold: bool,
+}
+
+fn blank_canvas(width: usize, bold: bool) -> Vec<CanvasCell> {
+    vec![
+        CanvasCell {
+            ch: ' ',
+            fg: None,
+            bold,
+        };
+        width
+    ]
+}
+
+fn canvas_cell_span(cell: &CanvasCell, base: Style) -> Span<'static> {
+    let mut style = base;
+    if let Some(fg) = cell.fg {
+        style = style.fg(fg);
+    }
+    if cell.bold {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    Span::styled(cell.ch.to_string(), style)
+}
+
+fn clipped_dot_range(
+    st_ms: u64,
+    en_ms: u64,
+    view_start_ms: u64,
+    view_end_ms: u64,
+    total_dots: usize,
+) -> Option<(usize, usize)> {
+    if total_dots == 0
+        || view_end_ms <= view_start_ms
+        || en_ms <= view_start_ms
+        || st_ms >= view_end_ms
+    {
+        return None;
+    }
+    let st = st_ms.max(view_start_ms);
+    let en = en_ms.min(view_end_ms).max(st);
+    let span = (view_end_ms - view_start_ms) as u128;
+    let st_rel = (st - view_start_ms) as u128;
+    let en_rel = (en - view_start_ms) as u128;
+    let st_dot = ((st_rel * total_dots as u128) / span).min(total_dots as u128) as usize;
+    if st_dot >= total_dots {
+        return None;
+    }
+    let mut en_dot = (en_rel * total_dots as u128)
+        .div_ceil(span)
+        .min(total_dots as u128) as usize;
+    if en_dot <= st_dot {
+        en_dot = (st_dot + 1).min(total_dots);
+    }
+    if en_dot <= st_dot {
+        return None;
+    }
+    Some((st_dot, en_dot))
+}
+
+fn dot_col_timestamp(k: usize, view_start_ms: u64, view_end_ms: u64, total_dots: usize) -> u64 {
+    if total_dots == 0 {
+        return view_start_ms;
+    }
+    let span = view_end_ms.saturating_sub(view_start_ms) as u128;
+    let offset = (span * k as u128) / total_dots as u128;
+    view_start_ms.saturating_add(offset as u64)
+}
+
+fn phase_rank(kind: PhaseKind) -> u8 {
+    match kind {
+        PhaseKind::Metadata => 0,
+        PhaseKind::VerifySource => 1,
+        PhaseKind::Build => 2,
+        PhaseKind::Package => 3,
+        PhaseKind::Install => 4,
+        PhaseKind::Generic => 4,
+    }
+}
+
+fn phase_dot_mask(kind: PhaseKind, is_left: bool) -> u8 {
+    match kind {
+        PhaseKind::VerifySource => {
+            if is_left {
+                0x44
+            } else {
+                0xA0
+            }
+        }
+        PhaseKind::Build | PhaseKind::Install | PhaseKind::Generic => {
+            if is_left {
+                0x47
+            } else {
+                0xB8
+            }
+        }
+        PhaseKind::Package => {
+            if is_left {
+                0x46
+            } else {
+                0xB0
+            }
+        }
+        PhaseKind::Metadata => {
+            if is_left {
+                0x06
+            } else {
+                0x30
+            }
+        }
+    }
+}
+
+fn phase_color(kind: PhaseKind, node_accent: Color) -> Color {
+    match kind {
+        PhaseKind::VerifySource => Accent::Amber.color(),
+        PhaseKind::Build => Accent::Magenta.color(),
+        PhaseKind::Package => Accent::Cyan.color(),
+        PhaseKind::Metadata | PhaseKind::Install | PhaseKind::Generic => node_accent,
+    }
+}
+
+fn node_phase_at(n: &TaskNode, t: u64) -> PhaseKind {
+    if let Some(first) = n.phases.first() {
+        if t < first.start_ms {
+            return first.kind;
+        }
+    }
+    let mut chosen = n
+        .phases
+        .first()
+        .map(|p| p.kind)
+        .unwrap_or(PhaseKind::Generic);
+    for p in &n.phases {
+        if p.start_ms <= t {
+            chosen = p.kind;
+            if p.end_ms.is_none_or(|e| t < e) {
+                return p.kind;
+            }
+        }
+    }
+    chosen
+}
+
+#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+fn build_braille_canvas_row(
+    s: &UiState,
+    n: &TaskNode,
+    now_ms: u64,
+    view_start_ms: u64,
+    view_end_ms: u64,
+    bar_w: usize,
+    is_parent: bool,
+    is_bottleneck: bool,
+) -> Vec<CanvasCell> {
+    if bar_w == 0 {
+        return Vec::new();
+    }
+    if n.status == NodeStatus::Queued {
+        return blank_canvas(bar_w, is_bottleneck);
+    }
+    let total_dots = bar_w * 2;
+    let Some(start_ms) = n.start_ms else {
+        return blank_canvas(bar_w, is_bottleneck);
+    };
+    if view_end_ms <= view_start_ms {
+        return blank_canvas(bar_w, is_bottleneck);
+    }
+    let end_ms = n.end_ms.unwrap_or(now_ms).max(start_ms);
+    let range = clipped_dot_range(start_ms, end_ms, view_start_ms, view_end_ms, total_dots);
+    let mut sub_mask = vec![0u8; total_dots];
+    let mut sub_color: Vec<Option<Color>> = vec![None; total_dots];
+    let mut sub_rank = vec![0u8; total_dots];
+    let accent_color = n.accent.color();
+
+    if let Some((st_dot, en_dot)) = range {
+        if is_parent {
+            for k in st_dot..en_dot {
+                let is_left = k.is_multiple_of(2);
+                let is_start = k == st_dot;
+                let is_end = k + 1 == en_dot;
+                let mask = if is_start || is_end {
+                    if is_left {
+                        0x47
+                    } else {
+                        0xB8
+                    }
+                } else if is_left {
+                    0x01
+                } else {
+                    0x08
+                };
+                sub_mask[k] = mask;
+                sub_color[k] = Some(accent_color);
+                sub_rank[k] = 1;
+            }
+        } else if n.id == "fetch" {
+            let active = en_dot - st_dot;
+            let timeline: Vec<(u64, u64)> = s
+                .speed_timeline
+                .iter()
+                .copied()
+                .filter(|&(t, _)| t >= start_ms && t <= end_ms)
+                .collect();
+            let history_has_nonzero = s.speed_history.iter().any(|&v| v > 0);
+            let mut times: Vec<u64> = Vec::new();
+            let mut vals: Vec<u64> = Vec::new();
+            let mut use_times = false;
+            if !timeline.is_empty() {
+                for &(t, v) in &timeline {
+                    times.push(t);
+                    vals.push(v);
+                }
+                use_times = true;
+            } else if !s.speed_timeline.is_empty() {
+                for &(t, v) in &s.speed_timeline {
+                    times.push(t);
+                    vals.push(v);
+                }
+                use_times = true;
+            } else if history_has_nonzero {
+                vals = s.speed_history.clone();
+            }
+            let peak = vals.iter().copied().max().unwrap_or(0);
+            for j in 0..active {
+                let k = st_dot + j;
+                let val = if vals.is_empty() || peak == 0 {
+                    0
+                } else if use_times && times.len() == vals.len() {
+                    let t = dot_col_timestamp(k, view_start_ms, view_end_ms, total_dots)
+                        .clamp(start_ms, end_ms);
+                    let idx = times.iter().rposition(|&ts| ts <= t).unwrap_or(0);
+                    vals[idx.min(vals.len() - 1)]
+                } else {
+                    let idx = ((j as u128 * vals.len() as u128) / active.max(1) as u128) as usize;
+                    vals[idx.min(vals.len() - 1)]
+                };
+                let dots = if val == 0 {
+                    1u8
+                } else {
+                    scale_sample_to_dots(val, peak, 4).clamp(1, 4) as u8
+                };
+                let is_left = k.is_multiple_of(2);
+                sub_mask[k] = braille_col_mask(
+                    dots,
+                    if is_left {
+                        &BRAILLE_LEFT_DOTS
+                    } else {
+                        &BRAILLE_RIGHT_DOTS
+                    },
+                );
+                sub_color[k] = Some(braille_gradient_color(0, dots, 4));
+                sub_rank[k] = dots;
+            }
+        } else {
+            let distinct_phase_kinds = {
+                let mut kinds: Vec<PhaseKind> = Vec::new();
+                for p in &n.phases {
+                    if !kinds.contains(&p.kind) {
+                        kinds.push(p.kind);
+                    }
+                }
+                kinds.len()
+            };
+            if !n.phases.is_empty() && distinct_phase_kinds >= 2 {
+                for k in st_dot..en_dot {
+                    let t = dot_col_timestamp(k, view_start_ms, view_end_ms, total_dots);
+                    let kind = node_phase_at(n, t);
+                    let is_left = k.is_multiple_of(2);
+                    let is_playhead_edge = n.status == NodeStatus::Running && k + 1 == en_dot;
+                    sub_mask[k] = if is_playhead_edge {
+                        if is_left {
+                            0x47
+                        } else {
+                            0xB8
+                        }
+                    } else {
+                        phase_dot_mask(kind, is_left)
+                    };
+                    sub_color[k] = Some(phase_color(kind, accent_color));
+                    sub_rank[k] = phase_rank(kind);
+                }
+            } else {
+                let metadata = classify_node_phase(&n.id, &n.detail) == PhaseKind::Metadata;
+                for k in st_dot..en_dot {
+                    let is_left = k.is_multiple_of(2);
+                    let mask = if metadata {
+                        if is_left {
+                            0x06
+                        } else {
+                            0x30
+                        }
+                    } else if n.status == NodeStatus::Running {
+                        if k + 1 == en_dot {
+                            if is_left {
+                                0x47
+                            } else {
+                                0xB8
+                            }
+                        } else if is_left {
+                            0x05
+                        } else {
+                            0x90
+                        }
+                    } else if is_left {
+                        0x47
+                    } else {
+                        0xB8
+                    };
+                    sub_mask[k] = mask;
+                    sub_color[k] = Some(accent_color);
+                    sub_rank[k] = 1;
+                }
+            }
+        }
+    }
+
+    let grid_25 = (total_dots as u128 * 25 / 100) as usize;
+    let grid_50 = (total_dots as u128 * 50 / 100) as usize;
+    let grid_75 = (total_dots as u128 * 75 / 100) as usize;
+
+    let mut out = Vec::with_capacity(bar_w);
+    for c in 0..bar_w {
+        let lk = c * 2;
+        let rk = lk + 1;
+        let lm = sub_mask[lk];
+        let rm = sub_mask[rk];
+        let mask = lm | rm;
+        if mask != 0 {
+            let color = if lm != 0 && rm != 0 {
+                if sub_rank[rk] > sub_rank[lk] {
+                    sub_color[rk]
+                } else {
+                    sub_color[lk]
+                }
+            } else if lm != 0 {
+                sub_color[lk]
+            } else {
+                sub_color[rk]
+            };
+            let ch = char::from_u32(BRAILLE_BASE | u32::from(mask)).unwrap_or('\u{2800}');
+            out.push(CanvasCell {
+                ch,
+                fg: Some(color.unwrap_or(accent_color)),
+                bold: is_bottleneck,
+            });
+        } else {
+            let left_grid = lk == grid_25 || lk == grid_50 || lk == grid_75;
+            let right_grid = rk == grid_25 || rk == grid_50 || rk == grid_75;
+            if left_grid {
+                out.push(CanvasCell {
+                    ch: '\u{2802}',
+                    fg: Some(Color::DarkGray),
+                    bold: is_bottleneck,
+                });
+            } else if right_grid {
+                out.push(CanvasCell {
+                    ch: '\u{2810}',
+                    fg: Some(Color::DarkGray),
+                    bold: is_bottleneck,
+                });
+            } else {
+                out.push(CanvasCell {
+                    ch: ' ',
+                    fg: None,
+                    bold: is_bottleneck,
+                });
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+fn build_concurrency_strip(
+    s: &UiState,
+    vis: &[usize],
+    parent_ids: &[String],
+    now_ms: u64,
+    view_start_ms: u64,
+    view_end_ms: u64,
+    bar_w: usize,
+) -> (Vec<CanvasCell>, usize) {
+    if bar_w == 0 {
+        return (Vec::new(), 0);
+    }
+    let total_dots = bar_w * 2;
+    let mut counts = vec![0usize; total_dots];
+    for &idx in vis {
+        let n = &s.nodes[idx];
+        if n.status == NodeStatus::Queued || parent_ids.iter().any(|p| p == &n.id) {
+            continue;
+        }
+        let Some(st) = n.start_ms else {
+            continue;
+        };
+        let en = n.end_ms.unwrap_or(now_ms).max(st);
+        if let Some((sd, ed)) = clipped_dot_range(st, en, view_start_ms, view_end_ms, total_dots) {
+            for k in sd..ed {
+                counts[k] += 1;
+            }
+        }
+    }
+    let peak = counts.iter().copied().max().unwrap_or(0);
+    let mut cells = Vec::with_capacity(bar_w);
+    for c in 0..bar_w {
+        let ld = counts[c * 2].min(4) as u8;
+        let rd = counts[c * 2 + 1].min(4) as u8;
+        if ld == 0 && rd == 0 {
+            cells.push(CanvasCell {
+                ch: ' ',
+                fg: None,
+                bold: false,
+            });
+        } else {
+            let maxd = ld.max(rd);
+            cells.push(CanvasCell {
+                ch: braille_cell(ld, rd),
+                fg: Some(braille_gradient_color(0, maxd, 4)),
+                bold: false,
+            });
+        }
+    }
+    (cells, peak)
+}
+
+fn compute_waterfall_viewport(s: &UiState, now_ms: u64, total_span_ms: u64) -> (u64, u64, bool) {
+    if !s.zoom_selected || total_span_ms == 0 {
+        return (0, total_span_ms, false);
+    }
+    let vis = s.visible_indices();
+    let Some(&idx) = vis.get(s.selected) else {
+        return (0, total_span_ms, false);
+    };
+    let node = &s.nodes[idx];
+    let Some(st) = node.start_ms else {
+        return (0, total_span_ms, false);
+    };
+    let mut min_st = st.min(total_span_ms);
+    let mut max_en = node
+        .end_ms
+        .unwrap_or(now_ms)
+        .max(st)
+        .min(total_span_ms)
+        .max(min_st);
+    for child in &s.nodes {
+        if child.parent_id.as_deref() == Some(node.id.as_str())
+            && child.status != NodeStatus::Queued
+        {
+            if let Some(cst) = child.start_ms {
+                let cst = cst.min(total_span_ms);
+                let cen = child.end_ms.unwrap_or(now_ms).max(cst).min(total_span_ms);
+                min_st = min_st.min(cst);
+                max_en = max_en.max(cen);
+            }
+        }
+    }
+    let span = max_en.saturating_sub(min_st);
+    let pad = ((span as u128 * 5 / 100) as u64).max(1);
+    let mut vstart = min_st.saturating_sub(pad).min(total_span_ms);
+    let mut vend = max_en.saturating_add(pad).min(total_span_ms);
+    if vend <= vstart {
+        vend = vstart.saturating_add(1).min(total_span_ms);
+        if vend <= vstart {
+            vstart = total_span_ms.saturating_sub(1);
+        }
+    }
+    let min_window = 10u64.min(total_span_ms);
+    if vend.saturating_sub(vstart) < min_window {
+        let center = vstart + (vend.saturating_sub(vstart)) / 2;
+        vstart = center.saturating_sub(min_window / 2);
+        vend = vstart.saturating_add(min_window).min(total_span_ms);
+        if vend.saturating_sub(vstart) < min_window {
+            vstart = vend.saturating_sub(min_window);
+        }
+    }
+    (vstart, vend, true)
 }
 
 fn format_speed_tick(kib_s: f64, use_kib: bool) -> String {
@@ -2425,8 +3041,7 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
         let left_m_inner = m_split[0].width.saturating_sub(2) as usize;
         let right_m_inner = m_split[1].width.saturating_sub(2) as usize;
         let right_m_inner_h = m_split[1].height.saturating_sub(2) as usize;
-        let has_braille =
-            s.fetch_active && !s.speed_history.is_empty() && s.speed_history.iter().any(|&v| v > 0);
+        let has_braille = !s.speed_history.is_empty() && s.speed_history.iter().any(|&v| v > 0);
         let raw_left_title = if has_braille {
             let axis_w = if left_m_inner >= BRAILLE_AXIS_MIN_INNER_W {
                 BRAILLE_AXIS_WIDTH
@@ -2445,21 +3060,35 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
                 let sum: u128 = vis.iter().map(|&v| u128::from(v)).sum();
                 (sum as f64 / vis.len() as f64) / SPEED_KIB_PER_MIB
             };
-            if left_m_inner >= 62 {
+            if s.fetch_active {
+                if left_m_inner >= 62 {
+                    format!(
+                        " TELEMETRY · {:.1} MiB/s · avg {:.1} · peak {:.1} · cache {:.0}% · fail {} ",
+                        s.speed_mbs, avg_mbs, s.peak_speed_mbs, cache_pct, s.mirror_failovers
+                    )
+                } else if left_m_inner >= 42 {
+                    format!(
+                        " TELEMETRY · {:.1} · avg {:.1} · peak {:.1} MiB/s ",
+                        s.speed_mbs, avg_mbs, s.peak_speed_mbs
+                    )
+                } else {
+                    format!(
+                        " TELEMETRY · {:.1}/{:.1} MiB/s ",
+                        s.speed_mbs, s.peak_speed_mbs
+                    )
+                }
+            } else if left_m_inner >= 56 {
                 format!(
-                    " TELEMETRY · {:.1} MiB/s · avg {:.1} · peak {:.1} · cache {:.0}% · fail {} ",
-                    s.speed_mbs, avg_mbs, s.peak_speed_mbs, cache_pct, s.mirror_failovers
+                    " TELEMETRY · avg {:.1} · peak {:.1} MiB/s · cache {:.0}% · fail {} ",
+                    avg_mbs, s.peak_speed_mbs, cache_pct, s.mirror_failovers
                 )
-            } else if left_m_inner >= 42 {
+            } else if left_m_inner >= 36 {
                 format!(
-                    " TELEMETRY · {:.1} · avg {:.1} · peak {:.1} MiB/s ",
-                    s.speed_mbs, avg_mbs, s.peak_speed_mbs
+                    " TELEMETRY · avg {:.1} · peak {:.1} MiB/s ",
+                    avg_mbs, s.peak_speed_mbs
                 )
             } else {
-                format!(
-                    " TELEMETRY · {:.1}/{:.1} MiB/s ",
-                    s.speed_mbs, s.peak_speed_mbs
-                )
+                format!(" TELEMETRY · peak {:.1} MiB/s ", s.peak_speed_mbs)
             }
         } else {
             format!(
@@ -2675,9 +3304,13 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
     let tag_col = 8usize.min(right_inner_w.saturating_sub(3 + dur_w_col + 1));
     let bar_w = right_inner_w.saturating_sub(tag_col + 3 + dur_w_col);
 
-    let mid_lbl = fmt_dur_ms(total_span_ms / 2);
-    let end_lbl = fmt_dur_ms(total_span_ms);
-    let ruler_text = build_ruler(bar_w, &mid_lbl, &end_lbl);
+    let parent_ids: Vec<String> = vis
+        .iter()
+        .filter_map(|&i| s.nodes[i].parent_id.clone())
+        .collect();
+    let insights = compute_run_insights(s);
+    let (view_start_ms, view_end_ms, zoomed) = compute_waterfall_viewport(s, now_ms, total_span_ms);
+    let ruler_text = build_ruler_range(bar_w, view_start_ms, view_end_ms);
     left_lines.push(budget_line(
         Line::from(Span::styled(
             format!(
@@ -2699,6 +3332,38 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
         ]),
         right_inner_w,
     ));
+
+    let (strip_cells, peak_parallel) = build_concurrency_strip(
+        s,
+        &vis,
+        &parent_ids,
+        now_ms,
+        view_start_ms,
+        view_end_ms,
+        bar_w,
+    );
+    let pipeline_summary = if peak_parallel <= 1 {
+        " Pipeline · serial".to_string()
+    } else {
+        format!(" Pipeline · max {}× parallel", peak_parallel)
+    };
+    left_lines.push(budget_line(
+        Line::from(Span::styled(
+            pipeline_summary,
+            Style::default().fg(Color::DarkGray),
+        )),
+        left_inner_w,
+    ));
+    let mut strip_spans: Vec<Span> = vec![Span::raw(" ".repeat(tag_col + 2))];
+    for cell in &strip_cells {
+        strip_spans.push(canvas_cell_span(cell, Style::default()));
+    }
+    let strip_used = tag_col + 2 + strip_cells.len();
+    let strip_pad = right_inner_w.saturating_sub(strip_used);
+    if strip_pad > 0 {
+        strip_spans.push(Span::raw(" ".repeat(strip_pad)));
+    }
+    right_lines.push(budget_line(Line::from(strip_spans), right_inner_w));
 
     let mut selected_line_idx = 0usize;
     for (pos, &idx) in vis.iter().enumerate() {
@@ -2759,41 +3424,34 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
             ));
         }
 
-        let (start_col, span_cols) = match n.start_ms {
-            None => (0, 0),
-            Some(st_ms) if n.status != NodeStatus::Queued && bar_w > 0 => {
-                let st_c = ((st_ms as f64 / total_span_ms as f64) * bar_w as f64) as usize;
-                let en_ms = n.end_ms.unwrap_or(now_ms).max(st_ms);
-                let en_c = (((en_ms as f64 / total_span_ms as f64) * bar_w as f64).ceil() as usize)
-                    .min(bar_w);
-                let sc = st_c.min(bar_w.saturating_sub(1));
-                let sp = en_c.saturating_sub(sc).max(1).min(bar_w - sc);
-                (sc, sp)
-            }
-            _ => (0, 0),
-        };
-        let bar_ch = if n.status == NodeStatus::Running {
-            "▓"
-        } else {
-            "█"
-        };
+        let is_parent = parent_ids.iter().any(|p| p == &n.id);
+        let is_bottleneck = insights
+            .bottleneck
+            .as_ref()
+            .is_some_and(|b| (b.tag == n.tag && b.label == n.label) || b.label == n.id);
+        let canvas = build_braille_canvas_row(
+            s,
+            n,
+            now_ms,
+            view_start_ms,
+            view_end_ms,
+            bar_w,
+            is_parent,
+            is_bottleneck,
+        );
         let short_tag = pad_display_right(n.tag.trim_matches(|c| c == '[' || c == ']'), tag_col);
-        right_lines.push(budget_line(
-            Line::from(vec![
-                Span::styled(format!(" {} ", short_tag), row_bg.fg(Color::DarkGray)),
-                Span::styled(" ".repeat(start_col), row_bg),
-                Span::styled(bar_ch.repeat(span_cols), row_bg.fg(n.accent.color())),
-                Span::styled(
-                    " ".repeat(bar_w.saturating_sub(start_col + span_cols)),
-                    row_bg,
-                ),
-                Span::styled(
-                    format!(" {}", pad_display_left(&dur_str, dur_w_col)),
-                    row_bg.fg(Color::DarkGray),
-                ),
-            ]),
-            right_inner_w,
+        let mut row_spans: Vec<Span> = vec![Span::styled(
+            format!(" {} ", short_tag),
+            row_bg.fg(Color::DarkGray),
+        )];
+        for cell in &canvas {
+            row_spans.push(canvas_cell_span(cell, row_bg));
+        }
+        row_spans.push(Span::styled(
+            format!(" {}", pad_display_left(&dur_str, dur_w_col)),
+            row_bg.fg(Color::DarkGray),
         ));
+        right_lines.push(budget_line(Line::from(row_spans), right_inner_w));
 
         if !n.detail.is_empty()
             && (is_sel
@@ -2838,7 +3496,21 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
         " ACTIVE NOM TREE "
     };
     let right_pane_title = if completed_outcome.is_some() {
-        format!(" FINAL WATERFALL (0s → {}) ", fmt_dur_ms(total_span_ms))
+        if zoomed {
+            format!(
+                " FINAL WATERFALL · ZOOM {} → {} ",
+                fmt_dur_ms(view_start_ms),
+                fmt_dur_ms(view_end_ms)
+            )
+        } else {
+            format!(" FINAL WATERFALL (0s → {}) ", fmt_dur_ms(total_span_ms))
+        }
+    } else if zoomed {
+        format!(
+            " LIVE WATERFALL · ZOOM {} → {} ",
+            fmt_dur_ms(view_start_ms),
+            fmt_dur_ms(view_end_ms)
+        )
     } else {
         format!(" LIVE WATERFALL (0s → {}) ", fmt_dur_ms(total_span_ms))
     };
@@ -2922,6 +3594,11 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
     }
 
     // 5. Footer Keybinding Strip
+    let zoom_label = if s.zoom_selected {
+        " unzoom "
+    } else {
+        " zoom "
+    };
     let footer_line = if let Some(outcome) = completed_outcome {
         let (_, exit_color) = outcome_badge_style(outcome.kind());
         let lead = if area.width >= 81 {
@@ -2958,6 +3635,13 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
                 ),
                 Span::styled(" telemetry  ", Style::default().fg(Color::DarkGray)),
                 Span::styled(
+                    "[z]",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(zoom_label, Style::default().fg(Color::DarkGray)),
+                Span::styled(
                     "[Tab]",
                     Style::default()
                         .fg(Color::Cyan)
@@ -2976,21 +3660,35 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
                         .fg(Color::Cyan)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(" select  ", Style::default().fg(Color::DarkGray)),
+                Span::styled(" select ", Style::default().fg(Color::DarkGray)),
                 Span::styled(
                     "[Enter/l]",
                     Style::default()
                         .fg(Color::Cyan)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(" peek log  ", Style::default().fg(Color::DarkGray)),
+                Span::styled(" peek log ", Style::default().fg(Color::DarkGray)),
                 Span::styled(
                     "[m]",
                     Style::default()
                         .fg(Color::Cyan)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(" telemetry  ", Style::default().fg(Color::DarkGray)),
+                Span::styled(" telemetry ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    "[q/Ctrl-C]",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" cancel ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    "[z]",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(zoom_label, Style::default().fg(Color::DarkGray)),
                 Span::styled(
                     "[Tab]",
                     Style::default()
@@ -2998,13 +3696,6 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(" whisper  ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    "[q/Ctrl-C]",
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" cancel", Style::default().fg(Color::DarkGray)),
             ]),
             area.width as usize,
         )
@@ -3297,6 +3988,7 @@ mod tests {
             end_ms: Some(1200),
             logs: vec!["synced core, extra".to_string()],
             parent_id: None,
+            phases: Vec::new(),
         });
         s.nodes.push(TaskNode {
             id: "aur-pkg:paru-bin".to_string(),
@@ -3309,6 +4001,7 @@ mod tests {
             end_ms: None,
             logs: vec!["==> Starting build()...".to_string()],
             parent_id: None,
+            phases: Vec::new(),
         });
         s.show_logs = true;
         s.selected = 1;
@@ -3366,6 +4059,7 @@ mod tests {
             end_ms: end,
             logs: Vec::new(),
             parent_id: None,
+            phases: Vec::new(),
         }
     }
 
@@ -3490,6 +4184,7 @@ mod tests {
             end_ms: None,
             logs: vec!["log line with control \x1b[31mred\x1b[0m chars".to_string()],
             parent_id: None,
+            phases: Vec::new(),
         });
         s.show_logs = true;
         s.selected = 0;
@@ -3574,7 +4269,7 @@ mod tests {
         assert!(!text.contains("AUR: built"));
 
         s.fetch_active = false;
-        s.speed_mbs = 19.4; // stale speed must be gated off by fetch_active
+        s.speed_mbs = 19.4; // stale speed must not be shown next to the persisted chart
         let buf = render_buf(&s, 145, 36);
         let text = buf_text(&buf);
         assert!(
@@ -3585,8 +4280,24 @@ mod tests {
         let header_row = buf_row(&buf, 1);
         assert!(header_row.contains("L1/2"), "{}", header_row);
         assert!(!header_row.contains("MiB/s"), "{}", header_row);
-        assert!(text.matches("workers: 1").count() >= 2);
+        assert!(text.contains("TELEMETRY \u{b7} avg 12.2"), "{}", text);
+        assert!(text.contains("peak 21.0 MiB/s"), "{}", text);
+        assert!(!text.contains("19.4 MiB/s"), "{}", text);
+        assert!(
+            text.chars().any(|c| ('\u{2801}'..='\u{28FF}').contains(&c)),
+            "persisted Braille telemetry chart missing:\n{}",
+            text
+        );
+        assert_eq!(text.matches("workers: 1").count(), 1);
         assert!(!text.contains("workers: 3"));
+
+        // Empty speed_history still falls back to the workers placeholder on both panels.
+        let saved_history = s.speed_history.clone();
+        s.speed_history.clear();
+        let buf = render_buf(&s, 145, 36);
+        let text = buf_text(&buf);
+        assert!(text.matches("workers: 1").count() >= 2, "{}", text);
+        s.speed_history = saved_history;
 
         // When aur_layer_total is 0, never fabricate L0/1.
         s.aur_layer_total = 0;
@@ -4109,6 +4820,7 @@ mod tests {
                 end_ms: Some(25_000),
                 logs: Vec::new(),
                 parent_id: Some("syu".to_string()),
+                phases: Vec::new(),
             },
         ];
         let ins2 = compute_run_insights(&s2);
@@ -4180,6 +4892,7 @@ mod tests {
                 end_ms: Some(1_100),
                 logs: vec!["synced core, extra, multilib".to_string()],
                 parent_id: None,
+                phases: Vec::new(),
             },
             TaskNode {
                 id: "fetch".to_string(),
@@ -4192,6 +4905,7 @@ mod tests {
                 end_ms: Some(7_200),
                 logs: vec!["Done in 6.1s: 11 downloaded, 3 cached".to_string()],
                 parent_id: None,
+                phases: Vec::new(),
             },
             TaskNode {
                 id: "syu".to_string(),
@@ -4204,6 +4918,7 @@ mod tests {
                 end_ms: Some(14_600),
                 logs: vec!["atomic install complete".to_string()],
                 parent_id: None,
+                phases: Vec::new(),
             },
             TaskNode {
                 id: "aur-pkg:paru-bin".to_string(),
@@ -4216,6 +4931,7 @@ mod tests {
                 end_ms: Some(18_400),
                 logs: vec!["built and installed".to_string()],
                 parent_id: None,
+                phases: Vec::new(),
             },
         ];
         s.selected = 2;
@@ -4401,6 +5117,7 @@ mod tests {
                 end_ms: Some(9_200),
                 logs: vec!["ERROR: A failure occurred in build().".to_string()],
                 parent_id: None,
+                phases: Vec::new(),
             },
         ];
         s.finish_outcome = Some(FinishOutcome {
@@ -5136,5 +5853,1474 @@ mod tests {
         let draws_after_drop = state.draws.load(Ordering::SeqCst);
         thread::sleep(Duration::from_millis(100));
         assert_eq!(state.draws.load(Ordering::SeqCst), draws_after_drop);
+    }
+
+    fn waterfall_feature_state(final_screen: bool) -> UiState {
+        let mut s = UiState::new("pacbolt update");
+        s.finished_ms = Some(12_000);
+        s.total_pkgs = 2;
+        s.done_pkgs = 2;
+        s.cached_pkgs = 1;
+        s.peak_speed_mbs = 21.5;
+        s.speed_mbs = if final_screen { 0.0 } else { 19.4 };
+        s.fetch_active = false;
+        s.aur_outdated = 1;
+        s.aur_built = 1;
+        s.aur_layer_cur = 1;
+        s.aur_layer_total = 1;
+        s.speed_history = (0..96u64)
+            .map(|i| (((i as f64 / 9.0).sin() * 0.45 + 0.55) * 20_480.0).round() as u64)
+            .collect();
+        s.speed_timeline = vec![
+            (0, 2048),
+            (500, 8192),
+            (1000, 16384),
+            (1500, 24576),
+            (2000, 12288),
+            (2500, 4096),
+            (3000, 2048),
+        ];
+        let mut fetch = test_node(
+            "fetch",
+            "[fetch]",
+            "multi-mirror ×12",
+            NodeStatus::Done,
+            Some(0),
+            Some(3000),
+        );
+        fetch.accent = Accent::Green;
+        let sync = test_node(
+            "sync",
+            "[sync]",
+            "isolated DB sync",
+            NodeStatus::Done,
+            Some(0),
+            Some(500),
+        );
+        let mut syu = test_node(
+            "syu",
+            "[syu]",
+            "sudo pacman -Syu",
+            NodeStatus::Done,
+            Some(3000),
+            Some(8000),
+        );
+        syu.accent = Accent::Orange;
+        let mut alpm = test_node(
+            "alpm:0",
+            "[alpm]",
+            "install 12 pkgs",
+            NodeStatus::Done,
+            Some(3000),
+            Some(5500),
+        );
+        alpm.parent_id = Some("syu".to_string());
+        let mut hook = test_node(
+            "hook:0:mkinitcpio",
+            "[hook]",
+            "90-mkinitcpio-install.hook",
+            NodeStatus::Done,
+            Some(5500),
+            Some(8000),
+        );
+        hook.parent_id = Some("syu".to_string());
+        let mut aur = test_node(
+            "aur-pkg:paru-bin",
+            "[L1:aur]",
+            "paru-bin 2.0→2.1",
+            NodeStatus::Done,
+            Some(8000),
+            Some(12000),
+        );
+        aur.accent = Accent::Magenta;
+        aur.phases = vec![
+            SpanPhase {
+                start_ms: 8000,
+                end_ms: Some(9000),
+                kind: PhaseKind::VerifySource,
+            },
+            SpanPhase {
+                start_ms: 9000,
+                end_ms: Some(10500),
+                kind: PhaseKind::Build,
+            },
+            SpanPhase {
+                start_ms: 10500,
+                end_ms: Some(12000),
+                kind: PhaseKind::Package,
+            },
+        ];
+        s.nodes = vec![fetch, sync, syu, alpm, hook, aur];
+        s.show_logs = false;
+        s.selected = 2;
+        if final_screen {
+            s.finish_outcome = Some(FinishOutcome {
+                success: true,
+                official_downloaded: 1,
+                official_cached: 1,
+                pacman_pkg_ops: 2,
+                ..Default::default()
+            });
+        }
+        s
+    }
+
+    #[test]
+    fn phase_classification_and_update_recording_caps() {
+        assert_eq!(
+            classify_node_phase("x", "verifysource · fetching"),
+            PhaseKind::VerifySource
+        );
+        for d in [
+            "retrieving sources",
+            "validating checksums",
+            "extracting sources",
+        ] {
+            assert_eq!(
+                classify_node_phase("x", d),
+                PhaseKind::VerifySource,
+                "detail={}",
+                d
+            );
+        }
+        assert_eq!(
+            classify_node_phase("aur-pkg:x", "pkgver()"),
+            PhaseKind::Build
+        );
+        assert_eq!(
+            classify_node_phase("sync", "fakeroot pacman -Sy --disable-sandbox --dbpath ..."),
+            PhaseKind::Metadata
+        );
+        assert_eq!(
+            classify_node_phase("syu", "fakeroot pacman -Syu"),
+            PhaseKind::Install
+        );
+        assert_eq!(
+            classify_node_phase("alpm:1", "verifysource · fetching"),
+            PhaseKind::Install
+        );
+        assert_eq!(
+            classify_node_phase("aur-install:pkg", "build()"),
+            PhaseKind::Install
+        );
+        assert_eq!(
+            classify_node_phase("aur-check", "fakeroot pacman"),
+            PhaseKind::Metadata
+        );
+        for d in [
+            "prepare()",
+            "build()",
+            "check()",
+            "fakeroot pacman",
+            "build · makepkg",
+            "Compiling foo",
+        ] {
+            assert_eq!(
+                classify_node_phase("x", d),
+                PhaseKind::Build,
+                "detail={}",
+                d
+            );
+        }
+        for d in [
+            "package()",
+            "tidying",
+            "creating .pkg.tar",
+            "finished making",
+        ] {
+            assert_eq!(
+                classify_node_phase("x", d),
+                PhaseKind::Package,
+                "detail={}",
+                d
+            );
+        }
+        for id in ["sync", "plan", "aur-check", "aur-check:extra"] {
+            assert_eq!(
+                classify_node_phase(id, ""),
+                PhaseKind::Metadata,
+                "id={}",
+                id
+            );
+        }
+        for id in ["syu", "alpm:1", "aur-install:pkg"] {
+            assert_eq!(classify_node_phase(id, ""), PhaseKind::Install, "id={}", id);
+        }
+        assert_eq!(classify_node_phase("misc", "nothing"), PhaseKind::Generic);
+
+        let cancel = Cancel::new();
+        let ui = UpdateUi::start_titled(&cancel, false, "pacbolt aur");
+        ui.add_node(
+            "aur-pkg:foo",
+            "[L1:aur]",
+            "foo",
+            Accent::Magenta,
+            NodeStatus::Queued,
+        );
+        ui.start_node("aur-pkg:foo", "verifysource · fetching sources");
+        ui.update_detail("aur-pkg:foo", "build · compiling...");
+        ui.update_detail("aur-pkg:foo", "build · compiling more");
+        ui.update_detail("aur-pkg:foo", "package() · creating .pkg.tar");
+        ui.finish_node("aur-pkg:foo", NodeStatus::Done, "installed");
+        {
+            let s = ui.state.lock().unwrap();
+            let n = s.nodes.iter().find(|n| n.id == "aur-pkg:foo").unwrap();
+            let kinds: Vec<PhaseKind> = n.phases.iter().map(|p| p.kind).collect();
+            assert_eq!(
+                kinds,
+                vec![
+                    PhaseKind::VerifySource,
+                    PhaseKind::Build,
+                    PhaseKind::Package
+                ]
+            );
+            assert!(n.phases.iter().all(|p| p.end_ms.is_some()));
+            assert!(n.phases[0].end_ms.unwrap() >= n.phases[0].start_ms);
+            assert!(n.phases.last().unwrap().end_ms.is_some());
+        }
+        // add_node Running records a phase too.
+        ui.add_node(
+            "syu",
+            "[syu]",
+            "update",
+            Accent::Orange,
+            NodeStatus::Running,
+        );
+        {
+            let s = ui.state.lock().unwrap();
+            let n = s.nodes.iter().find(|n| n.id == "syu").unwrap();
+            assert_eq!(n.phases.last().unwrap().kind, PhaseKind::Install);
+            assert_eq!(n.phases.last().unwrap().end_ms, None);
+        }
+        ui.finish_node("syu", NodeStatus::Done, "done");
+        {
+            let s = ui.state.lock().unwrap();
+            let n = s.nodes.iter().find(|n| n.id == "syu").unwrap();
+            assert!(n.end_ms.is_some());
+        }
+        ui.add_node(
+            "syu",
+            "[syu]",
+            "update",
+            Accent::Orange,
+            NodeStatus::Running,
+        );
+        {
+            let s = ui.state.lock().unwrap();
+            let n = s.nodes.iter().find(|n| n.id == "syu").unwrap();
+            assert_eq!(n.end_ms, None);
+            assert_eq!(n.phases.last().unwrap().kind, PhaseKind::Install);
+            assert_eq!(n.phases.last().unwrap().end_ms, None);
+        }
+        // open-phase split and 64-entry cap
+        let mut node = test_node("x", "[x]", "x", NodeStatus::Running, Some(0), None);
+        for i in 0..70u64 {
+            let kind = if i % 2 == 0 {
+                PhaseKind::Build
+            } else {
+                PhaseKind::Package
+            };
+            record_node_phase(&mut node, i * 10, kind);
+        }
+        assert_eq!(node.phases.len(), PHASE_CAP);
+        assert_eq!(node.phases.len(), 64);
+        assert_eq!(node.phases.last().unwrap().kind, PhaseKind::Package);
+        assert!(node.phases.last().unwrap().end_ms.is_none());
+        close_node_phases(&mut node, 9999);
+        assert_eq!(node.phases.last().unwrap().end_ms, Some(9999));
+        // same-kind updates keep one open phase
+        let mut node2 = test_node("x", "[x]", "x", NodeStatus::Running, Some(0), None);
+        record_node_phase(&mut node2, 10, PhaseKind::Build);
+        record_node_phase(&mut node2, 20, PhaseKind::Build);
+        assert_eq!(node2.phases.len(), 1);
+    }
+
+    #[test]
+    fn record_node_phase_reversed_timestamps_stay_monotonic() {
+        let mut node = test_node("rev", "[x]", "x", NodeStatus::Running, Some(0), None);
+        record_node_phase(&mut node, 100, PhaseKind::Build);
+        record_node_phase(&mut node, 20, PhaseKind::Package);
+        assert_eq!(node.phases.len(), 2);
+        assert_eq!(node.phases[0].start_ms, 100);
+        assert_eq!(node.phases[0].end_ms, Some(100));
+        assert_eq!(node.phases[1].start_ms, 100);
+        assert_eq!(node.phases[1].end_ms, None);
+        assert!(node
+            .phases
+            .windows(2)
+            .all(|w| w[0].start_ms <= w[1].start_ms
+                && w[0].end_ms.unwrap_or(w[0].start_ms) <= w[1].start_ms));
+        assert_eq!(node_phase_at(&node, 50), PhaseKind::Build);
+        assert_eq!(node_phase_at(&node, 100), PhaseKind::Package);
+        assert_eq!(node_phase_at(&node, 150), PhaseKind::Package);
+
+        // A third reversed timestamp stays at the monotonic boundary too.
+        record_node_phase(&mut node, 10, PhaseKind::VerifySource);
+        assert_eq!(node.phases.len(), 3);
+        assert_eq!(node.phases[1].end_ms, Some(100));
+        assert_eq!(node.phases[2].start_ms, 100);
+        assert!(node
+            .phases
+            .windows(2)
+            .all(|w| w[0].start_ms <= w[1].start_ms
+                && w[0].end_ms.unwrap_or(w[0].start_ms) <= w[1].start_ms));
+        assert_eq!(node_phase_at(&node, 200), PhaseKind::VerifySource);
+    }
+
+    #[test]
+    fn speed_timeline_records_and_caps_at_512() {
+        let cancel = Cancel::new();
+        let ui = UpdateUi::start_titled(&cancel, false, "pacbolt update");
+        for i in 0..600u64 {
+            ui.set_download_telemetry(0, 10, 0, 0, 0, (i % 8 + 1) as f64, 0, 1, 0, Vec::new());
+        }
+        let s = ui.state.lock().unwrap();
+        assert_eq!(s.speed_history.len(), SPEED_HISTORY_CAP);
+        assert_eq!(s.speed_timeline.len(), SPEED_TIMELINE_CAP);
+        assert_eq!(s.speed_timeline.len(), 512);
+        let (first_ts, _) = s.speed_timeline[0];
+        let (last_ts, _) = *s.speed_timeline.last().unwrap();
+        assert!(last_ts >= first_ts);
+        assert!(s
+            .speed_timeline
+            .iter()
+            .all(|&(_, v)| (1..=8192).contains(&v)));
+    }
+
+    #[test]
+    fn concurrency_strip_stacks_parallel_leaves_and_excludes_parent() {
+        let mut s = UiState::new("test");
+        let mut leaf1 = test_node(
+            "alpm:a",
+            "[alpm]",
+            "a",
+            NodeStatus::Done,
+            Some(0),
+            Some(1000),
+        );
+        leaf1.parent_id = Some("syu".to_string());
+        let leaf2 = test_node(
+            "alpm:b",
+            "[alpm]",
+            "b",
+            NodeStatus::Done,
+            Some(0),
+            Some(750),
+        );
+        let leaf3 = test_node(
+            "hook:0",
+            "[hook]",
+            "h",
+            NodeStatus::Done,
+            Some(0),
+            Some(500),
+        );
+        let parent = test_node("syu", "[syu]", "p", NodeStatus::Done, Some(0), Some(1000));
+        s.nodes = vec![parent, leaf1, leaf2, leaf3];
+        let vis: Vec<usize> = (0..s.nodes.len()).collect();
+        let parent_ids = vec!["syu".to_string()];
+        let (cells, peak) = build_concurrency_strip(&s, &vis, &parent_ids, 1000, 0, 1000, 10);
+        assert_eq!(cells.len(), 10);
+        assert_eq!(peak, 3);
+        // first 5 cells (dots 0..9) have all three leaves active.
+        assert_eq!(cells[0].ch, braille_cell(3, 3));
+        assert_eq!(cells[4].ch, braille_cell(3, 3));
+        // dots 12..13 (cell 6) have leaf1+leaf2 active.
+        assert_eq!(cells[6].ch, braille_cell(2, 2));
+        // last dot pair has only leaf1 active.
+        assert_eq!(cells[9].ch, braille_cell(1, 1));
+        assert_eq!(cells[0].fg, Some(braille_gradient_color(0, 3, 4)));
+        assert_eq!(cells[6].fg, Some(braille_gradient_color(0, 2, 4)));
+        assert_eq!(cells[9].fg, Some(braille_gradient_color(0, 1, 4)));
+
+        let mut s5 = UiState::new("test");
+        s5.nodes = (0..5)
+            .map(|i| {
+                test_node(
+                    &format!("l{}", i),
+                    "[x]",
+                    "x",
+                    NodeStatus::Done,
+                    Some(0),
+                    Some(1000),
+                )
+            })
+            .collect();
+        let vis5: Vec<usize> = (0..5).collect();
+        let (cells5, peak5) = build_concurrency_strip(&s5, &vis5, &[], 1000, 0, 1000, 10);
+        assert_eq!(peak5, 5);
+        assert_eq!(cells5[0].ch, braille_cell(4, 4));
+        assert_eq!(cells5[0].fg, Some(braille_gradient_color(0, 4, 4)));
+
+        let mut s1 = UiState::new("test");
+        s1.nodes = vec![test_node(
+            "a",
+            "[x]",
+            "x",
+            NodeStatus::Done,
+            Some(0),
+            Some(1000),
+        )];
+        let (_, peak1) = build_concurrency_strip(&s1, &[0], &[], 1000, 0, 1000, 10);
+        assert_eq!(peak1, 1);
+    }
+
+    #[test]
+    fn fetch_waveform_timeline_varies_heights_and_colors() {
+        let mut s = UiState::new("test");
+        s.speed_timeline = vec![(0, 100), (250, 200), (500, 400), (750, 800), (1000, 100)];
+        let node = test_node(
+            "fetch",
+            "[fetch]",
+            "fetch",
+            NodeStatus::Done,
+            Some(0),
+            Some(1000),
+        );
+        let cells = build_braille_canvas_row(&s, &node, 1000, 0, 1000, 20, false, false);
+        assert_eq!(cells.len(), 20);
+        let chars: Vec<char> = cells.iter().map(|c| c.ch).collect();
+        assert!(
+            chars.windows(2).any(|w| w[0] != w[1]),
+            "waveform should vary: {:?}",
+            chars
+        );
+        assert!(chars.contains(&braille_cell(4, 4)));
+        let colors: Vec<Color> = cells.iter().filter_map(|c| c.fg).collect();
+        assert!(colors.contains(&BRAILLE_COLOR_LOW));
+        assert!(colors.contains(&BRAILLE_COLOR_MID));
+        assert!(colors.contains(&BRAILLE_COLOR_HIGH));
+
+        // speed_history fallback when speed_timeline is empty and history has non-zero samples.
+        let mut s2 = UiState::new("test");
+        s2.speed_history = vec![100, 200, 400, 800];
+        let cells2 = build_braille_canvas_row(&s2, &node, 1000, 0, 1000, 20, false, false);
+        assert!(cells2.iter().any(|c| c.ch == braille_cell(4, 4)));
+        assert!(cells2.iter().any(|c| c.fg == Some(BRAILLE_COLOR_HIGH)));
+        assert!(cells2.iter().any(|c| c.ch != cells2[0].ch));
+
+        // zero-network / all-cached baseline plots one bottom dot ⣀.
+        let mut s3 = UiState::new("test");
+        s3.speed_timeline = vec![(0, 0), (500, 0), (1000, 0)];
+        let cells3 = build_braille_canvas_row(&s3, &node, 1000, 0, 1000, 20, false, false);
+        assert!(cells3.iter().all(|c| c.ch == '\u{28C0}'));
+        assert!(cells3.iter().all(|c| c.fg == Some(BRAILLE_COLOR_LOW)));
+
+        let mut s4 = UiState::new("test");
+        s4.speed_history = vec![0, 0, 0];
+        let cells4 = build_braille_canvas_row(&s4, &node, 1000, 0, 1000, 10, false, false);
+        assert!(cells4.iter().all(|c| c.ch == '\u{28C0}'));
+    }
+
+    #[test]
+    fn parent_bracket_envelope_glyphs_and_single_dot_span() {
+        let mut s = UiState::new("test");
+        let mut parent = test_node(
+            "syu",
+            "[syu]",
+            "sudo pacman -Syu",
+            NodeStatus::Done,
+            Some(0),
+            Some(1000),
+        );
+        parent.accent = Accent::Orange;
+        let child = test_node(
+            "alpm:0",
+            "[alpm]",
+            "x",
+            NodeStatus::Done,
+            Some(0),
+            Some(1000),
+        );
+        s.nodes = vec![parent, child];
+        let cells = build_braille_canvas_row(&s, &s.nodes[0], 1000, 0, 1000, 10, true, false);
+        assert_eq!(cells.len(), 10);
+        assert_eq!(cells[0].ch, '\u{284F}');
+        for cell in &cells[1..9] {
+            assert_eq!(cell.ch, '\u{2809}');
+        }
+        assert_eq!(cells[9].ch, '\u{28B9}');
+        assert_eq!(cells[0].fg, Some(Accent::Orange.color()));
+
+        let mut single_left = test_node("syu", "[syu]", "p", NodeStatus::Done, Some(0), Some(25));
+        single_left.accent = Accent::Orange;
+        let cl = build_braille_canvas_row(&s, &single_left, 1000, 0, 1000, 10, true, false);
+        assert_eq!(cl[0].ch, '\u{2847}');
+        let mut single_right = test_node("syu", "[syu]", "p", NodeStatus::Done, Some(50), Some(75));
+        single_right.accent = Accent::Orange;
+        let cr = build_braille_canvas_row(&s, &single_right, 1000, 0, 1000, 10, true, false);
+        assert_eq!(cr[0].ch, '\u{28B8}');
+    }
+
+    #[test]
+    fn multi_phase_aur_distinct_masks_and_colors() {
+        assert_eq!(phase_dot_mask(PhaseKind::VerifySource, true), 0x44);
+        assert_eq!(phase_dot_mask(PhaseKind::VerifySource, false), 0xA0);
+        assert_eq!(phase_dot_mask(PhaseKind::Build, true), 0x47);
+        assert_eq!(phase_dot_mask(PhaseKind::Build, false), 0xB8);
+        assert_eq!(phase_dot_mask(PhaseKind::Package, true), 0x46);
+        assert_eq!(phase_dot_mask(PhaseKind::Package, false), 0xB0);
+        assert_eq!(phase_dot_mask(PhaseKind::Metadata, true), 0x06);
+        assert_eq!(phase_dot_mask(PhaseKind::Metadata, false), 0x30);
+        assert_eq!(phase_dot_mask(PhaseKind::Install, true), 0x47);
+        assert_eq!(
+            phase_color(PhaseKind::VerifySource, Color::White),
+            Accent::Amber.color()
+        );
+        assert_eq!(
+            phase_color(PhaseKind::Build, Color::White),
+            Accent::Magenta.color()
+        );
+        assert_eq!(
+            phase_color(PhaseKind::Package, Color::White),
+            Accent::Cyan.color()
+        );
+        assert_eq!(phase_color(PhaseKind::Metadata, Color::Green), Color::Green);
+
+        let s = UiState::new("test");
+        let mut node = test_node(
+            "aur-pkg:paru-bin",
+            "[L1:aur]",
+            "paru-bin 2.0→2.1",
+            NodeStatus::Done,
+            Some(0),
+            Some(1000),
+        );
+        node.accent = Accent::Orange;
+        node.phases = vec![
+            SpanPhase {
+                start_ms: 0,
+                end_ms: Some(250),
+                kind: PhaseKind::VerifySource,
+            },
+            SpanPhase {
+                start_ms: 250,
+                end_ms: Some(600),
+                kind: PhaseKind::Build,
+            },
+            SpanPhase {
+                start_ms: 600,
+                end_ms: Some(1000),
+                kind: PhaseKind::Package,
+            },
+        ];
+        let cells = build_braille_canvas_row(&s, &node, 1000, 0, 1000, 20, false, false);
+        assert_eq!(cells.len(), 20);
+        for cell in &cells[0..5] {
+            assert_eq!(cell.ch, braille_cell(2, 2));
+            assert_eq!(cell.fg, Some(Accent::Amber.color()));
+        }
+        for cell in &cells[5..12] {
+            assert_eq!(cell.ch, braille_cell(4, 4));
+            assert_eq!(cell.fg, Some(Accent::Magenta.color()));
+        }
+        for cell in &cells[12..20] {
+            assert_eq!(cell.ch, braille_cell(3, 3));
+            assert_eq!(cell.fg, Some(Accent::Cyan.color()));
+        }
+
+        // Half-cell phase boundary: higher-phase color dominates the merged cell.
+        let mut mixed = test_node(
+            "aur-pkg:mixed",
+            "[L1:aur]",
+            "mixed",
+            NodeStatus::Done,
+            Some(0),
+            Some(1000),
+        );
+        mixed.phases = vec![
+            SpanPhase {
+                start_ms: 0,
+                end_ms: Some(262),
+                kind: PhaseKind::VerifySource,
+            },
+            SpanPhase {
+                start_ms: 262,
+                end_ms: Some(1000),
+                kind: PhaseKind::Build,
+            },
+        ];
+        let mixed_cells = build_braille_canvas_row(&s, &mixed, 1000, 0, 1000, 20, false, false);
+        // dot 10 (t=250ms) VerifySource, dot 11 (t=275ms) Build -> cell 5 mixed.
+        assert_eq!(mixed_cells[5].ch, '\u{28FC}');
+        assert_eq!(mixed_cells[5].fg, Some(Accent::Magenta.color()));
+
+        // Metadata + Install phases use centered track then solid accent.
+        let mut meta = test_node(
+            "aur-pkg:meta",
+            "[L1:aur]",
+            "meta",
+            NodeStatus::Done,
+            Some(0),
+            Some(1000),
+        );
+        meta.accent = Accent::Green;
+        meta.phases = vec![
+            SpanPhase {
+                start_ms: 0,
+                end_ms: Some(500),
+                kind: PhaseKind::Metadata,
+            },
+            SpanPhase {
+                start_ms: 500,
+                end_ms: Some(1000),
+                kind: PhaseKind::Install,
+            },
+        ];
+        let meta_cells = build_braille_canvas_row(&s, &meta, 1000, 0, 1000, 10, false, false);
+        for cell in &meta_cells[0..5] {
+            assert_eq!(cell.ch, '\u{2836}');
+            assert_eq!(cell.fg, Some(Accent::Green.color()));
+        }
+        for cell in &meta_cells[5..10] {
+            assert_eq!(cell.ch, braille_cell(4, 4));
+            assert_eq!(cell.fg, Some(Accent::Green.color()));
+        }
+    }
+
+    #[test]
+    fn running_multi_phase_has_solid_playhead_edge() {
+        let s = UiState::new("test");
+        let mut node = test_node(
+            "aur-pkg:run",
+            "[L1:aur]",
+            "run",
+            NodeStatus::Running,
+            Some(0),
+            None,
+        );
+        node.phases = vec![
+            SpanPhase {
+                start_ms: 0,
+                end_ms: Some(400),
+                kind: PhaseKind::VerifySource,
+            },
+            SpanPhase {
+                start_ms: 400,
+                end_ms: None,
+                kind: PhaseKind::Package,
+            },
+        ];
+        let cells = build_braille_canvas_row(&s, &node, 1000, 0, 1000, 20, false, false);
+        // Package phase normally uses bottom-three-dot cells.
+        assert_eq!(cells[14].ch, braille_cell(3, 3));
+        assert_eq!(cells[14].fg, Some(Accent::Cyan.color()));
+        // Rightmost active dot-column on a Running multi-phase node is a solid playhead.
+        assert_ne!(cells[19].ch, braille_cell(3, 3));
+        assert_eq!(cells[19].ch, '\u{28FE}');
+        assert_eq!(cells[19].fg, Some(Accent::Cyan.color()));
+    }
+
+    #[test]
+    fn grid_dots_only_in_empty_cells() {
+        let s = UiState::new("test");
+        // bar_w=10 => 20 dots; 25%/50%/75% are dots 5 (right), 10 (left), 15 (right).
+        let node = test_node(
+            "sync",
+            "[sync]",
+            "center",
+            NodeStatus::Done,
+            Some(400),
+            Some(600),
+        );
+        let cells = build_braille_canvas_row(&s, &node, 1000, 0, 1000, 10, false, false);
+        assert_eq!(cells.len(), 10);
+        assert_eq!(cells[2].ch, '\u{2810}');
+        assert_eq!(cells[2].fg, Some(Color::DarkGray));
+        assert_eq!(cells[7].ch, '\u{2810}');
+        assert_eq!(cells[7].fg, Some(Color::DarkGray));
+        // Cell 5 holds the metadata bar across dot 10; grid must not overwrite it.
+        assert_ne!(cells[5].fg, Some(Color::DarkGray));
+        assert!(('\u{2801}'..='\u{28FF}').contains(&cells[5].ch));
+        assert_eq!(cells[0].ch, ' ');
+
+        let node_left = test_node(
+            "sync",
+            "[sync]",
+            "left",
+            NodeStatus::Done,
+            Some(0),
+            Some(100),
+        );
+        let cells_left = build_braille_canvas_row(&s, &node_left, 1000, 0, 1000, 20, false, false);
+        // bar_w=20 => 40 dots; 25/50/75% are dots 10,20,30 (all even/left).
+        assert_eq!(cells_left[5].ch, '\u{2802}');
+        assert_eq!(cells_left[10].ch, '\u{2802}');
+        assert_eq!(cells_left[15].ch, '\u{2802}');
+        assert!(cells_left[5..]
+            .iter()
+            .filter(|c| c.ch != ' ')
+            .all(|c| c.fg == Some(Color::DarkGray)));
+    }
+
+    #[test]
+    fn zoom_hotkey_and_viewport_bounds_and_clamping() {
+        let mut s = UiState::new("test");
+        s.nodes = vec![test_node(
+            "a",
+            "[x]",
+            "a",
+            NodeStatus::Done,
+            Some(0),
+            Some(1000),
+        )];
+        assert!(!s.zoom_selected);
+        assert_eq!(
+            handle_key_event(&mut s, KeyCode::Char('z'), KeyModifiers::NONE),
+            KeyAction::Redraw
+        );
+        assert!(s.zoom_selected);
+        assert_eq!(
+            handle_key_event(&mut s, KeyCode::Char('z'), KeyModifiers::NONE),
+            KeyAction::Redraw
+        );
+        assert!(!s.zoom_selected);
+        s.finished_ms = Some(1000);
+        s.finish_outcome = Some(FinishOutcome {
+            success: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            handle_key_event(&mut s, KeyCode::Char('z'), KeyModifiers::NONE),
+            KeyAction::Redraw
+        );
+        assert!(s.zoom_selected);
+
+        let mut s2 = UiState::new("test");
+        let mut syu = test_node(
+            "syu",
+            "[syu]",
+            "p",
+            NodeStatus::Done,
+            Some(1000),
+            Some(2000),
+        );
+        syu.accent = Accent::Orange;
+        let mut c1 = test_node(
+            "alpm:0",
+            "[alpm]",
+            "c1",
+            NodeStatus::Done,
+            Some(500),
+            Some(1200),
+        );
+        c1.parent_id = Some("syu".to_string());
+        let mut c2 = test_node(
+            "hook:0",
+            "[hook]",
+            "c2",
+            NodeStatus::Done,
+            Some(2500),
+            Some(3000),
+        );
+        c2.parent_id = Some("syu".to_string());
+        let mut q = test_node("alpm:q", "[alpm]", "q", NodeStatus::Queued, None, None);
+        q.parent_id = Some("syu".to_string());
+        s2.nodes = vec![syu, c1, c2, q];
+        s2.selected = 0;
+        assert_eq!(
+            compute_waterfall_viewport(&s2, 10_000, 10_000),
+            (0, 10_000, false)
+        );
+        s2.zoom_selected = true;
+        assert_eq!(
+            compute_waterfall_viewport(&s2, 10_000, 10_000),
+            (375, 3125, true)
+        );
+
+        // Clamp near the end of the total span.
+        let mut s_end = UiState::new("test");
+        s_end.nodes = vec![test_node(
+            "e",
+            "[x]",
+            "e",
+            NodeStatus::Done,
+            Some(9950),
+            Some(10_000),
+        )];
+        s_end.zoom_selected = true;
+        let (vs, ve, zoomed) = compute_waterfall_viewport(&s_end, 10_000, 10_000);
+        assert!(zoomed);
+        assert_eq!((vs, ve), (9948, 10_000));
+
+        // Minimum 10ms window around a zero-duration node.
+        let mut s_mid = UiState::new("test");
+        s_mid.nodes = vec![test_node(
+            "m",
+            "[x]",
+            "m",
+            NodeStatus::Done,
+            Some(5000),
+            Some(5000),
+        )];
+        s_mid.zoom_selected = true;
+        let (vs, ve, zoomed) = compute_waterfall_viewport(&s_mid, 10_000, 10_000);
+        assert!(zoomed);
+        assert!(ve - vs >= 10);
+        assert_eq!((vs, ve), (4995, 5005));
+
+        // Selected queued node without start_ms falls back to unzoomed.
+        let mut s_q = UiState::new("test");
+        s_q.nodes = vec![test_node("q", "[x]", "q", NodeStatus::Queued, None, None)];
+        s_q.zoom_selected = true;
+        assert_eq!(
+            compute_waterfall_viewport(&s_q, 10_000, 10_000),
+            (0, 10_000, false)
+        );
+        // Small total span never produces an inverted/out-of-bounds window.
+        let (vs, ve, zoomed) = compute_waterfall_viewport(&s_mid, 6, 6);
+        assert!(zoomed);
+        assert!(vs <= ve && ve <= 6);
+    }
+
+    #[test]
+    fn canvas_and_ruler_width_invariant_across_widths() {
+        let mut s = UiState::new("test");
+        s.speed_timeline = vec![(0, 100), (500, 800), (1000, 200)];
+        let mut parent = test_node("syu", "[syu]", "p", NodeStatus::Done, Some(0), Some(1000));
+        parent.accent = Accent::Orange;
+        let mut child = test_node(
+            "alpm:0",
+            "[alpm]",
+            "c",
+            NodeStatus::Done,
+            Some(0),
+            Some(1000),
+        );
+        child.parent_id = Some("syu".to_string());
+        let mut fetch = test_node(
+            "fetch",
+            "[fetch]",
+            "f",
+            NodeStatus::Done,
+            Some(0),
+            Some(1000),
+        );
+        fetch.accent = Accent::Green;
+        let mut phase_node = test_node(
+            "aur-pkg:x",
+            "[L1:aur]",
+            "a",
+            NodeStatus::Done,
+            Some(0),
+            Some(1000),
+        );
+        phase_node.phases = vec![
+            SpanPhase {
+                start_ms: 0,
+                end_ms: Some(400),
+                kind: PhaseKind::VerifySource,
+            },
+            SpanPhase {
+                start_ms: 400,
+                end_ms: Some(1000),
+                kind: PhaseKind::Build,
+            },
+        ];
+        let running = test_node("run", "[x]", "r", NodeStatus::Running, Some(200), None);
+        let metadata = test_node(
+            "sync",
+            "[sync]",
+            "m",
+            NodeStatus::Done,
+            Some(100),
+            Some(900),
+        );
+        let queued = test_node("q", "[x]", "q", NodeStatus::Queued, None, None);
+        s.nodes = vec![parent, child, fetch, phase_node, running, metadata, queued];
+        let vis: Vec<usize> = (0..s.nodes.len()).collect();
+        let parent_ids = vec!["syu".to_string()];
+        for &bar_w in &[0usize, 1, 2, 10, 25, 50, 70] {
+            for &(vs, ve) in &[(0u64, 1000u64), (200, 800)] {
+                for (i, n) in s.nodes.iter().enumerate() {
+                    let is_parent = i == 0;
+                    let cells =
+                        build_braille_canvas_row(&s, n, 1000, vs, ve, bar_w, is_parent, i == 2);
+                    assert_eq!(
+                        cells.len(),
+                        bar_w,
+                        "bar_w={} vs={} node={}",
+                        bar_w,
+                        vs,
+                        n.id
+                    );
+                    for cell in &cells {
+                        assert_eq!(
+                            char_display_width(cell.ch),
+                            1,
+                            "cell {:?} width for bar_w={}",
+                            cell.ch,
+                            bar_w
+                        );
+                        assert!(
+                            cell.ch == ' ' || ('\u{2801}'..='\u{28FF}').contains(&cell.ch),
+                            "bad glyph {:?}",
+                            cell.ch
+                        );
+                    }
+                }
+                let (strip, _) =
+                    build_concurrency_strip(&s, &vis, &parent_ids, 1000, vs, ve, bar_w);
+                assert_eq!(strip.len(), bar_w);
+                let ruler = build_ruler_range(bar_w, vs, ve);
+                assert_eq!(
+                    disp_width(&ruler),
+                    bar_w,
+                    "ruler width bar_w={} vs={}",
+                    bar_w,
+                    vs
+                );
+            }
+        }
+        let wide = build_ruler_range(50, 0, 10_000);
+        for lbl in ["0ms", "2.5s", "5.0s", "7.5s", "10.0s"] {
+            assert!(wide.contains(lbl), "wide ruler missing {}: {:?}", lbl, wide);
+        }
+        let narrow = build_ruler_range(25, 0, 10_000);
+        assert!(
+            narrow.contains("0ms") && narrow.contains("5.0s") && narrow.contains("10.0s"),
+            "{:?}",
+            narrow
+        );
+        assert_eq!(disp_width(&wide), 50);
+        assert_eq!(disp_width(&narrow), 25);
+    }
+
+    #[test]
+    fn waterfall_canvas_features_across_widths() {
+        for final_screen in [false, true] {
+            let s = waterfall_feature_state(final_screen);
+            for &w in &[60u16, 80, 100, 145] {
+                let buf = render_buf(&s, w, 36);
+                assert_rounded_borders_intact(&buf);
+                let text = buf_text(&buf);
+                let expected_title = if final_screen {
+                    "FINAL WATERFALL"
+                } else {
+                    "LIVE WATERFALL"
+                };
+                assert!(
+                    text.contains(expected_title),
+                    "w={} final={} missing title:\n{}",
+                    w,
+                    final_screen,
+                    text
+                );
+                let rows: Vec<String> = (0..buf.area.height).map(|y| buf_row(&buf, y)).collect();
+                let header_y = rows
+                    .iter()
+                    .position(|r| r.contains(expected_title))
+                    .expect("waterfall header row") as u16;
+                let split_r = (1..w - 1)
+                    .find(|&x| buf[(x, header_y)].symbol() == "╮")
+                    .expect("left waterfall pane right corner");
+                assert_eq!(buf[(split_r + 1, header_y)].symbol(), "╭");
+                let strip_y = rows
+                    .iter()
+                    .position(|r| r.contains("Pipeline ·"))
+                    .expect("pipeline summary row") as u16;
+                assert_eq!(strip_y, header_y + 2);
+                let left_strip: String = (1..split_r).map(|x| buf[(x, strip_y)].symbol()).collect();
+                let right_strip: String = (split_r + 2..w - 1)
+                    .map(|x| buf[(x, strip_y)].symbol())
+                    .collect();
+                assert!(
+                    left_strip.contains("Pipeline ·"),
+                    "w={} strip row {:?}",
+                    w,
+                    left_strip
+                );
+                if w >= 80 {
+                    assert!(
+                        left_strip.contains("max 2× parallel"),
+                        "w={} strip {:?}",
+                        w,
+                        left_strip
+                    );
+                } else {
+                    assert!(
+                        left_strip.contains("max 2×"),
+                        "w={} strip {:?}",
+                        w,
+                        left_strip
+                    );
+                }
+                let strip_braille: Vec<char> = right_strip
+                    .chars()
+                    .filter(|c| ('\u{2801}'..='\u{28FF}').contains(c))
+                    .collect();
+                assert!(
+                    !strip_braille.is_empty(),
+                    "w={} final={} concurrency strip missing:\n{}",
+                    w,
+                    final_screen,
+                    text
+                );
+
+                // fetch waveform row uses measured gradient colors.
+                let fetch_y = rows
+                    .iter()
+                    .position(|r| r.contains("[fetch]"))
+                    .expect("fetch row") as u16;
+                let mut fetch_cells: Vec<(&str, Color)> = Vec::new();
+                for x in split_r + 2..w - 1 {
+                    let cell = &buf[(x, fetch_y)];
+                    let ch = cell.symbol().chars().next().unwrap_or(' ');
+                    if ('\u{2801}'..='\u{28FF}').contains(&ch) {
+                        fetch_cells.push((cell.symbol(), cell.fg));
+                    }
+                }
+                assert!(
+                    fetch_cells.len() >= 2,
+                    "w={} fetch cells {:?}",
+                    w,
+                    fetch_cells
+                );
+                assert!(
+                    fetch_cells.iter().any(|(_, fg)| matches!(
+                        fg,
+                        Color::Indexed(43) | Color::Indexed(78) | Color::Indexed(221)
+                    )),
+                    "w={} fetch gradient {:?}",
+                    w,
+                    fetch_cells
+                );
+
+                // syu parent bracket top rail.
+                let syu_y = rows
+                    .iter()
+                    .position(|r| r.contains("[syu]"))
+                    .expect("syu row") as u16;
+                let syu_right: String = (split_r + 2..w - 1)
+                    .map(|x| buf[(x, syu_y)].symbol())
+                    .collect();
+                assert!(
+                    syu_right.contains('\u{2809}'),
+                    "w={} syu bracket {:?}",
+                    w,
+                    syu_right
+                );
+
+                // multi-phase AUR row shows amber/magenta/cyan phases.
+                let aur_y = rows
+                    .iter()
+                    .position(|r| r.contains("[L1:aur]"))
+                    .expect("aur row") as u16;
+                let aur_colors: Vec<Color> = (split_r + 2..w - 1)
+                    .filter_map(|x| {
+                        let cell = &buf[(x, aur_y)];
+                        let ch = cell.symbol().chars().next().unwrap_or(' ');
+                        if ('\u{2801}'..='\u{28FF}').contains(&ch)
+                            && ch != '\u{2802}'
+                            && ch != '\u{2810}'
+                        {
+                            Some(cell.fg)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                assert!(
+                    aur_colors.contains(&Accent::Amber.color()),
+                    "w={} no amber {:?}",
+                    w,
+                    aur_colors
+                );
+                assert!(
+                    aur_colors.contains(&Accent::Magenta.color()),
+                    "w={} no magenta {:?}",
+                    w,
+                    aur_colors
+                );
+                assert!(
+                    aur_colors.contains(&Accent::Cyan.color()),
+                    "w={} no cyan {:?}",
+                    w,
+                    aur_colors
+                );
+
+                // persisted Braille telemetry chart remains non-blank.
+                let y_tele = rows
+                    .iter()
+                    .position(|r| r.contains("TELEMETRY"))
+                    .expect("telemetry title") as u16;
+                let mut tele_braille = false;
+                for y in (y_tele + 1)..(y_tele + 4) {
+                    for x in 7..split_r.saturating_sub(1) {
+                        let ch = buf[(x, y)].symbol().chars().next().unwrap_or(' ');
+                        if ('\u{2801}'..='\u{28FF}').contains(&ch) && ch > '\u{2800}' {
+                            tele_braille = true;
+                        }
+                    }
+                }
+                assert!(
+                    tele_braille,
+                    "w={} final={} telemetry chart missing:\n{}",
+                    w, final_screen, text
+                );
+
+                let footer = sanitize_display_text(&buf_row(&buf, buf.area.height - 1));
+                assert!(disp_width(&footer) <= w as usize);
+                if w >= 80 {
+                    assert!(footer.contains("[z] zoom"), "w={} footer {:?}", w, footer);
+                }
+
+                // unchanged render_receipt block bars (no Braille in receipt).
+                let receipt = render_receipt(&s, 96);
+                assert!(
+                    receipt.contains('\u{2588}'),
+                    "w={} receipt block bars missing",
+                    w
+                );
+                assert!(
+                    !receipt
+                        .chars()
+                        .any(|c| ('\u{2801}'..='\u{28FF}').contains(&c)),
+                    "w={} receipt unexpectedly braille",
+                    w
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn waterfall_zoom_rendering_across_widths() {
+        for final_screen in [false, true] {
+            for &w in &[60u16, 80, 100, 145] {
+                let mut s = waterfall_feature_state(final_screen);
+                s.zoom_selected = true;
+                s.selected = 2; // syu parent with alpm/hook children
+                let buf = render_buf(&s, w, 36);
+                assert_rounded_borders_intact(&buf);
+                let text = buf_text(&buf);
+                let expected_title = if final_screen {
+                    "FINAL WATERFALL · ZOOM"
+                } else {
+                    "LIVE WATERFALL · ZOOM"
+                };
+                assert!(text.contains(expected_title), "w={}\n{}", w, text);
+                if w >= 80 {
+                    assert!(text.contains("WATERFALL · ZOOM"), "w={}", w);
+                    assert!(text.contains('→'), "w={}", w);
+                }
+                let footer = sanitize_display_text(&buf_row(&buf, buf.area.height - 1));
+                assert!(disp_width(&footer) <= w as usize);
+                if w >= 80 {
+                    assert!(
+                        footer.contains("[z] unzoom"),
+                        "w={} final={} footer {:?}",
+                        w,
+                        final_screen,
+                        footer
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn running_footer_keeps_cancel_and_zoom_visible_at_80_cols() {
+        let s = waterfall_feature_state(false);
+        let buf = render_buf(&s, 80, 30);
+        let footer = sanitize_display_text(&buf_row(&buf, buf.area.height - 1));
+        assert!(disp_width(&footer) <= 80);
+        assert!(footer.contains("[q/Ctrl-C] cancel"), "footer {:?}", footer);
+        assert!(footer.contains("[z] zoom"), "footer {:?}", footer);
+        assert!(!footer.contains("[q/Ctrl-C…"), "footer {:?}", footer);
+
+        let mut zs = waterfall_feature_state(false);
+        zs.zoom_selected = true;
+        zs.selected = 2;
+        let zbuf = render_buf(&zs, 80, 30);
+        let zfooter = sanitize_display_text(&buf_row(&zbuf, zbuf.area.height - 1));
+        assert!(disp_width(&zfooter) <= 80);
+        assert!(
+            zfooter.contains("[q/Ctrl-C] cancel"),
+            "footer {:?}",
+            zfooter
+        );
+        assert!(zfooter.contains("[z] unzoom"), "footer {:?}", zfooter);
+    }
+
+    #[test]
+    fn waterfall_guards_for_degenerate_spans() {
+        let mut s = UiState::new("test");
+        s.nodes = vec![test_node(
+            "n",
+            "[x]",
+            "n",
+            NodeStatus::Done,
+            Some(5000),
+            Some(1000),
+        )];
+        s.zoom_selected = true;
+        s.selected = 0;
+        // start_ms > end_ms collapses to a zero-span window expanded to 10ms.
+        let (vs, ve, zoomed) = compute_waterfall_viewport(&s, 10_000, 10_000);
+        assert!(zoomed);
+        assert_eq!((vs, ve), (4995, 5005));
+        // total_span_ms == 0 returns the unzoomed empty viewport.
+        assert_eq!(compute_waterfall_viewport(&s, 10_000, 0), (0, 0, false));
+
+        // view_start == view_end direct guards.
+        let mut s2 = UiState::new("test");
+        s2.nodes = vec![test_node(
+            "fetch",
+            "[fetch]",
+            "f",
+            NodeStatus::Running,
+            Some(0),
+            None,
+        )];
+        let cells = build_braille_canvas_row(&s2, &s2.nodes[0], 1000, 500, 500, 10, false, false);
+        assert_eq!(cells.len(), 10);
+        assert!(cells
+            .iter()
+            .all(|c| c.ch == ' ' && c.fg.is_none() && !c.bold));
+        let (strip, peak) = build_concurrency_strip(&s2, &[0], &[], 1000, 500, 500, 10);
+        assert_eq!(strip.len(), 10);
+        assert_eq!(peak, 0);
+        assert!(strip.iter().all(|c| c.ch == ' '));
+        let ruler = build_ruler_range(10, 500, 500);
+        assert_eq!(disp_width(&ruler), 10);
+        assert_eq!(clipped_dot_range(0, 1000, 500, 500, 20), None);
+        assert_eq!(dot_col_timestamp(3, 500, 500, 20), 500);
+    }
+
+    #[test]
+    fn waterfall_canvas_preview_100_cols() {
+        let s = waterfall_feature_state(false);
+        let buf = render_buf(&s, 100, 30);
+        let text = buf_text(&buf);
+        assert!(text.contains("LIVE WATERFALL"));
+        assert!(text.contains("Pipeline ·"));
+        assert!(text.contains("[fetch]"));
+    }
+
+    #[test]
+    fn telemetry_chart_persists_after_fetch_and_on_completion_across_widths() {
+        let history: Vec<u64> = (0..160u64)
+            .map(|i| {
+                let wave = ((i as f64 / 8.0).sin() * 0.45 + 0.55) * 20_480.0;
+                wave.round() as u64
+            })
+            .collect();
+
+        let make_state = |final_screen: bool| {
+            let mut s = UiState::new("pacbolt update");
+            s.finished_ms = Some(40_000);
+            s.total_pkgs = 10;
+            s.done_pkgs = 4;
+            s.cached_pkgs = 2;
+            s.peak_speed_mbs = 21.5;
+            s.speed_mbs = if final_screen { 0.0 } else { 19.4 };
+            s.fetch_active = false;
+            s.speed_history = history.clone();
+            s.active_workers = 0;
+            s.aur_outdated = 2;
+            s.aur_built = 1;
+            s.aur_layer_cur = 1;
+            s.aur_layer_total = 2;
+            s.show_logs = false;
+            s.nodes = vec![
+                test_node(
+                    "d",
+                    "[sync]",
+                    "alpha",
+                    NodeStatus::Done,
+                    Some(0),
+                    Some(20_000),
+                ),
+                test_node(
+                    "r",
+                    "[aur]",
+                    "bravo",
+                    NodeStatus::Done,
+                    Some(20_000),
+                    Some(40_000),
+                ),
+            ];
+            if final_screen {
+                s.finish_outcome = Some(FinishOutcome {
+                    success: true,
+                    official_downloaded: 8,
+                    official_cached: 2,
+                    pacman_pkg_ops: 10,
+                    pacman_txn_ms: 5_000,
+                    ..Default::default()
+                });
+            }
+            s
+        };
+
+        for final_screen in [false, true] {
+            let s = make_state(final_screen);
+            for &w in &[60u16, 80, 100, 145] {
+                let buf = render_buf(&s, w, 36);
+                assert_rounded_borders_intact(&buf);
+                let text = buf_text(&buf);
+                assert!(
+                    text.contains("TELEMETRY"),
+                    "w={} final={} missing telemetry:\n{}",
+                    w,
+                    final_screen,
+                    text
+                );
+                assert!(
+                    !text.contains("0.0 MiB/s"),
+                    "w={} final={} stale 0.0 MiB/s:\n{}",
+                    w,
+                    final_screen,
+                    text
+                );
+                assert!(
+                    !text.contains("19.4 MiB/s"),
+                    "w={} final={} stale 19.4 MiB/s:\n{}",
+                    w,
+                    final_screen,
+                    text
+                );
+                assert!(
+                    text.contains("peak 21.5"),
+                    "w={} final={}\n{}",
+                    w,
+                    final_screen,
+                    text
+                );
+
+                let rows: Vec<String> = (0..buf.area.height).map(|y| buf_row(&buf, y)).collect();
+                let y_tele = rows
+                    .iter()
+                    .position(|r| r.contains("TELEMETRY"))
+                    .expect("telemetry top row") as u16;
+                let title_row = &rows[y_tele as usize];
+                let split_r = (1..w - 1)
+                    .find(|&x| buf[(x, y_tele)].symbol() == "╮")
+                    .expect("left telemetry right corner");
+                assert_eq!(buf[(split_r + 1, y_tele)].symbol(), "╭");
+                assert_eq!(buf[(split_r, y_tele + 4)].symbol(), "╯");
+                assert_eq!(buf[(split_r + 1, y_tele + 4)].symbol(), "╰");
+                let left_inner_w = (split_r - 1) as usize;
+                assert!(
+                    left_inner_w >= BRAILLE_AXIS_MIN_INNER_W,
+                    "w={} left_inner_w={}",
+                    w,
+                    left_inner_w
+                );
+                if left_inner_w >= 56 {
+                    assert!(title_row.contains("avg "), "w={} {:?}", w, title_row);
+                    assert!(
+                        title_row.contains("peak 21.5 MiB/s"),
+                        "w={} {:?}",
+                        w,
+                        title_row
+                    );
+                } else if left_inner_w >= 36 {
+                    assert!(title_row.contains("avg "), "w={} {:?}", w, title_row);
+                    assert!(title_row.contains("peak 21.5"), "w={} {:?}", w, title_row);
+                } else {
+                    assert!(!title_row.contains("avg "), "w={} {:?}", w, title_row);
+                    assert!(title_row.contains("peak 21.5"), "w={} {:?}", w, title_row);
+                }
+
+                let plot_w = left_inner_w - BRAILLE_AXIS_WIDTH;
+                let plot_slots = plot_w * 2;
+                let vis = &s.speed_history[s.speed_history.len().saturating_sub(plot_slots)..];
+                let vis_max = vis.iter().copied().max().unwrap_or(0);
+                let use_kib = vis_max > 0 && vis_max < 1024;
+                let top_tick: String = (1..6).map(|x| buf[(x, y_tele + 1)].symbol()).collect();
+                let mid_tick: String = (1..6).map(|x| buf[(x, y_tele + 2)].symbol()).collect();
+                let bot_tick: String = (1..6).map(|x| buf[(x, y_tele + 3)].symbol()).collect();
+                assert_eq!(top_tick, format_speed_tick(vis_max as f64, use_kib));
+                assert_eq!(mid_tick, format_speed_tick(vis_max as f64 / 2.0, use_kib));
+                assert_eq!(bot_tick, format_speed_tick(0.0, use_kib));
+
+                let mut saw_non_blank = false;
+                for y in (y_tele + 1)..(y_tele + 4) {
+                    assert_eq!(buf[(6, y)].symbol(), "▏", "w={} y={}", w, y);
+                    for x in 7..split_r {
+                        let ch = buf[(x, y)].symbol().chars().next().expect("braille char");
+                        assert!(
+                            ('\u{2800}'..='\u{28FF}').contains(&ch),
+                            "non-braille {:?} at w={} ({},{})",
+                            ch,
+                            w,
+                            x,
+                            y
+                        );
+                        if ch > '\u{2800}' {
+                            saw_non_blank = true;
+                        }
+                    }
+                }
+                assert!(saw_non_blank, "w={} final={}", w, final_screen);
+            }
+        }
+
+        // Empty or all-zero speed history falls back to the placeholder text.
+        for zero_history in [Vec::new(), vec![0u64, 0, 0]] {
+            let mut s = UiState::new("pacbolt update");
+            s.fetch_active = false;
+            s.speed_mbs = 12.3;
+            s.peak_speed_mbs = 21.5;
+            s.speed_history = zero_history;
+            s.active_workers = 1;
+            s.show_logs = false;
+            s.nodes = vec![test_node(
+                "q",
+                "[aur]",
+                "queued",
+                NodeStatus::Queued,
+                None,
+                None,
+            )];
+            let buf = render_buf(&s, 100, 30);
+            let text = buf_text(&buf);
+            assert!(
+                text.contains("throughput Braille chart activates"),
+                "{}\n",
+                text
+            );
+            assert!(!text.contains("0.0 MiB/s"), "{}", text);
+            assert!(!text.contains("19.4 MiB/s"), "{}", text);
+            assert!(!text.contains("12.3 MiB/s"), "{}", text);
+            assert!(
+                !text.chars().any(|c| ('\u{2801}'..='\u{28FF}').contains(&c)),
+                "unexpected braille fallback:\n{}",
+                text
+            );
+            assert!(text.matches("workers: 1").count() >= 2, "{}", text);
+        }
+    }
+
+    #[test]
+    fn receipt_keeps_block_bars_after_waterfall_braille_upgrade() {
+        let mut s = UiState::new("pacbolt update");
+        s.finished_ms = Some(66_000);
+        s.peak_speed_mbs = 21.5;
+        s.nodes = vec![
+            test_node(
+                "d",
+                "[sync]",
+                "alpha",
+                NodeStatus::Done,
+                Some(0),
+                Some(33_000),
+            ),
+            test_node(
+                "r",
+                "[aur]",
+                "bravo",
+                NodeStatus::Running,
+                Some(33_000),
+                Some(66_000),
+            ),
+        ];
+        let receipt = render_receipt(&s, 96);
+        assert!(receipt.contains("pacbolt update waterfall"));
+        assert!(receipt.contains('\u{2588}'), "receipt block bars missing");
+        assert!(!receipt.contains('\u{2593}'));
+        assert!(!receipt.contains('\u{28ff}'));
+        assert!(!receipt.contains('\u{2895}'));
     }
 }
