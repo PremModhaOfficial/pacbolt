@@ -824,7 +824,7 @@ fn hook_action_hint(name: &str) -> &'static str {
     if lower.contains("mkinitcpio") {
         "check /etc/mkinitcpio.conf (COMPRESSION=\"zstd\", COMPRESSION_OPTIONS=(-T0))"
     } else if lower.contains("dkms") {
-        "ensure parallel MAKEFLAGS via sudo pacbolt tune --apply"
+        "ensure parallel MAKEFLAGS via pacbolt tune --apply"
     } else if lower.contains("snap-pac") {
         "Btrfs pre/post snapshots; review snapper retention"
     } else {
@@ -858,7 +858,7 @@ fn mirror_advice(custom_repo: Option<&str>) -> String {
     if custom_repo.is_some() {
         "inspect custom repo server availability/configuration".to_string()
     } else {
-        "sudo pacbolt mirrors --apply".to_string()
+        "pacbolt mirrors --apply".to_string()
     }
 }
 
@@ -1302,12 +1302,12 @@ pub fn summarize_runs(runs: &[RunRecord], ledger_path: &str) -> AggregateReport 
             {
                 "inspect custom repo server availability/configuration".to_string()
             } else if rep.total_mirror_failovers > 0 && custom_failovers > 0 {
-                "sudo pacbolt mirrors --apply (official) and inspect custom repo server availability"
+                "pacbolt mirrors --apply (official) and inspect custom repo server availability"
                     .to_string()
             } else if rep.total_mirror_failovers > 0 {
-                "sudo pacbolt mirrors --apply".to_string()
+                "pacbolt mirrors --apply".to_string()
             } else {
-                "increase -j or refresh mirrors with sudo pacbolt mirrors --apply".to_string()
+                "increase -j or refresh mirrors with pacbolt mirrors --apply".to_string()
             };
             costs.push(TimeCostItem {
                 rank: 0,

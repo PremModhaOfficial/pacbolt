@@ -78,7 +78,7 @@ git clone https://github.com/PremModhaOfficial/pacbolt.git
 cd pacbolt/rust
 cargo build --release
 install -m 0755 target/release/pacbolt ~/.local/bin/pacbolt
-# Or system-wide so `sudo pacbolt` works directly:
+# Optional system-wide install (Rust binary auto-elevates via sudo from ~/.local/bin too):
 sudo install -m 0755 target/release/pacbolt /usr/local/bin/pacbolt
 ```
 
@@ -90,12 +90,12 @@ sudo install -m 0755 target/release/pacbolt /usr/local/bin/pacbolt
 # 1. Inspect both pacman & AUR bottlenecks (read-only)
 pacbolt diagnose
 
-# 2. Benchmark & atomically update /etc/pacman.d/mirrorlist (keeps backup)
-sudo pacbolt mirrors --top 10 --apply
+# 2. Benchmark & atomically update /etc/pacman.d/mirrorlist (keeps backup; auto-elevates via sudo)
+pacbolt mirrors --top 10 --apply
 
 # 3. Preview, then apply safe pacman + makepkg.conf.d + reflector tuning
 pacbolt tune
-sudo pacbolt tune --apply
+pacbolt tune --apply
 
 # 4. Run full accelerated official + AUR update
 pacbolt update
@@ -138,7 +138,7 @@ pacbolt completions powershell | Out-String | Invoke-Expression
 
 ## Arch Packages (AUR + GitHub Releases)
 
-`pacbolt` installs to `/usr/bin/pacbolt`, so `sudo pacbolt ...` works directly. (Installing only to `~/.local/bin` breaks `sudo pacbolt mirrors --apply` / `sudo pacbolt tune --apply` because sudo's default `secure_path` does not include `~/.local/bin`.)
+Auto-elevation applies to the Rust binary only: the Go and Blood implementations do not auto-elevate. In the Rust binary, `pacbolt mirrors --apply` and `pacbolt tune --apply` work directly from any install location: when run as a non-root user, pacbolt re-runs itself under `sudo` using its resolved absolute binary path, so installing to `~/.local/bin` or `~/.cargo/bin` (outside sudo's `secure_path`) is fine. Set `PACBOLT_NO_AUTO_SUDO=1` to disable auto-elevation and run `sudo "$(command -v pacbolt)" ...` (or the exact binary path) manually.
 
 ### AUR packages (recommended)
 
