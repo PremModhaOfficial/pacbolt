@@ -4,6 +4,13 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_pacbolt")
 }
 
+fn effective_uid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    unsafe { geteuid() }
+}
+
 fn run(args: &[&str]) -> (i32, String, String) {
     let out = Command::new(bin()).args(args).output().unwrap();
     (
@@ -83,6 +90,101 @@ fn flag_errors_and_validation() {
     let (rc, _, err) = run(&["mirrors", "--timeout", "999999999999"]);
     assert_eq!(rc, 1);
     assert!(err.contains("out of range"));
+}
+
+#[test]
+fn apply_validation_fails_before_auto_sudo() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("pacbolt-cli-sudo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let fake_sudo = dir.join("sudo");
+    std::fs::write(&fake_sudo, "#!/bin/sh\n: > \"$0.called\"\nexit 99\n").unwrap();
+    std::fs::set_permissions(&fake_sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let called = dir.join("sudo.called");
+
+    let out = Command::new(bin())
+        .env("PATH", &dir)
+        .env_remove("PACBOLT_ELEVATED")
+        .env_remove("PACBOLT_NO_AUTO_SUDO")
+        .args(["tune", "--apply", "--countries", "India\nGermany"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "error: --countries cannot contain newlines or control characters\n"
+    );
+    assert!(
+        !called.exists(),
+        "sudo must not be invoked on validation error"
+    );
+
+    let out = Command::new(bin())
+        .env("PATH", &dir)
+        .env_remove("PACBOLT_ELEVATED")
+        .env_remove("PACBOLT_NO_AUTO_SUDO")
+        .args(["mirrors", "--apply", "--timeout", "999999999999"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("out of range"));
+    assert!(
+        !called.exists(),
+        "sudo must not be invoked on timeout range error"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn auto_sudo_positive_propagates_exit_code_and_argv() {
+    if effective_uid() == 0 {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("pacbolt-cli-sudo-pos-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let fake_sudo = dir.join("sudo");
+    std::fs::write(
+        &fake_sudo,
+        "#!/bin/sh\n{\n  for a in \"$@\"; do printf '%s\\n' \"$a\"; done\n} > \"$0.record\"\nexit 42\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = Command::new(bin())
+        .env("PATH", &dir)
+        .env_remove("PACBOLT_ELEVATED")
+        .env_remove("PACBOLT_NO_AUTO_SUDO")
+        .args(["mirrors", "--apply", "--country", "US"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(42));
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Elevating via sudo"), "{}", stdout);
+
+    let canonical_bin = std::fs::canonicalize(bin()).unwrap();
+    let mut record_os = fake_sudo.clone().into_os_string();
+    record_os.push(".record");
+    let recorded = std::fs::read_to_string(std::path::PathBuf::from(record_os)).unwrap();
+    assert_eq!(
+        recorded,
+        format!(
+            "--\n{}\nmirrors\n--apply\n--country\nUS\n",
+            canonical_bin.display()
+        )
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

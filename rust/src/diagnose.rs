@@ -855,9 +855,12 @@ fn analyze(rep: &Report) -> Vec<Finding> {
             add(
                 "INFO",
                 "AUR/Makepkg",
-                "ccache is not installed (rebuilds C/C++ AUR & -git packages from scratch)".to_string(),
-                "Installing ccache speeds up repeated rebuilds of packages like -git sources.".to_string(),
-                "sudo pacman -S ccache  (then `sudo pacbolt tune --apply` enables BUILDENV+=(ccache))".to_string(),
+                "ccache is not installed (rebuilds C/C++ AUR & -git packages from scratch)"
+                    .to_string(),
+                "Installing ccache speeds up repeated rebuilds of packages like -git sources."
+                    .to_string(),
+                "sudo pacman -S ccache  (then `pacbolt tune --apply` enables BUILDENV+=(ccache))"
+                    .to_string(),
             );
         }
     }

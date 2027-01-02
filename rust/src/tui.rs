@@ -3786,7 +3786,7 @@ fn compute_run_insights(s: &UiState) -> RunInsights {
             )
         } else {
             format!(
-                "{} mirror failovers observed — run `sudo pacbolt mirrors --apply` to refresh slow/flaky mirrors",
+                "{} mirror failovers observed — run `pacbolt mirrors --apply` to refresh slow/flaky mirrors",
                 s.mirror_failovers
             )
         })
@@ -4794,8 +4794,10 @@ mod tests {
         let tip1 = ins1.tip.as_deref().expect("mirror tip");
         let rec1 = sanitize_display_text(&render_receipt(&s1, 108));
         let tui1 = buf_text(&render_buf(&s1, 145, 34));
-        assert!(rec1.contains("sudo pacbolt mirrors --apply"), "{}", rec1);
-        assert!(tui1.contains("sudo pacbolt mirrors --apply"), "{}", tui1);
+        assert!(rec1.contains("pacbolt mirrors --apply"), "{}", rec1);
+        assert!(!rec1.contains("sudo pacbolt mirrors --apply"), "{}", rec1);
+        assert!(tui1.contains("pacbolt mirrors --apply"), "{}", tui1);
+        assert!(!tui1.contains("sudo pacbolt mirrors --apply"), "{}", tui1);
         assert!(tip1.contains("3 mirror failovers"));
 
         // Case 2: slow mkinitcpio hook dominates syu and sets hook tip

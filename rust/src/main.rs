@@ -16,6 +16,10 @@ mod util;
 
 use std::collections::HashMap;
 use std::io::Write;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use completions::{
     FlagKind, FlagSpec, AUR_FLAGS, DIAGNOSE_FLAGS, METRICS_FLAGS, MIRRORS_FLAGS, TUNE_FLAGS,
@@ -211,6 +215,172 @@ fn checked_secs_to_ns(name: &str, secs: i64) -> Result<i64, String> {
         .ok_or_else(|| format!("flag -{} value out of range", name))
 }
 
+fn validate_executable_path(exe: &Path) -> Result<PathBuf, String> {
+    if !exe.is_absolute() {
+        return Err(format!(
+            "executable path is not absolute: {}",
+            exe.display()
+        ));
+    }
+    let resolved =
+        std::fs::canonicalize(exe).map_err(|e| format!("canonicalize {}: {}", exe.display(), e))?;
+    if !resolved.is_absolute() {
+        return Err(format!(
+            "executable path is not absolute: {}",
+            resolved.display()
+        ));
+    }
+    let meta =
+        std::fs::metadata(&resolved).map_err(|e| format!("stat {}: {}", resolved.display(), e))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "executable path is not a regular file: {}",
+            resolved.display()
+        ));
+    }
+    if meta.mode() & 0o111 == 0 {
+        return Err(format!(
+            "executable path is not executable: {}",
+            resolved.display()
+        ));
+    }
+    Ok(resolved)
+}
+
+fn resolve_current_exe() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("resolve current executable: {}", e))?;
+    validate_executable_path(&exe)
+}
+
+fn shell_quote_arg(arg: &str) -> String {
+    if arg.chars().any(char::is_control) {
+        let mut out = String::from("$'");
+        for c in arg.chars() {
+            match c {
+                '\\' => out.push_str("\\\\"),
+                '\'' => out.push_str("\\'"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if c.is_control() => {
+                    let cp = c as u32;
+                    if cp <= 0x7f {
+                        out.push_str(&format!("\\x{:02x}", cp));
+                    } else {
+                        out.push_str(&format!("\\u{:04x}", cp));
+                    }
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('\'');
+        return out;
+    }
+    let safe = !arg.is_empty()
+        && arg.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'.' | b'/' | b':' | b'@' | b'%' | b'+' | b'=' | b',' | b'-'
+                )
+        });
+    if safe {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
+fn format_sudo_rerun_cmd(exe: Option<&Path>, subcmd: &str, args: &[String]) -> String {
+    let mut parts = vec!["sudo".to_string()];
+    match exe {
+        Some(path) => parts.push(shell_quote_arg(&path.to_string_lossy())),
+        None => parts.push("\"$(command -v pacbolt)\"".to_string()),
+    }
+    parts.push(shell_quote_arg(subcmd));
+    parts.extend(args.iter().map(|a| shell_quote_arg(a)));
+    parts.join(" ")
+}
+
+fn should_auto_elevate_from_env(
+    euid_val: u32,
+    elevated: Option<&str>,
+    no_auto_sudo: Option<&str>,
+) -> bool {
+    euid_val != 0
+        && elevated.map(str::trim) != Some("1")
+        && !matches!(
+            no_auto_sudo.map(str::trim),
+            Some(v) if v == "1" || v.eq_ignore_ascii_case("true")
+        )
+}
+
+fn should_auto_elevate() -> bool {
+    should_auto_elevate_from_env(
+        util::euid(),
+        std::env::var("PACBOLT_ELEVATED").ok().as_deref(),
+        std::env::var("PACBOLT_NO_AUTO_SUDO").ok().as_deref(),
+    )
+}
+
+fn exit_status_code(status: std::process::ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
+    }
+    if let Some(sig) = status.signal() {
+        return 128 + sig;
+    }
+    1
+}
+
+fn elevate_exe_with_sudo(
+    sudo_bin: &Path,
+    exe: &Path,
+    subcmd: &str,
+    args: &[String],
+) -> Result<(), String> {
+    println!(
+        "==> [{}] Elevating via sudo ({})...",
+        shell_quote_arg(subcmd),
+        shell_quote_arg(&exe.to_string_lossy())
+    );
+    let status = Command::new(sudo_bin)
+        .arg("--")
+        .arg(exe)
+        .arg(subcmd)
+        .args(args)
+        // Best-effort only: stock sudo env_reset strips this; recursion is prevented by euid == 0.
+        .env("PACBOLT_ELEVATED", "1")
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status();
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!("__exit__:{}", exit_status_code(s))),
+        Err(e) => Err(format!("failed to invoke sudo: {}", e)),
+    }
+}
+
+fn elevate_with_sudo(subcmd: &str, args: &[String]) -> Result<(), String> {
+    let exe = resolve_current_exe()?;
+    let sudo_bin = match util::which("sudo") {
+        Some(p) => p,
+        None => {
+            let mut parts = vec![
+                shell_quote_arg(&exe.to_string_lossy()),
+                shell_quote_arg(subcmd),
+            ];
+            parts.extend(args.iter().map(|a| shell_quote_arg(a)));
+            return Err(format!(
+                "root privileges required and `sudo` not found; run as root: {}",
+                parts.join(" ")
+            ));
+        }
+    };
+    elevate_exe_with_sudo(&sudo_bin, &exe, subcmd, args)
+}
+
 fn cmd_diagnose(cancel: &Cancel, args: &[String]) -> Result<(), String> {
     match parse_flags("diagnose", args, DIAGNOSE_FLAGS) {
         Ok(_) => {}
@@ -243,6 +413,10 @@ fn cmd_mirrors(cancel: &Cancel, args: &[String]) -> Result<(), String> {
     let current_only = flag_bool(&values, "current-only", false);
     let output = flag_str(&values, "output", "");
     let apply = flag_bool(&values, "apply", false);
+
+    if apply && should_auto_elevate() {
+        return elevate_with_sudo("mirrors", args);
+    }
 
     let candidates = if current_only {
         let ml = config::parse_mirrorlist("/etc/pacman.d/mirrorlist")?;
@@ -323,7 +497,12 @@ fn cmd_mirrors(cancel: &Cancel, args: &[String]) -> Result<(), String> {
             }
             Err(e) => {
                 if is_permission_error_message(&e) {
-                    return Err(format!("{} (re-run with: sudo pacbolt mirrors --apply)", e));
+                    let exe = resolve_current_exe().ok();
+                    return Err(format!(
+                        "{} (re-run with: {})",
+                        e,
+                        format_sudo_rerun_cmd(exe.as_deref(), "mirrors", args)
+                    ));
                 }
                 return Err(e);
             }
@@ -751,6 +930,27 @@ fn cmd_tune(args: &[String]) -> Result<(), String> {
     opts.disable_lto = flag_bool(&values, "disable-lto", false);
     opts.apply = flag_bool(&values, "apply", false);
 
+    if opts.apply && should_auto_elevate() {
+        match tune::build_plan(&opts) {
+            Ok(changes) => {
+                if !changes.iter().any(|c| c.changed) {
+                    for ch in &changes {
+                        if !ch.changed {
+                            println!("[OK]   {} (already optimal)", ch.path);
+                        }
+                    }
+                    println!("\nAll checked configs are already tuned.");
+                    return Ok(());
+                }
+                return elevate_with_sudo("tune", args);
+            }
+            Err(e) if is_permission_error_message(&e) => {
+                return elevate_with_sudo("tune", args);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
     let changes = tune::build_plan(&opts)?;
     let mut any_change = false;
     for ch in &changes {
@@ -770,7 +970,7 @@ fn cmd_tune(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     if !opts.apply {
-        println!("\nPreview only (no files modified). Apply with: sudo pacbolt tune --apply");
+        println!("\nPreview only (no files modified). Apply with: pacbolt tune --apply");
         return Ok(());
     }
     match tune::apply(&changes) {
@@ -785,7 +985,12 @@ fn cmd_tune(args: &[String]) -> Result<(), String> {
         }
         Err(e) => {
             if is_permission_error_message(&e) {
-                return Err(format!("{} (re-run with: sudo pacbolt tune --apply)", e));
+                let exe = resolve_current_exe().ok();
+                return Err(format!(
+                    "{} (re-run with: {})",
+                    e,
+                    format_sudo_rerun_cmd(exe.as_deref(), "tune", args)
+                ));
             }
             return Err(e);
         }
@@ -827,6 +1032,9 @@ fn main() {
         Ok(()) => {}
         Err(e) if e == "__help__" => std::process::exit(0),
         Err(e) => {
+            if let Some(code_s) = e.strip_prefix("__exit__:") {
+                std::process::exit(code_s.parse::<i32>().unwrap_or(1));
+            }
             eprintln!("error: {}", e);
             std::process::exit(1);
         }
@@ -912,5 +1120,190 @@ mod tests {
         assert_eq!(parse_go_int("-7").unwrap(), -7);
         assert!(parse_go_int("12x").is_err());
         assert!(checked_secs_to_ns("x", i64::MAX).is_err());
+    }
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("pacbolt-main-test-{}-{}", std::process::id(), tag));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_exec_script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, format!("#!/bin/sh\n{}\n", body)).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn shell_quoting_and_hint_formatting() {
+        assert_eq!(shell_quote_arg("--apply"), "--apply");
+        assert_eq!(shell_quote_arg("India"), "India");
+        assert_eq!(shell_quote_arg(""), "''");
+        assert_eq!(shell_quote_arg("a b"), "'a b'");
+        assert_eq!(shell_quote_arg("a'b"), "'a'\\''b'");
+        assert_eq!(shell_quote_arg("x$y;z"), "'x$y;z'");
+        assert_eq!(shell_quote_arg("\n"), "$'\\n'");
+        assert_eq!(shell_quote_arg("\r"), "$'\\r'");
+        assert_eq!(shell_quote_arg("\t"), "$'\\t'");
+        assert_eq!(shell_quote_arg("\x1b]0;PWN\x07"), "$'\\x1b]0;PWN\\x07'");
+        assert_eq!(shell_quote_arg("\x7f"), "$'\\x7f'");
+        assert_eq!(shell_quote_arg("\u{0085}"), "$'\\u0085'");
+
+        let args = vec!["--apply".to_string()];
+        assert_eq!(
+            format_sudo_rerun_cmd(Some(Path::new("/usr/bin/pacbolt")), "mirrors", &args),
+            "sudo /usr/bin/pacbolt mirrors --apply"
+        );
+        assert_eq!(
+            format_sudo_rerun_cmd(None, "tune", &args),
+            "sudo \"$(command -v pacbolt)\" tune --apply"
+        );
+        assert_eq!(
+            format_sudo_rerun_cmd(
+                Some(Path::new("/home/prm/.local/bin/pacbolt")),
+                "mirrors",
+                &args
+            ),
+            "sudo /home/prm/.local/bin/pacbolt mirrors --apply"
+        );
+        assert_eq!(
+            format_sudo_rerun_cmd(
+                Some(Path::new("/home/prm/My Tools/pacbolt")),
+                "tune",
+                &["--countries".to_string(), "United States".to_string()]
+            ),
+            "sudo '/home/prm/My Tools/pacbolt' tune --countries 'United States'"
+        );
+        assert_eq!(
+            format_sudo_rerun_cmd(Some(Path::new("/tmp/it's/pacbolt")), "tune", &[]),
+            "sudo '/tmp/it'\\''s/pacbolt' tune"
+        );
+        assert_eq!(
+            format_sudo_rerun_cmd(
+                None,
+                "tune",
+                &["--countries".to_string(), "a\nb".to_string()]
+            ),
+            "sudo \"$(command -v pacbolt)\" tune --countries $'a\\nb'"
+        );
+    }
+
+    #[test]
+    fn auto_elevation_env_gating() {
+        assert!(should_auto_elevate_from_env(1000, None, None));
+        assert!(!should_auto_elevate_from_env(0, None, None));
+        assert!(!should_auto_elevate_from_env(1000, Some("1"), None));
+        assert!(!should_auto_elevate_from_env(1000, Some(" 1 "), None));
+        assert!(should_auto_elevate_from_env(1000, Some("0"), None));
+        assert!(!should_auto_elevate_from_env(1000, None, Some("1")));
+        assert!(!should_auto_elevate_from_env(1000, None, Some("true")));
+        assert!(!should_auto_elevate_from_env(1000, None, Some("TRUE")));
+        assert!(!should_auto_elevate_from_env(1000, None, Some(" True ")));
+        assert!(should_auto_elevate_from_env(1000, None, Some("0")));
+        assert!(should_auto_elevate_from_env(1000, None, Some("false")));
+    }
+
+    #[test]
+    fn elevate_exe_with_sudo_invokes_exact_argv_and_preserves_exit_code() {
+        let dir = temp_test_dir("elevate");
+        let sudo_ok = dir.join("sudo-ok");
+        write_exec_script(
+            &sudo_ok,
+            "{\n  printf 'elevated=%s\\n' \"$PACBOLT_ELEVATED\"\n  for a in \"$@\"; do printf 'arg=%s\\n' \"$a\"; done\n} > \"$0.record\"\nexit 0",
+        );
+        let mut rec_os = sudo_ok.clone().into_os_string();
+        rec_os.push(".record");
+        let rec_path = PathBuf::from(rec_os);
+
+        let args = vec!["--apply".to_string(), "a b".to_string()];
+        assert_eq!(
+            elevate_exe_with_sudo(
+                &sudo_ok,
+                Path::new("/home/prm/.local/bin/pacbolt"),
+                "tune",
+                &args
+            ),
+            Ok(())
+        );
+        let recorded = std::fs::read_to_string(&rec_path).unwrap();
+        assert_eq!(
+            recorded,
+            "elevated=1\narg=--\narg=/home/prm/.local/bin/pacbolt\narg=tune\narg=--apply\narg=a b\n"
+        );
+
+        let sudo_fail = dir.join("sudo-fail");
+        write_exec_script(&sudo_fail, "exit 42");
+        assert_eq!(
+            elevate_exe_with_sudo(
+                &sudo_fail,
+                Path::new("/usr/bin/pacbolt"),
+                "mirrors",
+                &["--apply".to_string()]
+            ),
+            Err("__exit__:42".to_string())
+        );
+
+        let missing = dir.join("missing-sudo");
+        let err = elevate_exe_with_sudo(
+            &missing,
+            Path::new("/usr/bin/pacbolt"),
+            "mirrors",
+            &["--apply".to_string()],
+        )
+        .unwrap_err();
+        assert!(err.starts_with("failed to invoke sudo: "), "{}", err);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn executable_path_validation_rejects_relative_missing_and_non_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_test_dir("exe-validate");
+        let file = dir.join("pacbolt");
+        write_exec_script(&file, "exit 0");
+        assert_eq!(
+            validate_executable_path(&file).unwrap(),
+            std::fs::canonicalize(&file).unwrap()
+        );
+
+        let plain = dir.join("plain");
+        std::fs::write(&plain, "data").unwrap();
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = validate_executable_path(&plain).unwrap_err();
+        assert!(err.contains("not executable"), "{}", err);
+
+        let relative = validate_executable_path(Path::new("relative/pacbolt")).unwrap_err();
+        assert!(relative.contains("not absolute"), "{}", relative);
+
+        let missing = dir.join("missing");
+        let err = validate_executable_path(&missing).unwrap_err();
+        assert!(err.contains("canonicalize"), "{}", err);
+
+        let err = validate_executable_path(&dir).unwrap_err();
+        assert!(err.contains("not a regular file"), "{}", err);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_status_code_maps_exit_codes_and_signals() {
+        use std::os::unix::process::ExitStatusExt;
+        let status = Command::new("/bin/sh")
+            .args(["-c", "exit 7"])
+            .status()
+            .unwrap();
+        assert_eq!(exit_status_code(status), 7);
+
+        let status = Command::new("/bin/sh")
+            .args(["-c", "kill -TERM $$"])
+            .status()
+            .unwrap();
+        assert!(status.code().is_none());
+        let signal = status.signal().expect("child terminated by signal");
+        assert_eq!(signal, 15);
+        assert_eq!(exit_status_code(status), 128 + signal);
     }
 }
