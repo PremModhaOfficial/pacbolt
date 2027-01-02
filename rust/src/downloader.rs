@@ -33,6 +33,63 @@ pub struct Task {
     pub download_sig: bool,
 }
 
+#[allow(clippy::enum_variant_names)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TransferEvent {
+    PkgCached {
+        task_idx: usize,
+        file_name: String,
+        repo: String,
+        bytes: i64,
+    },
+    PkgStart {
+        task_idx: usize,
+        file_name: String,
+        repo: String,
+        expected_bytes: i64,
+    },
+    PkgAttemptStart {
+        task_idx: usize,
+        attempt: usize,
+        mirror: String,
+        resume_from: i64,
+    },
+    PkgAttemptProgress {
+        task_idx: usize,
+        attempt: usize,
+        bytes_done: i64,
+        expected_bytes: i64,
+        speed_bps: u64,
+    },
+    PkgAttemptDone {
+        task_idx: usize,
+        attempt: usize,
+        mirror: String,
+        http_status: u16,
+        ok: bool,
+        bytes: i64,
+        err: String,
+    },
+    PkgSigStart {
+        task_idx: usize,
+        file_name: String,
+    },
+    PkgSigDone {
+        task_idx: usize,
+        file_name: String,
+        ok: bool,
+        detail: String,
+    },
+    PkgDone {
+        task_idx: usize,
+        file_name: String,
+        ok: bool,
+        bytes: i64,
+        mirror: String,
+        err: String,
+    },
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Progress {
     pub done_packages: usize,
@@ -84,6 +141,7 @@ pub struct Options {
     pub stall_timeout_ns: i64,
     pub user_agent: String,
     pub on_progress: Option<Arc<dyn Fn(Progress) + Send + Sync>>,
+    pub on_event: Option<Arc<dyn Fn(TransferEvent) + Send + Sync>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -536,9 +594,19 @@ fn prioritize_candidate(cands: &[CandidatePair], first: &CandidatePair) -> Vec<C
     out
 }
 
+struct AttemptEmit<'a> {
+    task_idx: usize,
+    attempt: usize,
+    expected_bytes: i64,
+    on_event: &'a dyn Fn(TransferEvent),
+    last_emit: Instant,
+    emitted_bytes: i64,
+}
+
 struct ProgressTracker<'a> {
     tracked: i64,
     on_bytes: &'a dyn Fn(i64, i64),
+    emit: Option<AttemptEmit<'a>>,
 }
 
 impl<'a> ProgressTracker<'a> {
@@ -546,6 +614,7 @@ impl<'a> ProgressTracker<'a> {
         ProgressTracker {
             tracked: 0,
             on_bytes,
+            emit: None,
         }
     }
 
@@ -554,11 +623,56 @@ impl<'a> ProgressTracker<'a> {
         (self.on_bytes)(net_delta, prog_delta);
     }
 
+    fn record_progress(&mut self, now: Instant, bytes_done: i64) {
+        let Some(em) = self.emit.as_mut() else {
+            return;
+        };
+        if now.duration_since(em.last_emit) < Duration::from_millis(150) {
+            return;
+        }
+        let dt = now
+            .duration_since(em.last_emit)
+            .as_secs_f64()
+            .max(0.000_001);
+        let delta = (bytes_done - em.emitted_bytes).max(0) as f64;
+        let speed_bps = (delta / dt).round() as u64;
+        em.last_emit = now;
+        em.emitted_bytes = bytes_done;
+        (em.on_event)(TransferEvent::PkgAttemptProgress {
+            task_idx: em.task_idx,
+            attempt: em.attempt,
+            bytes_done,
+            expected_bytes: em.expected_bytes,
+            speed_bps,
+        });
+    }
+
     fn reset_partial(&mut self) {
         if self.tracked > 0 {
             let d = -self.tracked;
             self.tracked = 0;
             (self.on_bytes)(0, d);
+        }
+    }
+}
+
+fn emit_transfer(opts: &Options, ev: TransferEvent) {
+    if let Some(cb) = &opts.on_event {
+        cb(ev);
+    }
+}
+
+#[derive(Debug)]
+struct DownloadError {
+    msg: String,
+    http_status: u16,
+}
+
+impl DownloadError {
+    fn new(msg: impl Into<String>, http_status: u16) -> Self {
+        Self {
+            msg: msg.into(),
+            http_status,
         }
     }
 }
@@ -632,7 +746,8 @@ fn fetch_task(
     let mut auth_blocked: HashSet<String> = HashSet::new();
     let mut last_err: Option<String> = None;
 
-    for _attempt in 0..max_attempts {
+    for attempt_zero in 0..max_attempts {
+        let attempt = (attempt_zero + 1) as usize;
         if cancel.is_cancelled() {
             let _ = fs::remove_file(&part_path);
             return Err("context canceled".to_string());
@@ -663,6 +778,28 @@ fn fetch_task(
         };
         tried.insert(cp.full_url.clone());
         let attempt_start = Instant::now();
+        let resume_from = fs::symlink_metadata(&part_path)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len() as i64)
+            .unwrap_or(0);
+        tracker.emit = opts.on_event.as_deref().map(|cb| AttemptEmit {
+            task_idx: pt.orig_idx,
+            attempt,
+            expected_bytes: t.expected_size,
+            on_event: cb,
+            last_emit: attempt_start,
+            emitted_bytes: resume_from,
+        });
+        emit_transfer(
+            opts,
+            TransferEvent::PkgAttemptStart {
+                task_idx: pt.orig_idx,
+                attempt,
+                mirror: mirror_origin(&cp.full_url),
+                resume_from,
+            },
+        );
         let result = download_file_with_resume(
             cancel,
             client,
@@ -674,8 +811,9 @@ fn fetch_task(
             buf,
             &mut tracker,
         );
+        let mirror = mirror_origin(&cp.full_url);
         match result {
-            Ok(delta) => {
+            Ok((delta, http_status)) => {
                 if t.download_sig {
                     let _ = fs::remove_file(format!("{}.sig", dst));
                 }
@@ -683,22 +821,60 @@ fn fetch_task(
                     let msg = format!("rename {}: {}", t.file_name, io_err_string(&e));
                     pool.record_failure(&cp, &msg);
                     let _ = fs::remove_file(&part_path);
+                    emit_transfer(
+                        opts,
+                        TransferEvent::PkgAttemptDone {
+                            task_idx: pt.orig_idx,
+                            attempt,
+                            mirror,
+                            http_status,
+                            ok: false,
+                            bytes: 0,
+                            err: msg.clone(),
+                        },
+                    );
                     return Err(msg);
                 }
                 pool.record_success(&cp, delta, attempt_start.elapsed());
+                emit_transfer(
+                    opts,
+                    TransferEvent::PkgAttemptDone {
+                        task_idx: pt.orig_idx,
+                        attempt,
+                        mirror,
+                        http_status,
+                        ok: true,
+                        bytes: delta,
+                        err: String::new(),
+                    },
+                );
                 return Ok(cp);
             }
             Err(e) => {
-                if classify_mirror_error(&e) == "auth_required" {
+                let http_status = e.http_status;
+                let msg = e.msg;
+                if classify_mirror_error(&msg) == "auth_required" {
                     auth_blocked.insert(cp.full_url.clone());
                     pool.record_auth_failure(&cp);
                 } else {
-                    pool.record_failure(&cp, &e);
+                    pool.record_failure(&cp, &msg);
                 }
+                emit_transfer(
+                    opts,
+                    TransferEvent::PkgAttemptDone {
+                        task_idx: pt.orig_idx,
+                        attempt,
+                        mirror,
+                        http_status,
+                        ok: false,
+                        bytes: 0,
+                        err: redact_urls_in_text(&msg),
+                    },
+                );
                 last_err = Some(format!(
                     "{}: {}",
                     redact_url(&cp.full_url),
-                    redact_urls_in_text(&e)
+                    redact_urls_in_text(&msg)
                 ));
             }
         }
@@ -718,15 +894,18 @@ fn download_file_with_resume(
     user_agent: &str,
     buf: &mut [u8],
     tracker: &mut ProgressTracker,
-) -> Result<i64, String> {
+) -> Result<(i64, u16), DownloadError> {
     let mut existing: i64 = 0;
     if let Ok(info) = fs::symlink_metadata(part_path) {
         if !info.is_file() {
-            return Err(format!("refusing non-regular file {}", part_path));
+            return Err(DownloadError::new(
+                format!("refusing non-regular file {}", part_path),
+                0,
+            ));
         }
         existing = info.len() as i64;
         if expected_size > 0 && existing == expected_size {
-            return Ok(0);
+            return Ok((0, 0));
         }
         if expected_size > 0 && existing > expected_size {
             let _ = fs::remove_file(part_path);
@@ -753,12 +932,15 @@ fn download_file_with_resume(
             if e.to_ascii_lowercase().contains("timed out")
                 || e.to_ascii_lowercase().contains("timeout")
             {
-                return Err(format!(
-                    "timeout waiting for headers ({})",
-                    fix_duration_round_secs(stall)
+                return Err(DownloadError::new(
+                    format!(
+                        "timeout waiting for headers ({})",
+                        fix_duration_round_secs(stall)
+                    ),
+                    0,
                 ));
             }
-            return Err(e);
+            return Err(DownloadError::new(e, 0));
         }
     };
     let code = status_u16(&resp);
@@ -773,9 +955,12 @@ fn download_file_with_resume(
                 if !cr.starts_with(&want_prefix) {
                     let _ = fs::remove_file(part_path);
                     tracker.reset_partial();
-                    return Err(format!(
-                        "invalid 206 Content-Range \"{}\" (expected \"{}\")",
-                        cr, want_prefix
+                    return Err(DownloadError::new(
+                        format!(
+                            "invalid 206 Content-Range \"{}\" (expected \"{}\")",
+                            cr, want_prefix
+                        ),
+                        code,
                     ));
                 }
                 append = true;
@@ -791,17 +976,17 @@ fn download_file_with_resume(
         }
         416 => {
             if expected_size > 0 && existing == expected_size {
-                return Ok(0);
+                return Ok((0, code));
             }
             let _ = fs::remove_file(part_path);
             tracker.reset_partial();
-            return Err("HTTP 416 (reset partial)".to_string());
+            return Err(DownloadError::new("HTTP 416 (reset partial)", code));
         }
-        _ => return Err(format!("HTTP {}", code)),
+        _ => return Err(DownloadError::new(format!("HTTP {}", code), code)),
     }
     if let Some(ct) = header_str(&resp, "content-type") {
         if crate::net::is_html_content_type(&ct) {
-            return Err("captive portal / HTML response".to_string());
+            return Err(DownloadError::new("captive portal / HTML response", code));
         }
     }
     if reset_now {
@@ -809,7 +994,8 @@ fn download_file_with_resume(
         tracker.reset_partial();
         existing = 0;
     }
-    let mut f = open_safe_part_file(part_path, append, create_trunc)?;
+    let mut f = open_safe_part_file(part_path, append, create_trunc)
+        .map_err(|m| DownloadError::new(m, code))?;
 
     let mut read_cap: i64 = MAX_UNBOUNDED_PKG_BYTES;
     if expected_size > 0 {
@@ -834,7 +1020,7 @@ fn download_file_with_resume(
                 Ok(0) => break,
                 Ok(n) => {
                     if let Err(e) = f.write_all(&buf[..n]) {
-                        return Err(io_err_string(&e));
+                        return Err(DownloadError::new(io_err_string(&e), code));
                     }
                     let n64 = n as i64;
                     written += n64;
@@ -842,18 +1028,19 @@ fn download_file_with_resume(
                     window_bytes += n64;
                     tracker.add(n64, n64);
                     let now = Instant::now();
+                    tracker.record_progress(now, existing + written);
                     if now.duration_since(last_reset) >= reset_interval {
                         if cancel.is_cancelled() {
-                            return Err("transfer stalled".to_string());
+                            return Err(DownloadError::new("transfer stalled", code));
                         }
                         if now.duration_since(window_start) >= stall {
                             let dur = now.duration_since(window_start).as_secs_f64();
                             if dur > 0.0 {
                                 let rate = window_bytes as f64 / dur;
                                 if rate < MIN_DRIP_BYTES_PER_SEC {
-                                    return Err(format!(
-                                        "slow mirror ({:.1} KiB/s)",
-                                        rate / 1024.0
+                                    return Err(DownloadError::new(
+                                        format!("slow mirror ({:.1} KiB/s)", rate / 1024.0),
+                                        code,
                                     ));
                                 }
                             }
@@ -879,23 +1066,23 @@ fn download_file_with_resume(
         }
     }
     if let Err(e) = f.sync_data() {
-        return Err(io_err_string(&e));
+        return Err(DownloadError::new(io_err_string(&e), code));
     }
     drop(f);
     if let Some(e) = read_error {
-        return Err(e);
+        return Err(DownloadError::new(e, code));
     }
 
     let total = existing + written;
     if expected_size > 0 && total != expected_size {
         let _ = fs::remove_file(part_path);
         tracker.reset_partial();
-        return Err(format!(
-            "size mismatch: got {}, expected {}",
-            total, expected_size
+        return Err(DownloadError::new(
+            format!("size mismatch: got {}, expected {}", total, expected_size),
+            code,
         ));
     }
-    Ok(written)
+    Ok((written, code))
 }
 
 fn verify_root_cache_dir_safety(dir: &str) -> Result<(), String> {
@@ -920,12 +1107,15 @@ fn verify_root_cache_dir_safety(dir: &str) -> Result<(), String> {
 
 #[derive(Clone)]
 struct PreparedTask {
+    orig_idx: usize,
     task: Task,
     candidates: Vec<CandidatePair>,
 }
 
 #[derive(Clone)]
 struct SigJob {
+    orig_idx: usize,
+    file_name: String,
     dst: String,
     candidates: Vec<CandidatePair>,
 }
@@ -1103,7 +1293,9 @@ pub fn run(
 
     let mut ordered: Vec<PreparedTask> = tasks
         .iter()
-        .map(|t| PreparedTask {
+        .enumerate()
+        .map(|(idx, t)| PreparedTask {
+            orig_idx: idx,
             task: t.clone(),
             candidates: build_candidate_pairs(t),
         })
@@ -1173,12 +1365,20 @@ pub fn run(
         let client = client.clone();
         let cancel = cancel.clone();
         let pool = pool.clone();
+        let on_event = opts.on_event.clone();
         sig_handles.push(std::thread::spawn(move || {
             while let Some(job) = queue.pop() {
                 if cancel.is_cancelled() {
                     continue;
                 }
-                let _ = download_optional_sig_with_failover(
+                if let Some(cb) = &on_event {
+                    cb(TransferEvent::PkgSigStart {
+                        task_idx: job.orig_idx,
+                        file_name: job.file_name.clone(),
+                    });
+                }
+                let existed = file_exists_non_empty(&job.dst);
+                let res = download_optional_sig_with_failover(
                     &cancel,
                     &client,
                     pool.as_ref(),
@@ -1186,6 +1386,26 @@ pub fn run(
                     &job.dst,
                     stall,
                 );
+                if let Some(cb) = &on_event {
+                    match res {
+                        Ok(()) => cb(TransferEvent::PkgSigDone {
+                            task_idx: job.orig_idx,
+                            file_name: job.file_name.clone(),
+                            ok: true,
+                            detail: if existed {
+                                "present".to_string()
+                            } else {
+                                "saved".to_string()
+                            },
+                        }),
+                        Err(e) => cb(TransferEvent::PkgSigDone {
+                            task_idx: job.orig_idx,
+                            file_name: job.file_name.clone(),
+                            ok: false,
+                            detail: redact_urls_in_text(&e),
+                        }),
+                    }
+                }
             }
         }));
     }
@@ -1216,6 +1436,17 @@ pub fn run(
                     let pt = &ordered[idx];
                     let t = &pt.task;
                     if let Err(e) = validate_file_name(&t.file_name) {
+                        emit_transfer(
+                            opts_ref,
+                            TransferEvent::PkgDone {
+                                task_idx: pt.orig_idx,
+                                file_name: t.file_name.clone(),
+                                ok: false,
+                                bytes: 0,
+                                mirror: String::new(),
+                                err: e.clone(),
+                            },
+                        );
                         stats.failed_cnt.fetch_add(1, Ordering::SeqCst);
                         failed_mutex.lock().unwrap().push(TaskError {
                             task: t.clone(),
@@ -1230,6 +1461,15 @@ pub fn run(
                         &t.file_name,
                         t.expected_size,
                     ) {
+                        emit_transfer(
+                            opts_ref,
+                            TransferEvent::PkgCached {
+                                task_idx: pt.orig_idx,
+                                file_name: t.file_name.clone(),
+                                repo: t.repo.clone(),
+                                bytes: sz,
+                            },
+                        );
                         stats.skipped.fetch_add(1, Ordering::SeqCst);
                         stats.progress_bytes.fetch_add(sz, Ordering::SeqCst);
                         if t.download_sig
@@ -1237,6 +1477,8 @@ pub fn run(
                             && !file_exists_non_empty(&format!("{}.sig", cached_path))
                         {
                             sig_queue.push(SigJob {
+                                orig_idx: pt.orig_idx,
+                                file_name: t.file_name.clone(),
                                 dst: format!("{}.sig", cached_path),
                                 candidates: pt.candidates.clone(),
                             });
@@ -1254,6 +1496,15 @@ pub fn run(
                             stats.progress_bytes.fetch_add(prog_delta, Ordering::SeqCst);
                         }
                     };
+                    emit_transfer(
+                        opts_ref,
+                        TransferEvent::PkgStart {
+                            task_idx: pt.orig_idx,
+                            file_name: t.file_name.clone(),
+                            repo: t.repo.clone(),
+                            expected_bytes: t.expected_size,
+                        },
+                    );
                     match fetch_task(
                         cancel,
                         client,
@@ -1266,15 +1517,44 @@ pub fn run(
                     ) {
                         Ok(chosen) => {
                             stats.downloaded.fetch_add(1, Ordering::SeqCst);
+                            let final_bytes = if t.expected_size > 0 {
+                                t.expected_size
+                            } else {
+                                fs::metadata(&dst).map(|m| m.len() as i64).unwrap_or(0)
+                            };
+                            emit_transfer(
+                                opts_ref,
+                                TransferEvent::PkgDone {
+                                    task_idx: pt.orig_idx,
+                                    file_name: t.file_name.clone(),
+                                    ok: true,
+                                    bytes: final_bytes,
+                                    mirror: mirror_origin(&chosen.full_url),
+                                    err: String::new(),
+                                },
+                            );
                             if t.download_sig {
                                 let ordered_cands = prioritize_candidate(&pt.candidates, &chosen);
                                 sig_queue.push(SigJob {
+                                    orig_idx: pt.orig_idx,
+                                    file_name: t.file_name.clone(),
                                     dst: format!("{}.sig", dst),
                                     candidates: ordered_cands,
                                 });
                             }
                         }
                         Err(e) => {
+                            emit_transfer(
+                                opts_ref,
+                                TransferEvent::PkgDone {
+                                    task_idx: pt.orig_idx,
+                                    file_name: t.file_name.clone(),
+                                    ok: false,
+                                    bytes: 0,
+                                    mirror: String::new(),
+                                    err: e.clone(),
+                                },
+                            );
                             stats.failed_cnt.fetch_add(1, Ordering::SeqCst);
                             failed_mutex.lock().unwrap().push(TaskError {
                                 task: t.clone(),
@@ -1535,7 +1815,7 @@ mod tests {
             &mut buf,
             &mut tracker,
         );
-        assert_eq!(ok.unwrap(), 10);
+        assert_eq!(ok.unwrap(), (10, 200));
         assert_eq!(fs::read(&dst_part).unwrap(), b"ABCDEFGHIJ");
     }
 
@@ -1591,7 +1871,7 @@ mod tests {
             &mut tracker,
         );
         assert!(res.is_err());
-        assert!(res.unwrap_err().contains("invalid 206 Content-Range"));
+        assert!(res.unwrap_err().msg.contains("invalid 206 Content-Range"));
         assert!(!part.exists());
     }
 
@@ -1988,5 +2268,479 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs::read(&dst).unwrap(), b"SIG");
+    }
+
+    fn collect_events() -> (
+        Arc<std::sync::Mutex<Vec<TransferEvent>>>,
+        impl Fn(TransferEvent) + Send + Sync + 'static,
+    ) {
+        let events = Arc::new(std::sync::Mutex::new(Vec::<TransferEvent>::new()));
+        let events2 = events.clone();
+        let cb = move |ev: TransferEvent| {
+            events2.lock().unwrap().push(ev);
+        };
+        (events, cb)
+    }
+
+    #[test]
+    fn transfer_events_cached_hit_emits_pkg_cached_only() {
+        let data = "ARCHPKGDATA".repeat(4096).into_bytes();
+        let cache = temp_dir("dl-ev-cached");
+        let name = "linux-6.12.1-1-x86_64.pkg.tar.zst";
+        fs::write(cache.join(name), &data).unwrap();
+        let (events, cb) = collect_events();
+        let tasks = vec![Task {
+            repo: "core".to_string(),
+            arch: "x86_64".to_string(),
+            file_name: name.to_string(),
+            expected_size: data.len() as i64,
+            mirrors: vec!["https://unused.invalid/$repo/os/$arch".to_string()],
+            download_sig: false,
+            ..Default::default()
+        }];
+        let res = run(
+            &crate::util::Cancel::new(),
+            tasks,
+            Options {
+                cache_dir: cache.to_string_lossy().into_owned(),
+                concurrency: 1,
+                stall_timeout_ns: 2 * crate::util::NS_PER_SEC,
+                on_event: Some(Arc::new(cb)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.skipped, 1);
+        let evs = events.lock().unwrap().clone();
+        assert_eq!(evs.len(), 1, "evs={:?}", evs);
+        match &evs[0] {
+            TransferEvent::PkgCached {
+                task_idx,
+                file_name,
+                repo,
+                bytes,
+            } => {
+                assert_eq!(*task_idx, 0);
+                assert_eq!(file_name, name);
+                assert_eq!(repo, "core");
+                assert_eq!(*bytes, data.len() as i64);
+            }
+            other => panic!("expected PkgCached, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn transfer_events_clean_download_progress_and_sig_events() {
+        let pkg_data = "ARCHPKGDATA".repeat(4096).into_bytes();
+        let sig_data = b"MOCKSIG".to_vec();
+        let pkg_c = pkg_data.clone();
+        let sig_c = sig_data.clone();
+        let srv = TestServer::start(move |path, _h, _| {
+            let mut resp = if path.ends_with(".sig") {
+                TestResponse::new(200, "application/octet-stream", sig_c.clone())
+            } else {
+                TestResponse::new(200, "application/octet-stream", pkg_c.clone())
+            };
+            resp.delay = Some(Duration::from_millis(180));
+            resp
+        });
+        let cache = temp_dir("dl-ev-clean");
+        let (events, cb) = collect_events();
+        let name = "linux-6.12.1-1-x86_64.pkg.tar.zst";
+        let tasks = vec![Task {
+            repo: "core".to_string(),
+            arch: "x86_64".to_string(),
+            file_name: name.to_string(),
+            expected_size: pkg_data.len() as i64,
+            mirrors: vec![format!("{}/$repo/os/$arch", srv.url)],
+            download_sig: true,
+            ..Default::default()
+        }];
+        let res = run(
+            &crate::util::Cancel::new(),
+            tasks,
+            Options {
+                cache_dir: cache.to_string_lossy().into_owned(),
+                concurrency: 1,
+                stall_timeout_ns: 2 * crate::util::NS_PER_SEC,
+                on_event: Some(Arc::new(cb)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.downloaded, 1);
+        let evs = events.lock().unwrap().clone();
+        let idx_of = |f: &dyn Fn(&TransferEvent) -> bool| -> usize {
+            evs.iter()
+                .position(f)
+                .unwrap_or_else(|| panic!("missing event in {:?}", evs))
+        };
+        let pkg_start = idx_of(&|e| matches!(e, TransferEvent::PkgStart { .. }));
+        let attempt_start =
+            idx_of(&|e| matches!(e, TransferEvent::PkgAttemptStart { attempt: 1, .. }));
+        let progress = evs.iter().find_map(|e| match e {
+            TransferEvent::PkgAttemptProgress {
+                task_idx,
+                attempt,
+                bytes_done,
+                expected_bytes,
+                speed_bps,
+            } => Some((
+                *task_idx,
+                *attempt,
+                *bytes_done,
+                *expected_bytes,
+                *speed_bps,
+            )),
+            _ => None,
+        });
+        let attempt_done = idx_of(&|e| {
+            matches!(
+                e,
+                TransferEvent::PkgAttemptDone {
+                    attempt: 1,
+                    ok: true,
+                    ..
+                }
+            )
+        });
+        let pkg_done = idx_of(&|e| matches!(e, TransferEvent::PkgDone { ok: true, .. }));
+        assert!(
+            pkg_start < attempt_start && attempt_start < attempt_done && attempt_done < pkg_done,
+            "evs={:?}",
+            evs
+        );
+        match &evs[pkg_start] {
+            TransferEvent::PkgStart {
+                task_idx,
+                file_name,
+                repo,
+                expected_bytes,
+            } => {
+                assert_eq!(*task_idx, 0);
+                assert_eq!(file_name, name);
+                assert_eq!(repo, "core");
+                assert_eq!(*expected_bytes, pkg_data.len() as i64);
+            }
+            _ => unreachable!(),
+        }
+        match &evs[attempt_start] {
+            TransferEvent::PkgAttemptStart {
+                task_idx,
+                attempt,
+                mirror,
+                resume_from,
+            } => {
+                assert_eq!(*task_idx, 0);
+                assert_eq!(*attempt, 1);
+                assert!(!mirror.is_empty());
+                assert_eq!(*resume_from, 0);
+            }
+            _ => unreachable!(),
+        }
+        let (ti, at, bd, eb, speed) = progress.expect("progress event emitted");
+        assert_eq!((ti, at, eb), (0, 1, pkg_data.len() as i64));
+        assert!(bd > 0 && speed > 0, "progress={:?}", progress);
+        match &evs[attempt_done] {
+            TransferEvent::PkgAttemptDone {
+                ok,
+                bytes,
+                err,
+                http_status,
+                ..
+            } => {
+                assert!(*ok);
+                assert_eq!(*http_status, 200);
+                assert_eq!(*bytes, pkg_data.len() as i64);
+                assert!(err.is_empty());
+            }
+            _ => unreachable!(),
+        }
+        match &evs[pkg_done] {
+            TransferEvent::PkgDone {
+                ok,
+                bytes,
+                mirror,
+                err,
+                ..
+            } => {
+                assert!(*ok);
+                assert_eq!(*bytes, pkg_data.len() as i64);
+                assert!(!mirror.is_empty());
+                assert!(err.is_empty());
+            }
+            _ => unreachable!(),
+        }
+        assert!(evs
+            .iter()
+            .any(|e| matches!(e, TransferEvent::PkgSigStart { task_idx: 0, .. })));
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            TransferEvent::PkgSigDone {
+                task_idx: 0,
+                ok: true,
+                ..
+            }
+        )));
+        assert_eq!(fs::read(cache.join(name)).unwrap(), pkg_data);
+        assert_eq!(
+            fs::read(cache.join(format!("{}.sig", name))).unwrap(),
+            sig_data
+        );
+    }
+
+    #[test]
+    fn transfer_events_http_206_resume_reports_resume_offset_and_delta() {
+        let pkg_data = "RESUMEDATA".repeat(2048).into_bytes();
+        let data_c = pkg_data.clone();
+        let srv = TestServer::start(move |_path, headers, _| {
+            if let Some(range) = headers.get("range") {
+                if let Some(spec) = range.strip_prefix("bytes=") {
+                    if let Some(start_str) = spec.split('-').next() {
+                        if let Ok(start) = start_str.parse::<usize>() {
+                            if start <= data_c.len() {
+                                let body = data_c[start..].to_vec();
+                                let cr = format!(
+                                    "bytes {}-{}/{}",
+                                    start,
+                                    data_c.len() - 1,
+                                    data_c.len()
+                                );
+                                return TestResponse::new(206, "application/octet-stream", body)
+                                    .with_header("Content-Range", &cr);
+                            }
+                        }
+                    }
+                }
+            }
+            TestResponse::new(200, "application/octet-stream", data_c.clone())
+        });
+        let cache = temp_dir("dl-ev-resume");
+        let name = "resume-1.0-1-x86_64.pkg.tar.zst";
+        let prefix = 4096usize;
+        fs::write(
+            cache.join(format!("{}.pacbolt.part", name)),
+            &pkg_data[..prefix],
+        )
+        .unwrap();
+        let (events, cb) = collect_events();
+        let tasks = vec![Task {
+            repo: "extra".to_string(),
+            arch: "x86_64".to_string(),
+            file_name: name.to_string(),
+            expected_size: pkg_data.len() as i64,
+            mirrors: vec![format!("{}/$repo/os/$arch", srv.url)],
+            download_sig: false,
+            ..Default::default()
+        }];
+        let res = run(
+            &crate::util::Cancel::new(),
+            tasks,
+            Options {
+                cache_dir: cache.to_string_lossy().into_owned(),
+                concurrency: 1,
+                stall_timeout_ns: 2 * crate::util::NS_PER_SEC,
+                on_event: Some(Arc::new(cb)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.downloaded, 1);
+        let evs = events.lock().unwrap().clone();
+        let attempt_start = evs
+            .iter()
+            .find_map(|e| match e {
+                TransferEvent::PkgAttemptStart {
+                    attempt,
+                    resume_from,
+                    ..
+                } => Some((*attempt, *resume_from)),
+                _ => None,
+            })
+            .expect("attempt start");
+        assert_eq!(attempt_start, (1, prefix as i64));
+        let attempt_done = evs
+            .iter()
+            .find_map(|e| match e {
+                TransferEvent::PkgAttemptDone {
+                    attempt,
+                    ok,
+                    bytes,
+                    http_status,
+                    ..
+                } => Some((*attempt, *ok, *http_status, *bytes)),
+                _ => None,
+            })
+            .expect("attempt done");
+        assert_eq!(
+            attempt_done,
+            (1, true, 206, (pkg_data.len() - prefix) as i64),
+            "evs={:?}",
+            evs
+        );
+        let pkg_done = evs
+            .iter()
+            .find_map(|e| match e {
+                TransferEvent::PkgDone { ok, bytes, .. } => Some((*ok, *bytes)),
+                _ => None,
+            })
+            .expect("pkg done");
+        assert_eq!(pkg_done, (true, pkg_data.len() as i64));
+        assert_eq!(fs::read(cache.join(name)).unwrap(), pkg_data);
+    }
+
+    #[test]
+    fn transfer_events_mirror_failover_503_then_200() {
+        let pkg_data = "FAILOVERDATA".repeat(1024).into_bytes();
+        let bad = TestServer::start(|_p, _h, _| TestResponse::text(503, "mirror busy"));
+        let data_c = pkg_data.clone();
+        let good = TestServer::start(move |_p, _h, _| {
+            TestResponse::new(200, "application/octet-stream", data_c.clone())
+        });
+        let cache = temp_dir("dl-ev-failover");
+        let (events, cb) = collect_events();
+        let name = "failover-1.0-1-x86_64.pkg.tar.zst";
+        let tasks = vec![Task {
+            repo: "extra".to_string(),
+            arch: "x86_64".to_string(),
+            file_name: name.to_string(),
+            expected_size: pkg_data.len() as i64,
+            mirrors: vec![
+                format!("{}/$repo/os/$arch", bad.url),
+                format!("{}/$repo/os/$arch", good.url),
+            ],
+            download_sig: false,
+            ..Default::default()
+        }];
+        let res = run(
+            &crate::util::Cancel::new(),
+            tasks,
+            Options {
+                cache_dir: cache.to_string_lossy().into_owned(),
+                concurrency: 1,
+                stall_timeout_ns: 2 * crate::util::NS_PER_SEC,
+                on_event: Some(Arc::new(cb)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.downloaded, 1);
+        let evs = events.lock().unwrap().clone();
+        let attempts: Vec<(usize, bool, String, String)> = evs
+            .iter()
+            .filter_map(|e| match e {
+                TransferEvent::PkgAttemptStart {
+                    attempt, mirror, ..
+                } => Some((*attempt, true, mirror.clone(), String::new())),
+                TransferEvent::PkgAttemptDone {
+                    attempt,
+                    mirror,
+                    ok,
+                    err,
+                    ..
+                } => Some((*attempt, *ok, mirror.clone(), err.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(attempts.len(), 4, "evs={:?}", evs);
+        assert_eq!(attempts[0].0, 1);
+        assert!(attempts[0].2.contains("127.0.0.1"));
+        assert_eq!(attempts[1].0, 1);
+        assert!(!attempts[1].1);
+        assert!(attempts[1].3.contains("HTTP 503"), "{:?}", attempts[1]);
+        assert_eq!(attempts[2].0, 2);
+        assert_eq!(attempts[3].0, 2);
+        assert!(attempts[3].1);
+        assert!(attempts[3].3.is_empty());
+        let failed_status = evs.iter().find_map(|e| match e {
+            TransferEvent::PkgAttemptDone {
+                attempt: 1,
+                ok: false,
+                http_status,
+                ..
+            } => Some(*http_status),
+            _ => None,
+        });
+        assert_eq!(failed_status, Some(503));
+        let ok_status = evs.iter().find_map(|e| match e {
+            TransferEvent::PkgAttemptDone {
+                attempt: 2,
+                ok: true,
+                http_status,
+                ..
+            } => Some(*http_status),
+            _ => None,
+        });
+        assert_eq!(ok_status, Some(200));
+        // attempt 2 must hit the other mirror origin.
+        assert_ne!(attempts[0].2, attempts[2].2);
+        let pkg_done = evs.iter().find_map(|e| match e {
+            TransferEvent::PkgDone {
+                ok, bytes, mirror, ..
+            } => Some((*ok, *bytes, mirror.clone())),
+            _ => None,
+        });
+        let (ok, bytes, mirror) = pkg_done.expect("pkg done");
+        assert!(ok);
+        assert_eq!(bytes, pkg_data.len() as i64);
+        assert_eq!(mirror, attempts[2].2);
+        assert_eq!(fs::read(cache.join(name)).unwrap(), pkg_data);
+    }
+
+    #[test]
+    fn transfer_events_complete_partial_reuse_reports_no_http_status() {
+        let pkg_data = "REUSEDATA".repeat(1024).into_bytes();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = hits.clone();
+        let srv = TestServer::start(move |_path, _h, _| {
+            hits_c.fetch_add(1, Ordering::SeqCst);
+            TestResponse::text(500, "should not be requested")
+        });
+        let cache = temp_dir("dl-ev-reuse-partial");
+        let name = "reuse-1.0-1-x86_64.pkg.tar.zst";
+        fs::write(cache.join(format!("{}.pacbolt.part", name)), &pkg_data).unwrap();
+        let (events, cb) = collect_events();
+        let tasks = vec![Task {
+            repo: "extra".to_string(),
+            arch: "x86_64".to_string(),
+            file_name: name.to_string(),
+            expected_size: pkg_data.len() as i64,
+            mirrors: vec![format!("{}/$repo/os/$arch", srv.url)],
+            download_sig: false,
+            ..Default::default()
+        }];
+        let res = run(
+            &crate::util::Cancel::new(),
+            tasks,
+            Options {
+                cache_dir: cache.to_string_lossy().into_owned(),
+                concurrency: 1,
+                stall_timeout_ns: 2 * crate::util::NS_PER_SEC,
+                on_event: Some(Arc::new(cb)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.downloaded, 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        let evs = events.lock().unwrap().clone();
+        let done = evs
+            .iter()
+            .find_map(|e| match e {
+                TransferEvent::PkgAttemptDone {
+                    ok,
+                    bytes,
+                    http_status,
+                    ..
+                } => Some((*ok, *bytes, *http_status)),
+                _ => None,
+            })
+            .expect("attempt done");
+        assert_eq!(done, (true, 0, 0));
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            TransferEvent::PkgDone { ok: true, bytes, .. } if *bytes == pkg_data.len() as i64
+        )));
+        assert_eq!(fs::read(cache.join(name)).unwrap(), pkg_data);
     }
 }
