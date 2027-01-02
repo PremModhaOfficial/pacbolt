@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -23,6 +24,10 @@ use crate::gfx::{
     WaterfallSpanSpec,
 };
 use crate::metrics::{current_rss_kib, system_load_1m, AurPkgMetric, SpanRecord};
+use crate::ui_proto::{
+    self, ExternalUiSession, MirrorProto, NdjsonSink, TraceRecorder, UiEvent, UiMode,
+    PROTOCOL_VERSION,
+};
 use crate::util::{num_cpus, Cancel};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +49,17 @@ impl NodeStatus {
             NodeStatus::Failed => "failed",
         }
     }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "queued" => Some(NodeStatus::Queued),
+            "running" => Some(NodeStatus::Running),
+            "done" => Some(NodeStatus::Done),
+            "warn" => Some(NodeStatus::Warn),
+            "failed" => Some(NodeStatus::Failed),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +73,29 @@ pub enum Accent {
 }
 
 impl Accent {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Accent::Cyan => "cyan",
+            Accent::Green => "green",
+            Accent::Orange => "orange",
+            Accent::Amber => "amber",
+            Accent::Magenta => "magenta",
+            Accent::Red => "red",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cyan" => Some(Accent::Cyan),
+            "green" => Some(Accent::Green),
+            "orange" => Some(Accent::Orange),
+            "amber" => Some(Accent::Amber),
+            "magenta" => Some(Accent::Magenta),
+            "red" => Some(Accent::Red),
+            _ => None,
+        }
+    }
+
     fn color(self) -> Color {
         match self {
             Accent::Cyan => Color::Cyan,
@@ -210,6 +249,16 @@ pub enum FinishKind {
     Complete,
     UpToDate,
     Failed,
+}
+
+impl FinishKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FinishKind::Complete => "complete",
+            FinishKind::UpToDate => "up_to_date",
+            FinishKind::Failed => "failed",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -718,6 +767,26 @@ impl TerminalFactory for RealTerminalFactory {
     }
 }
 
+pub fn resolve_update_ui_mode(
+    plain: bool,
+    cli_ui: Option<&str>,
+    env_ui: Option<&str>,
+) -> Result<UiMode, String> {
+    if plain {
+        if let Some(raw) = cli_ui {
+            let mode = ui_proto::resolve_ui_mode(Some(raw), env_ui)?;
+            if mode != UiMode::Builtin {
+                return Err(format!(
+                    "--plain cannot be combined with --ui {} (plain text output and pluggable UI modes are mutually exclusive)",
+                    raw
+                ));
+            }
+        }
+        return Ok(UiMode::Builtin);
+    }
+    ui_proto::resolve_ui_mode(cli_ui, env_ui)
+}
+
 pub fn should_enable_tui(plain_flag: bool, dry_run: bool) -> bool {
     if plain_flag || dry_run {
         return false;
@@ -751,7 +820,7 @@ enum KeyAction {
     ExitConfirm,
 }
 
-fn parse_env_truthy(val: Option<&str>) -> bool {
+pub(crate) fn parse_env_truthy(val: Option<&str>) -> bool {
     match val.map(str::trim) {
         Some(v) => v == "1" || v.eq_ignore_ascii_case("true"),
         None => false,
@@ -876,14 +945,89 @@ fn handle_key_event(s: &mut UiState, code: KeyCode, modifiers: KeyModifiers) -> 
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct UiConfig {
+    pub renderer: RendererMode,
+    pub ui_mode: UiMode,
+    pub record_path: Option<PathBuf>,
+}
+
+fn live_mirror_to_proto(m: &LiveMirror) -> MirrorProto {
+    MirrorProto {
+        host: sanitize_display_text(&m.host),
+        status: if m.cooldown { "cooldown" } else { "active" }.to_string(),
+        speed_bps: if m.ewma_mbs.is_finite() && m.ewma_mbs > 0.0 {
+            (m.ewma_mbs * 1024.0 * 1024.0).round() as u64
+        } else {
+            0
+        },
+        active: !m.cooldown,
+        failures: m.failures,
+        done: m.downloads,
+    }
+}
+
+fn telemetry_event_from_state(
+    s: &UiState,
+    ts_ms: u64,
+    mirrors_override: Option<Vec<MirrorProto>>,
+    fetch_active_override: Option<bool>,
+) -> UiEvent {
+    let fetch_active = fetch_active_override.unwrap_or(s.fetch_active);
+    let mirrors = if fetch_active {
+        mirrors_override.unwrap_or_else(|| s.top_mirrors.iter().map(live_mirror_to_proto).collect())
+    } else {
+        Vec::new()
+    };
+    let speed_bps = if s.speed_mbs.is_finite() && s.speed_mbs > 0.0 {
+        (s.speed_mbs * 1024.0 * 1024.0).round() as u64
+    } else {
+        0
+    };
+    let aur_total = s
+        .aur_outdated
+        .max(s.aur_built + s.aur_cached + s.aur_failed);
+    UiEvent::Telemetry {
+        ts_ms,
+        total_pkgs: s.total_pkgs,
+        done_pkgs: s.done_pkgs,
+        cached_pkgs: s.cached_pkgs,
+        bytes_done: s.bytes_done.max(0) as u64,
+        bytes_total: s.bytes_total.max(0) as u64,
+        speed_bps,
+        active_conns: if fetch_active { s.active_workers } else { 0 },
+        mirrors,
+        fetch_active: Some(fetch_active),
+        aur_outdated: Some(s.aur_outdated),
+        active_workers: Some(s.active_workers),
+        aur_done: Some(s.aur_built),
+        aur_total: Some(aur_total),
+        aur_layer_cur: Some(s.aur_layer_cur),
+        aur_layer_total: Some(s.aur_layer_total),
+        aur_failed: Some(s.aur_failed),
+        aur_skipped: Some(s.aur_cached),
+        ledger_note: if s.ledger_note.is_empty() {
+            None
+        } else {
+            Some(s.ledger_note.clone())
+        },
+    }
+}
+
 pub struct UpdateUi {
     interactive: bool,
+    requested_interactive: bool,
     cancel: Cancel,
     state: Arc<Mutex<UiState>>,
     stop: Arc<AtomicBool>,
     terminal: Arc<Mutex<Option<Box<dyn TerminalBackend>>>>,
     factory: Arc<dyn TerminalFactory>,
     render_thread: Mutex<Option<JoinHandle<()>>>,
+    ui_mode: UiMode,
+    external: Option<ExternalUiSession>,
+    ndjson: Option<NdjsonSink>,
+    trace: Option<TraceRecorder>,
+    no_hold: AtomicBool,
 }
 
 impl UpdateUi {
@@ -898,8 +1042,59 @@ impl UpdateUi {
         title: &str,
         renderer: RendererMode,
     ) -> Arc<Self> {
-        let factory: Arc<dyn TerminalFactory> = Arc::new(RealTerminalFactory::new(renderer));
-        Self::start_with_factory_and_mode(cancel, interactive, title, factory, renderer)
+        match Self::start_with_config(
+            cancel,
+            interactive,
+            title,
+            UiConfig {
+                renderer,
+                ui_mode: UiMode::Builtin,
+                record_path: None,
+            },
+        ) {
+            Ok(ui) => ui,
+            Err(e) => panic!("failed to initialize builtin UI: {}", e),
+        }
+    }
+
+    pub fn start_with_config(
+        cancel: &Cancel,
+        interactive: bool,
+        title: &str,
+        cfg: UiConfig,
+    ) -> Result<Arc<Self>, String> {
+        let trace = match &cfg.record_path {
+            Some(p) => {
+                ui_proto::validate_record_path(p)?;
+                Some(TraceRecorder::create(p)?)
+            }
+            None => None,
+        };
+        let external = match &cfg.ui_mode {
+            UiMode::External { name, exec_path } => {
+                let resolved =
+                    ui_proto::validate_external_ui_security(exec_path, unsafe { libc::geteuid() })?;
+                Some(ExternalUiSession::start(name, &resolved, cancel)?)
+            }
+            _ => None,
+        };
+        let ndjson = if matches!(cfg.ui_mode, UiMode::Ndjson) {
+            Some(NdjsonSink::stdout())
+        } else {
+            None
+        };
+        let factory: Arc<dyn TerminalFactory> = Arc::new(RealTerminalFactory::new(cfg.renderer));
+        Ok(Self::start_internal(
+            cancel,
+            interactive,
+            title,
+            factory,
+            cfg.renderer,
+            cfg.ui_mode,
+            external,
+            ndjson,
+            trace,
+        ))
     }
 
     #[allow(dead_code)]
@@ -919,7 +1114,33 @@ impl UpdateUi {
         factory: Arc<dyn TerminalFactory>,
         renderer: RendererMode,
     ) -> Arc<Self> {
-        let caps = if interactive {
+        Self::start_internal(
+            cancel,
+            interactive,
+            title,
+            factory,
+            renderer,
+            UiMode::Builtin,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_internal(
+        cancel: &Cancel,
+        interactive: bool,
+        title: &str,
+        factory: Arc<dyn TerminalFactory>,
+        renderer: RendererMode,
+        ui_mode: UiMode,
+        external: Option<ExternalUiSession>,
+        ndjson: Option<NdjsonSink>,
+        trace: Option<TraceRecorder>,
+    ) -> Arc<Self> {
+        let is_protocol = matches!(ui_mode, UiMode::Ndjson | UiMode::External { .. });
+        let caps = if interactive && !is_protocol {
             factory.probe_caps()
         } else {
             TerminalCaps::default()
@@ -936,7 +1157,7 @@ impl UpdateUi {
             s.kitty_active = s.prefer_kitty && caps.kitty_placeholders;
         }
         let stop = Arc::new(AtomicBool::new(false));
-        let (active, term_opt) = if interactive {
+        let (active, term_opt) = if interactive && !is_protocol {
             match factory.enter() {
                 Ok(t) => (true, Some(t)),
                 Err(_) => (false, None),
@@ -947,12 +1168,18 @@ impl UpdateUi {
         let terminal = Arc::new(Mutex::new(term_opt));
         let ui = Arc::new(Self {
             interactive: active,
+            requested_interactive: interactive,
             cancel: cancel.clone(),
             state: state.clone(),
             stop: stop.clone(),
             terminal: terminal.clone(),
             factory,
             render_thread: Mutex::new(None),
+            ui_mode,
+            external,
+            ndjson,
+            trace,
+            no_hold: AtomicBool::new(false),
         });
 
         if active {
@@ -1019,11 +1246,60 @@ impl UpdateUi {
             });
             *ui.render_thread.lock().unwrap() = Some(handle);
         }
+        let ts = ui.elapsed_ms();
+        ui.emit_event(UiEvent::Hello {
+            proto: PROTOCOL_VERSION,
+            app: "pacbolt".to_string(),
+            version: crate::VERSION.to_string(),
+            title: sanitize_display_text(title),
+            ts_ms: ts,
+        });
         ui
     }
 
     pub fn is_interactive(&self) -> bool {
-        self.interactive
+        self.interactive || self.is_protocol()
+    }
+
+    pub fn is_protocol(&self) -> bool {
+        matches!(self.ui_mode, UiMode::Ndjson | UiMode::External { .. })
+    }
+
+    pub fn is_ndjson(&self) -> bool {
+        matches!(self.ui_mode, UiMode::Ndjson)
+    }
+
+    pub fn set_no_hold(&self, no_hold: bool) {
+        self.no_hold.store(no_hold, Ordering::SeqCst);
+    }
+
+    fn record_event(&self, ev: &UiEvent) {
+        if let Some(t) = &self.trace {
+            t.record(ev);
+        }
+    }
+
+    fn emit_event(&self, ev: UiEvent) {
+        self.record_event(&ev);
+        match &self.ui_mode {
+            UiMode::Ndjson => {
+                if let Some(sink) = &self.ndjson {
+                    sink.emit(&ev);
+                }
+            }
+            UiMode::External { .. } => {
+                if let Some(sess) = &self.external {
+                    sess.send(ev);
+                }
+            }
+            UiMode::Builtin => {}
+        }
+    }
+
+    fn emit_ndjson_only(&self, ev: &UiEvent) {
+        if let Some(sink) = &self.ndjson {
+            sink.emit(ev);
+        }
     }
 
     pub fn add_node(&self, id: &str, tag: &str, label: &str, accent: Accent, status: NodeStatus) {
@@ -1044,8 +1320,32 @@ impl UpdateUi {
                 let kind = classify_node_phase(id, &existing.detail);
                 record_node_phase(existing, now_ms, kind);
             }
+            let ev = UiEvent::NodeAdd {
+                id: id.to_string(),
+                parent_id: existing.parent_id.clone(),
+                tag: existing.tag.clone(),
+                label: existing.label.clone(),
+                accent: existing.accent.as_str().to_string(),
+                status: existing.status.as_str().to_string(),
+                detail: existing.detail.clone(),
+                after_id: None,
+                ts_ms: now_ms,
+            };
+            drop(s);
+            self.emit_event(ev);
             return;
         }
+        let ev = UiEvent::NodeAdd {
+            id: id.to_string(),
+            parent_id: None,
+            tag: clean_tag.clone(),
+            label: clean_label.clone(),
+            accent: accent.as_str().to_string(),
+            status: status.as_str().to_string(),
+            detail: String::new(),
+            after_id: None,
+            ts_ms: now_ms,
+        };
         s.nodes.push(TaskNode {
             id: id.to_string(),
             tag: clean_tag,
@@ -1070,6 +1370,8 @@ impl UpdateUi {
                 record_node_phase(n, now_ms, kind);
             }
         }
+        drop(s);
+        self.emit_event(ev);
     }
 
     pub fn add_child_node(
@@ -1085,6 +1387,7 @@ impl UpdateUi {
         let now_ms = s.now_ms();
         let clean_tag = sanitize_display_text(tag);
         let clean_label = sanitize_display_text(label);
+        let parent_owned = parent_id.map(str::to_string);
         if let Some(existing) = s.nodes.iter_mut().find(|n| n.id == id) {
             existing.tag = clean_tag;
             existing.label = clean_label;
@@ -1103,8 +1406,32 @@ impl UpdateUi {
             } else if status != NodeStatus::Queued && existing.end_ms.is_none() {
                 existing.end_ms = Some(now_ms);
             }
+            let ev = UiEvent::NodeAdd {
+                id: id.to_string(),
+                parent_id: existing.parent_id.clone(),
+                tag: existing.tag.clone(),
+                label: existing.label.clone(),
+                accent: existing.accent.as_str().to_string(),
+                status: existing.status.as_str().to_string(),
+                detail: existing.detail.clone(),
+                after_id: None,
+                ts_ms: now_ms,
+            };
+            drop(s);
+            self.emit_event(ev);
             return false;
         }
+        let ev = UiEvent::NodeAdd {
+            id: id.to_string(),
+            parent_id: parent_owned.clone(),
+            tag: clean_tag.clone(),
+            label: clean_label.clone(),
+            accent: accent.as_str().to_string(),
+            status: status.as_str().to_string(),
+            detail: String::new(),
+            after_id: None,
+            ts_ms: now_ms,
+        };
         let (start_ms, end_ms) = match status {
             NodeStatus::Running => (Some(now_ms), None),
             NodeStatus::Queued => (None, None),
@@ -1120,7 +1447,7 @@ impl UpdateUi {
             start_ms,
             end_ms,
             logs: Vec::new(),
-            parent_id: parent_id.map(str::to_string),
+            parent_id: parent_owned,
             phases: Vec::new(),
             speed_timeline: Vec::new(),
         });
@@ -1130,6 +1457,8 @@ impl UpdateUi {
                 record_node_phase(n, now_ms, kind);
             }
         }
+        drop(s);
+        self.emit_event(ev);
         true
     }
 
@@ -1152,11 +1481,28 @@ impl UpdateUi {
             }
             n.speed_timeline.push((now_ms, sample));
         }
+        drop(s);
+        self.emit_event(UiEvent::NodeUpdate {
+            id: id.to_string(),
+            detail: None,
+            accent: None,
+            speed_bps: Some(speed_bps),
+            ts_ms: now_ms,
+        });
     }
 
     pub fn set_node_collapsed(&self, id: &str, collapsed: bool) {
-        let mut s = self.state.lock().unwrap();
-        s.set_collapsed_preserving_selection(id, collapsed);
+        let now_ms = {
+            let mut s = self.state.lock().unwrap();
+            let now_ms = s.now_ms();
+            s.set_collapsed_preserving_selection(id, collapsed);
+            now_ms
+        };
+        self.emit_event(UiEvent::NodeCollapse {
+            id: id.to_string(),
+            collapsed,
+            ts_ms: now_ms,
+        });
     }
 
     pub fn start_node(&self, id: &str, detail: &str) {
@@ -1181,62 +1527,115 @@ impl UpdateUi {
         {
             s.selected = vis_pos;
         }
+        drop(s);
+        self.emit_event(UiEvent::NodeStart {
+            id: id.to_string(),
+            detail: sanitize_display_text(detail),
+            ts_ms: now_ms,
+        });
     }
 
     pub fn update_detail(&self, id: &str, detail: &str) {
         let mut s = self.state.lock().unwrap();
         let now_ms = s.now_ms();
+        let clean_detail = sanitize_display_text(detail);
         if let Some(n) = s.nodes.iter_mut().find(|n| n.id == id) {
-            n.detail = sanitize_display_text(detail);
+            n.detail = clean_detail.clone();
             if n.status == NodeStatus::Running {
                 let kind = classify_node_phase(id, &n.detail);
                 record_node_phase(n, now_ms, kind);
             }
         }
+        drop(s);
+        self.emit_event(UiEvent::NodeUpdate {
+            id: id.to_string(),
+            detail: Some(clean_detail),
+            accent: None,
+            speed_bps: None,
+            ts_ms: now_ms,
+        });
     }
 
     pub fn set_node_accent(&self, id: &str, accent: Accent) {
-        let mut s = self.state.lock().unwrap();
-        if let Some(n) = s.nodes.iter_mut().find(|n| n.id == id) {
-            n.accent = accent;
-        }
+        let now_ms = {
+            let mut s = self.state.lock().unwrap();
+            let now_ms = s.now_ms();
+            if let Some(n) = s.nodes.iter_mut().find(|n| n.id == id) {
+                n.accent = accent;
+            }
+            now_ms
+        };
+        self.emit_event(UiEvent::NodeUpdate {
+            id: id.to_string(),
+            detail: None,
+            accent: Some(accent.as_str().to_string()),
+            speed_bps: None,
+            ts_ms: now_ms,
+        });
     }
 
     pub fn push_log(&self, id: &str, line: &str) {
         let mut s = self.state.lock().unwrap();
-        if let Some(n) = s.nodes.iter_mut().find(|n| n.id == id) {
-            for part in line.lines() {
-                let clean = sanitize_display_text(part);
-                let t = clean.trim_end();
-                if t.is_empty() {
-                    continue;
-                }
+        let now_ms = s.now_ms();
+        let mut cleaned: Vec<String> = Vec::new();
+        for part in line.lines() {
+            let clean = sanitize_display_text(part);
+            let t = clean.trim_end();
+            if t.is_empty() {
+                continue;
+            }
+            cleaned.push(t.to_string());
+            if let Some(n) = s.nodes.iter_mut().find(|n| n.id == id) {
                 if n.logs.len() >= 120 {
                     n.logs.remove(0);
                 }
                 n.logs.push(t.to_string());
             }
         }
+        drop(s);
+        for line in cleaned {
+            self.emit_event(UiEvent::Log {
+                id: id.to_string(),
+                line,
+                ts_ms: now_ms,
+            });
+        }
     }
 
     pub fn finish_node(&self, id: &str, status: NodeStatus, detail: &str) {
-        let mut s = self.state.lock().unwrap();
-        let now_ms = s.now_ms();
-        if let Some(n) = s.nodes.iter_mut().find(|n| n.id == id) {
-            if n.start_ms.is_none() {
-                n.start_ms = Some(now_ms);
+        let clean_detail = if detail.is_empty() {
+            None
+        } else {
+            Some(sanitize_display_text(detail))
+        };
+        let (now_ms, ev_detail) = {
+            let mut s = self.state.lock().unwrap();
+            let now_ms = s.now_ms();
+            let mut ev_detail = clean_detail.clone().unwrap_or_default();
+            if let Some(n) = s.nodes.iter_mut().find(|n| n.id == id) {
+                if n.start_ms.is_none() {
+                    n.start_ms = Some(now_ms);
+                }
+                n.status = status;
+                n.end_ms = Some(now_ms);
+                if let Some(cd) = clean_detail {
+                    n.detail = cd;
+                }
+                ev_detail = n.detail.clone();
+                close_node_phases(n, now_ms);
+                if status == NodeStatus::Failed {
+                    n.accent = Accent::Red;
+                    s.show_logs = true;
+                }
             }
-            n.status = status;
-            n.end_ms = Some(now_ms);
-            if !detail.is_empty() {
-                n.detail = sanitize_display_text(detail);
-            }
-            close_node_phases(n, now_ms);
-            if status == NodeStatus::Failed {
-                n.accent = Accent::Red;
-                s.show_logs = true;
-            }
-        }
+            (now_ms, ev_detail)
+        };
+        self.emit_event(UiEvent::NodeFinish {
+            id: id.to_string(),
+            status: status.as_str().to_string(),
+            detail: ev_detail,
+            ts_ms: now_ms,
+        });
     }
 
     /// Insert or update a completed child span directly after `after_id` (and any existing
@@ -1255,23 +1654,39 @@ impl UpdateUi {
         detail: &str,
     ) {
         let mut s = self.state.lock().unwrap();
+        let now_ms = s.now_ms();
         let clamped_end = end_ms.max(start_ms);
         let clean_detail = sanitize_display_text(detail);
+        let clean_tag = sanitize_display_text(tag);
+        let clean_label = sanitize_display_text(label);
+        let ev = UiEvent::NodeAdd {
+            id: id.to_string(),
+            parent_id: Some(after_id.to_string()),
+            tag: clean_tag.clone(),
+            label: clean_label.clone(),
+            accent: accent.as_str().to_string(),
+            status: status.as_str().to_string(),
+            detail: clean_detail.clone(),
+            after_id: Some(after_id.to_string()),
+            ts_ms: now_ms,
+        };
         if let Some(existing) = s.nodes.iter_mut().find(|n| n.id == id) {
-            existing.tag = sanitize_display_text(tag);
-            existing.label = sanitize_display_text(label);
+            existing.tag = clean_tag;
+            existing.label = clean_label;
             existing.accent = accent;
             existing.status = status;
             existing.start_ms = Some(start_ms);
             existing.end_ms = Some(clamped_end);
             existing.detail = clean_detail;
             existing.parent_id = Some(after_id.to_string());
+            drop(s);
+            self.emit_event(ev);
             return;
         }
         let node = TaskNode {
             id: id.to_string(),
-            tag: sanitize_display_text(tag),
-            label: sanitize_display_text(label),
+            tag: clean_tag,
+            label: clean_label,
             detail: clean_detail,
             status,
             accent,
@@ -1294,6 +1709,8 @@ impl UpdateUi {
         } else {
             s.nodes.push(node);
         }
+        drop(s);
+        self.emit_event(ev);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1315,6 +1732,8 @@ impl UpdateUi {
         } else {
             0.0
         };
+        let mirror_protos: Vec<MirrorProto> =
+            top_mirrors.iter().map(live_mirror_to_proto).collect();
         let mut s = self.state.lock().unwrap();
         s.done_pkgs = done;
         s.total_pkgs = total;
@@ -1355,13 +1774,22 @@ impl UpdateUi {
         s.active_workers = active_workers;
         s.mirror_failovers = mirror_failovers;
         s.top_mirrors = top_mirrors;
+        let ev = telemetry_event_from_state(&s, timeline_now, Some(mirror_protos), Some(true));
+        drop(s);
+        self.emit_event(ev);
     }
 
     pub fn finish_fetch_telemetry(&self) {
-        let mut s = self.state.lock().unwrap();
-        s.fetch_active = false;
-        s.speed_mbs = 0.0;
-        s.active_workers = 0;
+        let ev = {
+            let mut s = self.state.lock().unwrap();
+            s.fetch_active = false;
+            s.speed_mbs = 0.0;
+            s.active_workers = 0;
+            s.top_mirrors.clear();
+            let ts = s.now_ms();
+            telemetry_event_from_state(&s, ts, None, Some(false))
+        };
+        self.emit_event(ev);
     }
 
     pub fn set_aur_pkg_metrics(&self, pkgs: Vec<AurPkgMetric>) {
@@ -1370,13 +1798,23 @@ impl UpdateUi {
     }
 
     pub fn set_aur_outdated(&self, count: usize) {
-        let mut s = self.state.lock().unwrap();
-        s.aur_outdated = count;
+        let ev = {
+            let mut s = self.state.lock().unwrap();
+            s.aur_outdated = count;
+            let ts = s.now_ms();
+            telemetry_event_from_state(&s, ts, None, None)
+        };
+        self.emit_event(ev);
     }
 
     pub fn set_active_workers(&self, n: usize) {
-        let mut s = self.state.lock().unwrap();
-        s.active_workers = n;
+        let ev = {
+            let mut s = self.state.lock().unwrap();
+            s.active_workers = n;
+            let ts = s.now_ms();
+            telemetry_event_from_state(&s, ts, None, None)
+        };
+        self.emit_event(ev);
     }
 
     pub fn set_aur_progress(
@@ -1388,23 +1826,33 @@ impl UpdateUi {
         failed: usize,
         active_workers: usize,
     ) {
-        let mut s = self.state.lock().unwrap();
-        s.aur_layer_cur = layer_cur;
-        s.aur_layer_total = layer_total;
-        s.aur_built = built;
-        s.aur_cached = cached;
-        s.aur_failed = failed;
-        s.active_workers = active_workers;
+        let ev = {
+            let mut s = self.state.lock().unwrap();
+            s.aur_layer_cur = layer_cur;
+            s.aur_layer_total = layer_total;
+            s.aur_built = built;
+            s.aur_cached = cached;
+            s.aur_failed = failed;
+            s.active_workers = active_workers;
+            let ts = s.now_ms();
+            telemetry_event_from_state(&s, ts, None, None)
+        };
+        self.emit_event(ev);
     }
 
     pub fn set_ledger_note(&self, note: &str) {
-        let mut s = self.state.lock().unwrap();
-        s.ledger_note = sanitize_display_text(note);
+        let ev = {
+            let mut s = self.state.lock().unwrap();
+            s.ledger_note = sanitize_display_text(note);
+            let ts = s.now_ms();
+            telemetry_event_from_state(&s, ts, None, None)
+        };
+        self.emit_event(ev);
     }
 
     pub fn info(&self, node_id: &str, msg: &str) {
         self.push_log(node_id, msg);
-        if !self.interactive {
+        if !self.is_interactive() {
             println!("{}", msg);
         }
     }
@@ -1453,6 +1901,25 @@ impl UpdateUi {
     /// Cleanly exit alt-screen and disable raw mode so interactive tools
     /// (sudo fingerprint prompt, pacman -Syu, PKGBUILD review, paru/yay) own the TTY.
     pub fn suspend(&self, banner: &str) {
+        let clean_banner = sanitize_display_text(banner);
+        let ts_ms = self.elapsed_ms();
+        let ev = UiEvent::Suspend {
+            banner: clean_banner.clone(),
+            ts_ms,
+        };
+        self.record_event(&ev);
+        if self.is_protocol() {
+            match &self.ui_mode {
+                UiMode::Ndjson => self.emit_ndjson_only(&ev),
+                UiMode::External { .. } => {
+                    if let Some(sess) = &self.external {
+                        sess.suspend(&clean_banner, ts_ms, Duration::from_secs(2));
+                    }
+                }
+                UiMode::Builtin => {}
+            }
+            return;
+        }
         if !self.interactive {
             return;
         }
@@ -1472,6 +1939,21 @@ impl UpdateUi {
 
     /// Re-enter the ratatui Split-Pane TUI after an interactive subprocess completes.
     pub fn resume(&self) {
+        let ts_ms = self.elapsed_ms();
+        let ev = UiEvent::Resume { ts_ms };
+        self.record_event(&ev);
+        if self.is_protocol() {
+            match &self.ui_mode {
+                UiMode::Ndjson => self.emit_ndjson_only(&ev),
+                UiMode::External { .. } => {
+                    if let Some(sess) = &self.external {
+                        sess.resume(ts_ms);
+                    }
+                }
+                UiMode::Builtin => {}
+            }
+            return;
+        }
         if !self.interactive {
             return;
         }
@@ -1502,6 +1984,7 @@ impl UpdateUi {
         if let Some(h) = self.render_thread.lock().unwrap().take() {
             let _ = h.join();
         }
+        let outcome_for_event = outcome.clone();
 
         let snap = {
             let mut s = self.state.lock().unwrap();
@@ -1562,12 +2045,37 @@ impl UpdateUi {
             s.clone()
         };
 
+        let finish_ev = build_finish_event(&snap, &outcome_for_event, snap.now_ms());
+        self.record_event(&finish_ev);
+        if matches!(self.ui_mode, UiMode::Ndjson) {
+            self.emit_ndjson_only(&finish_ev);
+            if let Some(t) = &self.trace {
+                t.flush();
+            }
+            return;
+        }
+        if matches!(self.ui_mode, UiMode::External { .. }) {
+            let no_hold_env = std::env::var("PACBOLT_NO_HOLD").ok();
+            let hold = self.requested_interactive
+                && !self.cancel.is_cancelled()
+                && !self.no_hold.load(Ordering::SeqCst)
+                && !parse_env_truthy(no_hold_env.as_deref());
+            if let Some(sess) = &self.external {
+                sess.finish(finish_ev, hold);
+                sess.shutdown();
+            }
+            if let Some(t) = &self.trace {
+                t.flush();
+            }
+            return;
+        }
+
         let no_hold = std::env::var("PACBOLT_NO_HOLD").ok();
         let should_hold = should_hold_on_finish(
             self.interactive,
             self.cancel.is_cancelled(),
             no_hold.as_deref(),
-        );
+        ) && !self.no_hold.load(Ordering::SeqCst);
 
         if should_hold && self.terminal.lock().unwrap().is_some() {
             {
@@ -1616,6 +2124,9 @@ impl UpdateUi {
             let s = self.state.lock().unwrap();
             print!("{}", render_receipt(&s, terminal_cols()));
             let _ = io::stdout().flush();
+        }
+        if let Some(t) = &self.trace {
+            t.flush();
         }
     }
 
@@ -1674,6 +2185,42 @@ impl Drop for UpdateUi {
         if let Some(mut term) = self.terminal.lock().unwrap().take() {
             term.restore();
         }
+        if let Some(sess) = &self.external {
+            sess.shutdown();
+        }
+        if let Some(t) = &self.trace {
+            t.flush();
+        }
+    }
+}
+
+fn build_finish_event(s: &UiState, outcome: &FinishOutcome, ts_ms: u64) -> UiEvent {
+    let kind = outcome.kind();
+    let headline = match kind {
+        FinishKind::Complete => "Upgrade complete".to_string(),
+        FinishKind::UpToDate => "System is up to date".to_string(),
+        FinishKind::Failed => "Upgrade failed".to_string(),
+    };
+    let mut lines: Vec<String> = Vec::new();
+    for line in build_results_summary_lines(s, outcome, 100, 8) {
+        let mut text = String::new();
+        for sp in &line.spans {
+            text.push_str(sp.content.as_ref());
+        }
+        let trimmed = text.trim().to_string();
+        if !trimmed.is_empty() {
+            lines.push(trimmed);
+        }
+    }
+    UiEvent::Finish {
+        kind: kind.as_str().to_string(),
+        headline,
+        lines,
+        exit_code: if outcome.success { 0 } else { 1 },
+        elapsed_ms: ts_ms,
+        peak_speed_mbs: s.peak_speed_mbs,
+        peak_rss_kib: s.peak_rss_kib,
+        ts_ms,
     }
 }
 
@@ -1725,7 +2272,7 @@ fn disp_width(s: &str) -> usize {
     s.chars().map(char_display_width).sum()
 }
 
-fn sanitize_display_text(s: &str) -> String {
+pub(crate) fn sanitize_display_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
@@ -9093,5 +9640,438 @@ mod tests {
         assert!(pkg.speed_timeline.iter().all(|&(_, v)| v >= 1));
         assert!(s.collapsed.contains("fetch"));
         assert!(s.is_hidden_by_ancestor_collapse("fetch:pkg:0"));
+    }
+}
+
+#[cfg(test)]
+mod ui_proto_tests {
+    use super::*;
+    use crate::testutil::temp_dir;
+    use crate::ui_proto::load_trace;
+
+    #[test]
+    fn plain_and_ui_mode_conflict_helper() {
+        let err = resolve_update_ui_mode(true, Some("ndjson"), None).unwrap_err();
+        assert!(err.contains("--plain"), "{}", err);
+        assert!(err.contains("--ui"), "{}", err);
+        assert!(resolve_update_ui_mode(true, Some("builtin"), None).is_ok());
+        assert!(resolve_update_ui_mode(true, Some("default"), None).is_ok());
+        assert!(resolve_update_ui_mode(false, Some("ndjson"), None).is_ok());
+        assert!(resolve_update_ui_mode(true, None, Some("builtin")).is_ok());
+        assert_eq!(
+            resolve_update_ui_mode(true, None, Some("ndjson")).unwrap(),
+            UiMode::Builtin
+        );
+        assert_eq!(
+            resolve_update_ui_mode(true, Some("builtin"), Some("ndjson")).unwrap(),
+            UiMode::Builtin
+        );
+        assert!(resolve_update_ui_mode(false, None, Some("ndjson")).is_ok());
+        assert!(resolve_update_ui_mode(false, Some("no-such-skin-xyz"), None).is_err());
+    }
+
+    #[test]
+    fn ndjson_mode_records_lifecycle_without_terminal_init() {
+        let dir = temp_dir("tui-ndjson");
+        let trace = dir.join("trace.jsonl");
+        let cancel = Cancel::new();
+        let ui = UpdateUi::start_with_config(
+            &cancel,
+            true,
+            "ndjson test",
+            UiConfig {
+                renderer: RendererMode::Braille,
+                ui_mode: UiMode::Ndjson,
+                record_path: Some(trace.clone()),
+            },
+        )
+        .unwrap();
+        assert!(ui.is_protocol());
+        assert!(ui.is_ndjson());
+        assert!(ui.is_interactive());
+        assert!(ui.terminal.lock().unwrap().is_none());
+        ui.add_node(
+            "sync",
+            "[sync]",
+            "isolated DB",
+            Accent::Cyan,
+            NodeStatus::Running,
+        );
+        ui.start_node("sync", "syncing repos");
+        ui.add_child_span_after(
+            "sync",
+            "alpm:linux",
+            "[alpm]",
+            "linux",
+            Accent::Orange,
+            NodeStatus::Done,
+            10,
+            20,
+            "upgrade",
+        );
+        ui.update_detail("sync", "almost done");
+        ui.set_node_accent("sync", Accent::Green);
+        ui.record_node_speed("sync", 123456);
+        ui.add_child_node(
+            Some("sync"),
+            "hook:mk",
+            "[hook]",
+            "mkinitcpio",
+            Accent::Orange,
+            NodeStatus::Done,
+        );
+        ui.set_node_collapsed("hook:mk", true);
+        ui.set_download_telemetry(
+            7,
+            14,
+            2,
+            1000,
+            2000,
+            12.5,
+            1,
+            4,
+            1,
+            vec![LiveMirror {
+                host: "geo.mirror.pkgbuild.com".to_string(),
+                custom_repo: None,
+                downloads: 4,
+                failures: 1,
+                ewma_mbs: 10.5,
+                cooldown: false,
+            }],
+        );
+        ui.push_log("sync", "hello log");
+        ui.info("sync", "info log");
+        ui.finish_fetch_telemetry();
+        ui.set_aur_outdated(2);
+        ui.set_active_workers(3);
+        ui.set_aur_progress(1, 2, 1, 0, 0, 2);
+        ui.set_ledger_note("ledger note");
+        ui.suspend("suspend banner");
+        ui.resume();
+        ui.finish_node("sync", NodeStatus::Done, "all synced");
+        ui.finish_with_outcome(FinishOutcome {
+            success: true,
+            up_to_date: false,
+            error: String::new(),
+            official_downloaded: 1,
+            official_cached: 0,
+            official_failed: 0,
+            bytes_downloaded: 1000,
+            mirror_failovers: 1,
+            pacman_pkg_ops: 2,
+            pacman_txn_ms: 100,
+            aur_foreign: 1,
+            aur_outdated: 1,
+            aur_built: 1,
+            aur_cached: 0,
+            aur_failed: 0,
+            no_install: false,
+        });
+        drop(ui);
+
+        let events = load_trace(&trace).unwrap();
+        assert_eq!(
+            events.first(),
+            Some(&UiEvent::Hello {
+                proto: PROTOCOL_VERSION,
+                app: "pacbolt".to_string(),
+                version: crate::VERSION.to_string(),
+                title: "ndjson test".to_string(),
+                ts_ms: 0,
+            })
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            UiEvent::NodeAdd { id, parent_id, after_id, .. }
+                if id == "alpm:linux" && parent_id.as_deref() == Some("sync") && after_id.as_deref() == Some("sync")
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            UiEvent::NodeStart { id, .. } if id == "sync"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            UiEvent::NodeUpdate { id, accent: Some(a), .. } if id == "sync" && a == "green"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            UiEvent::NodeUpdate { id, speed_bps: Some(b), .. } if id == "sync" && *b == 123456
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            UiEvent::NodeCollapse { id, collapsed: true, .. } if id == "hook:mk"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            UiEvent::NodeFinish { id, status, .. } if id == "sync" && status == "done"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            UiEvent::Telemetry { mirrors, fetch_active: Some(true), .. }
+                if mirrors.iter().any(|m| m.host == "geo.mirror.pkgbuild.com")
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            UiEvent::Telemetry {
+                fetch_active: Some(false),
+                ..
+            }
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            UiEvent::Log { id, line, .. } if id == "sync" && line == "hello log"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            UiEvent::Log { id, line, .. } if id == "sync" && line == "info log"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            UiEvent::Suspend { banner, .. } if banner == "suspend banner"
+        )));
+        assert!(events.iter().any(|e| matches!(e, UiEvent::Resume { .. })));
+        match events.last() {
+            Some(UiEvent::Finish {
+                kind,
+                exit_code,
+                peak_speed_mbs,
+                ..
+            }) => {
+                assert_eq!(kind, "complete");
+                assert_eq!(*exit_code, 0);
+                assert!(*peak_speed_mbs > 0.0);
+            }
+            other => panic!("expected Finish last, got {:?}", other),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builtin_plain_mode_records_trace_alongside_output() {
+        let dir = temp_dir("tui-builtin-record");
+        let trace = dir.join("builtin.jsonl");
+        let cancel = Cancel::new();
+        let ui = UpdateUi::start_with_config(
+            &cancel,
+            false,
+            "plain record",
+            UiConfig {
+                renderer: RendererMode::Auto,
+                ui_mode: UiMode::Builtin,
+                record_path: Some(trace.clone()),
+            },
+        )
+        .unwrap();
+        assert!(!ui.is_protocol());
+        assert!(!ui.is_interactive());
+        assert!(ui.terminal.lock().unwrap().is_none());
+        ui.add_node("a", "[a]", "node a", Accent::Cyan, NodeStatus::Running);
+        ui.info("a", "plain log line");
+        ui.finish_with_outcome(FinishOutcome {
+            success: true,
+            up_to_date: true,
+            ..Default::default()
+        });
+        drop(ui);
+
+        let events = load_trace(&trace).unwrap();
+        assert!(
+            matches!(events.first(), Some(UiEvent::Hello { title, .. }) if title == "plain record")
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            UiEvent::NodeAdd { id, tag, label, .. }
+                if id == "a" && tag == "[a]" && label == "node a"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            UiEvent::Log { id, line, .. } if id == "a" && line == "plain log line"
+        )));
+        match events.last() {
+            Some(UiEvent::Finish {
+                kind,
+                exit_code,
+                headline,
+                ..
+            }) => {
+                assert_eq!(kind, "up_to_date");
+                assert_eq!(*exit_code, 0);
+                assert_eq!(headline, "System is up to date");
+            }
+            other => panic!("expected Finish last, got {:?}", other),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn telemetry_semantics_mirror_clearing_and_sanitization() {
+        let dir = temp_dir("tui-telemetry-semantics");
+        let trace = dir.join("trace.jsonl");
+        let cancel = Cancel::new();
+        let ui = UpdateUi::start_with_config(
+            &cancel,
+            false,
+            "Bad\u{1b}]0;pwn\u{7}Title",
+            UiConfig {
+                renderer: RendererMode::Auto,
+                ui_mode: UiMode::Builtin,
+                record_path: Some(trace.clone()),
+            },
+        )
+        .unwrap();
+        ui.add_node("sync", "[sync]", "sync", Accent::Cyan, NodeStatus::Running);
+        ui.set_aur_outdated(3);
+        ui.set_download_telemetry(
+            7,
+            14,
+            2,
+            1000,
+            2000,
+            12.5,
+            0,
+            4,
+            1,
+            vec![LiveMirror {
+                host: "evil\u{1b}]0;host\u{7}mirror.example".to_string(),
+                custom_repo: None,
+                downloads: 4,
+                failures: 0,
+                ewma_mbs: 10.0,
+                cooldown: false,
+            }],
+        );
+        ui.set_aur_progress(1, 4, 2, 1, 0, 3);
+        ui.finish_fetch_telemetry();
+        ui.suspend("Bad\u{1b}]0;banner\u{7}Banner");
+        ui.finish_with_outcome(FinishOutcome {
+            success: true,
+            ..Default::default()
+        });
+        drop(ui);
+
+        let events = load_trace(&trace).unwrap();
+        match events.first() {
+            Some(UiEvent::Hello { title, .. }) => {
+                assert!(!title.contains('\u{1b}'), "title escaped: {:?}", title);
+                assert!(!title.contains("pwn"), "title leaked OSC: {:?}", title);
+                assert!(title.contains("Title"), "title={:?}", title);
+            }
+            other => panic!("expected hello, got {:?}", other),
+        }
+        let fetch_active_tel = events
+            .iter()
+            .find_map(|e| match e {
+                UiEvent::Telemetry {
+                    fetch_active: Some(true),
+                    mirrors,
+                    active_conns,
+                    ..
+                } if !mirrors.is_empty() => Some((mirrors.clone(), *active_conns)),
+                _ => None,
+            })
+            .expect("active telemetry");
+        assert_eq!(fetch_active_tel.1, 4);
+        assert!(!fetch_active_tel.0[0].host.contains('\u{1b}'));
+        assert!(!fetch_active_tel.0[0].host.contains("host"));
+        assert!(fetch_active_tel.0[0].host.contains("mirror.example"));
+
+        let aur_tel = events
+            .iter()
+            .find_map(|e| match e {
+                UiEvent::Telemetry {
+                    aur_done: Some(2),
+                    aur_total,
+                    aur_layer_cur,
+                    aur_layer_total,
+                    ..
+                } => Some((*aur_total, *aur_layer_cur, *aur_layer_total)),
+                _ => None,
+            })
+            .expect("aur telemetry");
+        assert_eq!(aur_tel.0, Some(3));
+        assert_eq!(aur_tel.1, Some(1));
+        assert_eq!(aur_tel.2, Some(4));
+
+        let cleared_tel = events
+            .iter()
+            .find_map(|e| match e {
+                UiEvent::Telemetry {
+                    fetch_active: Some(false),
+                    active_conns,
+                    mirrors,
+                    aur_total,
+                    ..
+                } => Some((*active_conns, mirrors.clone(), *aur_total)),
+                _ => None,
+            })
+            .expect("finish_fetch telemetry");
+        assert_eq!(cleared_tel.0, 0);
+        assert!(cleared_tel.1.is_empty());
+        assert_eq!(cleared_tel.2, Some(3));
+
+        let suspend_ev = events
+            .iter()
+            .find_map(|e| match e {
+                UiEvent::Suspend { banner, .. } => Some(banner.clone()),
+                _ => None,
+            })
+            .expect("suspend recorded");
+        assert!(
+            !suspend_ev.contains('\u{1b}'),
+            "banner escaped: {:?}",
+            suspend_ev
+        );
+        assert!(
+            !suspend_ev.contains("banner"),
+            "banner leaked OSC: {:?}",
+            suspend_ev
+        );
+        assert!(suspend_ev.contains("Banner"), "banner={:?}", suspend_ev);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_finish_lines_have_no_duplicate_error_line() {
+        let dir = temp_dir("tui-failed-lines");
+        let trace = dir.join("trace.jsonl");
+        let cancel = Cancel::new();
+        let ui = UpdateUi::start_with_config(
+            &cancel,
+            false,
+            "failed test",
+            UiConfig {
+                renderer: RendererMode::Auto,
+                ui_mode: UiMode::Builtin,
+                record_path: Some(trace.clone()),
+            },
+        )
+        .unwrap();
+        ui.finish_with_outcome(FinishOutcome {
+            success: false,
+            error: "boom failed".to_string(),
+            ..Default::default()
+        });
+        drop(ui);
+
+        let events = load_trace(&trace).unwrap();
+        match events.last() {
+            Some(UiEvent::Finish { kind, lines, .. }) => {
+                assert_eq!(kind, "failed");
+                let error_lines: Vec<&String> = lines
+                    .iter()
+                    .filter(|l| l.trim_start().starts_with("error:"))
+                    .collect();
+                assert_eq!(
+                    error_lines.len(),
+                    1,
+                    "expected single error line, lines={:?}",
+                    lines
+                );
+                assert!(error_lines[0].contains("boom failed"), "{:?}", error_lines);
+            }
+            other => panic!("expected finish, got {:?}", other),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -40,6 +40,7 @@
 | **`pacbolt tune`** | Dry-run unified diffs by default. With `--apply`, runs transactional 2-phase preflight/stage/validate/rollback across `pacman.conf` (`pacman-conf`), `/etc/makepkg.conf.d/99-pacbolt.conf` (`bash -n`), and token-preserving `reflector.conf` patching. |
 | **`pacbolt metrics`** | Inspects local observability telemetry, phase shares, anomaly detection, latency percentiles, ledger pruning, and Chrome/Perfetto or OTLP/JSON trace exports. |
 | **`pacbolt completions`** | Generates shell completion scripts for `bash`, `zsh`, `fish`, `nushell` (`nu`), `elvish` (`elv`), and `powershell` (`pwsh`/`ps`) from the CLI's single source of truth. |
+| **`pacbolt ui`** | Pluggable headless UI protocol: `list` installed skins, `record`/`replay` NDJSON event traces, and `demo` the live trace (`--ui` / `PACBOLT_UI`, `--ui-record`). Ships the zero-dependency `examples/uis/mission-control/` reference skin. |
 
 ---
 
@@ -133,6 +134,36 @@ pacbolt completions elvish > ~/.config/elvish/lib/pacbolt.elv
 # PowerShell
 pacbolt completions powershell | Out-String | Invoke-Expression
 ```
+
+---
+
+## Pluggable Headless UI Protocol (`--ui`, `PACBOLT_UI`, `pacbolt ui`)
+
+`pacbolt update` and `pacbolt aur` can render through a pluggable headless UI protocol instead of the built-in Ratatui TUI.
+
+```bash
+# Select a UI mode: builtin (default), ndjson, an installed skin name, or path to an executable
+pacbolt update --ui ndjson
+PACBOLT_UI=ndjson pacbolt update
+pacbolt update --ui ./examples/uis/mission-control/run
+
+# Record protocol events as NDJSON alongside any UI mode
+pacbolt update --ui ndjson --ui-record /tmp/pacbolt-trace.jsonl
+
+# Manage skins and traces
+pacbolt ui list
+pacbolt ui demo --ui ndjson --speed 0
+pacbolt ui demo --ui ./examples/uis/mission-control/run
+pacbolt ui record --out /tmp/pacbolt-demo.jsonl
+pacbolt ui replay /tmp/pacbolt-demo.jsonl --ui ndjson --speed 0
+```
+
+- **Precedence:** `--ui` > `PACBOLT_UI` > `builtin`. Literals are case-insensitive: `builtin`/`default` and `ndjson`/`json`/`headless`; names are looked up under `$XDG_CONFIG_HOME/pacbolt/uis`, `$XDG_DATA_HOME/pacbolt/uis`, `/usr/share/pacbolt/uis`, and (non-root only) `./examples/uis`. A path containing `/`, starting with `.`, or starting with `~` is resolved directly.
+- **Protocol:** the engine spawns the skin with `PACBOLT_UI_SOCK` (an AF_UNIX stream socket inside a private `0700` dir with a `0600` socket) and `PACBOLT_UI_PROTO=1`. Engine events are one JSON object per line (`hello`, `node_add`, `node_start`, `node_update`, `node_finish`, `node_collapse`, `telemetry`, `log`, `suspend`, `resume`, `finish`); the skin replies with `{"type":"cancel"}`, `{"type":"suspended"}`, or `{"type":"exit_hold"}`. `ndjson` mode writes the same events to stdout.
+- **Suspend/resume contract:** on `suspend` the skin must leave the alternate screen and restore cooked TTY before sending `suspended`; on `resume` it re-enters its UI and redraws. Interactive tools (`sudo`, `pacman -Syu`, AUR review) then own the TTY safely.
+- **`--plain` conflict:** explicit `--plain` cannot be combined with an explicit non-builtin `--ui`; validation fails before any sync, network, or sudo work.
+- **Root safety:** when running as root, the external UI executable and every ancestor directory up to `/` must be owned by `root` and not group/world-writable. Otherwise `pacbolt` refuses to run it and recommends running unprivileged or installing a root-owned skin under `/usr/share/pacbolt/uis/`.
+- **Reference skin:** `examples/uis/mission-control/` is a zero-dependency (Python stdlib only) NASA/Starship Mission Control skin with live MET clock, stage strip, task table, telemetry gauges, mirror matrix, COMMS log, DEC 2026 synchronized output, live resize, and a finish hold screen. See `examples/uis/mission-control/RECIPE.md` to build your own skin in any language.
 
 ---
 

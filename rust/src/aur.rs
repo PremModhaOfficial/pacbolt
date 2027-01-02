@@ -1745,6 +1745,37 @@ fn emit_ui(ui: Option<&Arc<UpdateUi>>, node_id: &str, msg: &str) {
     }
 }
 
+fn ui_is_ndjson(ui: Option<&Arc<UpdateUi>>) -> bool {
+    ui.map(|u| u.is_ndjson()).unwrap_or(false)
+}
+
+fn stderr_stdio() -> Stdio {
+    use std::os::unix::io::FromRawFd;
+    let fd = unsafe { libc::dup(libc::STDERR_FILENO) };
+    if fd < 0 {
+        return Stdio::inherit();
+    }
+    Stdio::from(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+fn println_prompt_out(to_stderr: bool, text: &str) {
+    if to_stderr {
+        eprintln!("{}", text);
+    } else {
+        println!("{}", text);
+    }
+}
+
+fn print_prompt_out(to_stderr: bool, text: &str) {
+    if to_stderr {
+        eprint!("{}", text);
+        let _ = std::io::stderr().flush();
+    } else {
+        print!("{}", text);
+        let _ = std::io::stdout().flush();
+    }
+}
+
 fn finish_canceled_node(ui: Option<&Arc<UpdateUi>>, node_id: &str) -> String {
     let err_s = "context canceled".to_string();
     if let Some(u) = ui {
@@ -1974,22 +2005,28 @@ fn check_and_prompt_pgp_keys(
         return Ok(());
     }
 
+    let to_stderr = ui_is_ndjson(ui);
     if let Some(u) = ui {
         u.suspend(&format!(
             "[AUR] {} missing PGP signing key(s) required by .SRCINFO",
             report.missing.len()
         ));
     }
-    println!("\n==> [AUR] Missing PGP signing key(s) in your GPG keyring:");
+    println_prompt_out(
+        to_stderr,
+        "\n==> [AUR] Missing PGP signing key(s) in your GPG keyring:",
+    );
     for fpr in &report.missing {
         let pkgs = key_to_bases
             .get(fpr)
             .map(|v| v.join(", "))
             .unwrap_or_default();
-        println!("    {}  (required by: {})", fpr, pkgs);
+        println_prompt_out(to_stderr, &format!("    {}  (required by: {})", fpr, pkgs));
     }
-    print!("Import these key(s) via `gpg --recv-keys` now? [y/N]: ");
-    let _ = std::io::stdout().flush();
+    print_prompt_out(
+        to_stderr,
+        "Import these key(s) via `gpg --recv-keys` now? [y/N]: ",
+    );
     let mut line_buf = Vec::new();
     let read_res = std::io::stdin().lock().read_until(b'\n', &mut line_buf);
     let mut import_msg = String::new();
@@ -2004,9 +2041,12 @@ fn check_and_prompt_pgp_keys(
                             && after.unusable.is_empty()
                             && after.expired.is_empty() =>
                     {
-                        println!(
-                            "==> [AUR] Imported and verified {} primary PGP key(s).",
-                            report.missing.len()
+                        println_prompt_out(
+                            to_stderr,
+                            &format!(
+                                "==> [AUR] Imported and verified {} primary PGP key(s).",
+                                report.missing.len()
+                            ),
                         );
                     }
                     Ok(after) => {
@@ -2027,11 +2067,11 @@ fn check_and_prompt_pgp_keys(
                             "==> [AUR] Warning: PGP key verification issues after import ({})",
                             issues.join("; ")
                         );
-                        println!("{}", import_msg);
+                        println_prompt_out(to_stderr, &import_msg);
                     }
                     Err(e) => {
                         import_msg = format!("==> [AUR] Warning: {}", e);
-                        println!("{}", import_msg);
+                        println_prompt_out(to_stderr, &import_msg);
                     }
                 }
             }
@@ -2488,7 +2528,8 @@ pub fn run(cancel: &Cancel, opts: BuildOptions) -> Result<BuildResult, String> {
                 synced.paths.len()
             ));
         }
-        let rev = review_pkgbuilds(cancel, &ordered_for_review, &synced);
+        let to_stderr = ui_ref.map(|u| u.is_ndjson()).unwrap_or(false);
+        let rev = review_pkgbuilds(cancel, &ordered_for_review, &synced, to_stderr);
         if let Some(u) = ui_ref {
             u.resume();
             match &rev {
@@ -2941,7 +2982,11 @@ pub fn run(cancel: &Cancel, opts: BuildOptions) -> Result<BuildResult, String> {
                 .arg("--")
                 .args(&layer_files)
                 .stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
+                .stdout(if ui_is_ndjson(ui_ref) {
+                    stderr_stdio()
+                } else {
+                    Stdio::inherit()
+                })
                 .stderr(Stdio::inherit());
             let log_path = PacmanLogCursor::resolve_path(&opts.log_file);
             let cursor = PacmanLogCursor::capture(&log_path);
@@ -3136,6 +3181,7 @@ fn review_pkgbuilds(
     cancel: &Cancel,
     outdated: &[OutdatedPkg],
     synced: &SyncResult,
+    to_stderr: bool,
 ) -> Result<HashSet<String>, String> {
     if cancel.is_cancelled() {
         return Err("context canceled".to_string());
@@ -3162,9 +3208,12 @@ fn review_pkgbuilds(
         } else {
             String::new()
         };
-        println!(
-            "\n--- PKGBUILD review: {} ({} -> {}){} ---",
-            base, p.installed_version, p.aur_version, dep_badge
+        println_prompt_out(
+            to_stderr,
+            &format!(
+                "\n--- PKGBUILD review: {} ({} -> {}){} ---",
+                base, p.installed_version, p.aur_version, dep_badge
+            ),
         );
         if let Some(prev) = synced.prev_commits.get(&base) {
             if !prev.is_empty() {
@@ -3182,9 +3231,9 @@ fn review_pkgbuilds(
                 match run_command_output_cancelable(cancel, stat_cmd) {
                     Ok(out) => {
                         if out.status.success() && !out.stdout.trim_ascii().is_empty() {
-                            print!(
-                                "{}",
-                                sanitize_terminal_text(&String::from_utf8_lossy(&out.stdout))
+                            print_prompt_out(
+                                to_stderr,
+                                &sanitize_terminal_text(&String::from_utf8_lossy(&out.stdout)),
                             );
                         }
                     }
@@ -3205,26 +3254,29 @@ fn review_pkgbuilds(
                 ]);
                 match run_command_output_cancelable(cancel, diff_cmd) {
                     Ok(out) if out.status.success() => {
-                        print_full(&sanitize_terminal_text(&String::from_utf8_lossy(
-                            &out.stdout,
-                        )));
+                        print_full(
+                            &sanitize_terminal_text(&String::from_utf8_lossy(&out.stdout)),
+                            to_stderr,
+                        );
                     }
                     Err(CommandError::Canceled) => {
                         return Err("context canceled".to_string());
                     }
                     _ => {
                         // Fail-closed fallback: display full bounded tracked tree if git diff fails.
-                        print_repo_scripts(cancel, &dir)?;
+                        print_repo_scripts(cancel, &dir, to_stderr)?;
                     }
                 }
             } else {
-                print_repo_scripts(cancel, &dir)?;
+                print_repo_scripts(cancel, &dir, to_stderr)?;
             }
         } else {
-            print_repo_scripts(cancel, &dir)?;
+            print_repo_scripts(cancel, &dir, to_stderr)?;
         }
-        print!("Approve building {}? [y/N/a(ll)/q(uit)]: ", base);
-        let _ = std::io::stdout().flush();
+        print_prompt_out(
+            to_stderr,
+            &format!("Approve building {}? [y/N/a(ll)/q(uit)]: ", base),
+        );
         let mut line_buf: Vec<u8> = Vec::new();
         let n = reader
             .read_until(b'\n', &mut line_buf)
@@ -3247,17 +3299,24 @@ fn review_pkgbuilds(
                 return Err("cancelled by user during PKGBUILD review".to_string());
             }
             _ => {
-                println!("    Skipped {}", base);
+                println_prompt_out(to_stderr, &format!("    Skipped {}", base));
             }
         }
     }
     Ok(approved)
 }
 
-fn print_full(s: &str) {
-    print!("{}", s);
-    if !s.is_empty() && !s.ends_with('\n') {
-        println!();
+fn print_full(s: &str, to_stderr: bool) {
+    if to_stderr {
+        eprint!("{}", s);
+        if !s.is_empty() && !s.ends_with('\n') {
+            eprintln!();
+        }
+    } else {
+        print!("{}", s);
+        if !s.is_empty() && !s.ends_with('\n') {
+            println!();
+        }
     }
 }
 
@@ -3292,7 +3351,7 @@ fn read_bounded_regular_file(path: &str) -> Result<String, String> {
     Ok(sanitize_terminal_text(&String::from_utf8_lossy(&buf)))
 }
 
-fn print_repo_scripts(cancel: &Cancel, dir: &str) -> Result<(), String> {
+fn print_repo_scripts(cancel: &Cancel, dir: &str, to_stderr: bool) -> Result<(), String> {
     if cancel.is_cancelled() {
         return Err("context canceled".to_string());
     }
@@ -3338,11 +3397,14 @@ fn print_repo_scripts(cancel: &Cancel, dir: &str) -> Result<(), String> {
         rel_files.insert(0, pb);
     }
     for rel in rel_files {
-        println!("--- {} ---", sanitize_terminal_text(&rel));
+        println_prompt_out(
+            to_stderr,
+            &format!("--- {} ---", sanitize_terminal_text(&rel)),
+        );
         let full = join_paths(&[dir, &rel]);
         match read_bounded_regular_file(&full) {
-            Ok(body) => print_full(&body),
-            Err(e) => println!("[{}]", sanitize_terminal_text(&e)),
+            Ok(body) => print_full(&body, to_stderr),
+            Err(e) => println_prompt_out(to_stderr, &format!("[{}]", sanitize_terminal_text(&e))),
         }
     }
     Ok(())
@@ -3438,13 +3500,17 @@ fn install_missing_repo_deps(
             if cancel.is_cancelled() {
                 return Err(finish_canceled_node(ui, &dep_id));
             }
+            if let Some(u) = ui {
+                u.resume();
+            }
             return Err(e);
         }
     };
     if cancel.is_cancelled() {
         return Err(finish_canceled_node(ui, &dep_id));
     }
-    let status_res = Command::new("sudo")
+    let mut dep_cmd = Command::new("sudo");
+    dep_cmd
         .arg("pacman")
         .arg("-S")
         .arg("--asdeps")
@@ -3452,9 +3518,13 @@ fn install_missing_repo_deps(
         .arg("--")
         .args(&missing_names)
         .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status();
+        .stdout(if ui_is_ndjson(ui) {
+            stderr_stdio()
+        } else {
+            Stdio::inherit()
+        })
+        .stderr(Stdio::inherit());
+    let status_res = dep_cmd.status();
     let mut restore_err: Option<String> = None;
     if matches!(&status_res, Ok(st) if st.success()) {
         // Restore `--asexplicit` for any official dep that was ALREADY explicitly installed

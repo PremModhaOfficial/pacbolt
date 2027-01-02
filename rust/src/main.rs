@@ -12,6 +12,7 @@ mod net;
 mod testutil;
 mod tui;
 mod tune;
+mod ui_proto;
 mod update;
 mod util;
 
@@ -24,7 +25,7 @@ use std::process::{Command, Stdio};
 
 use completions::{
     FlagKind, FlagSpec, AUR_FLAGS, DIAGNOSE_FLAGS, METRICS_FLAGS, MIRRORS_FLAGS, TUNE_FLAGS,
-    UPDATE_FLAGS,
+    UI_FLAGS, UPDATE_FLAGS,
 };
 use util::{
     create_temp_file, fsync_dir, install_signal_handlers, is_permission_error_message, num_cpus,
@@ -44,6 +45,7 @@ Usage:
   pacbolt aur     [flags]      Standalone fast AUR updater & -bin alternative finder
   pacbolt tune    [flags]      Preview or apply safe speed optimizations (pacman/makepkg.conf.d/reflector)
   pacbolt metrics [flags]      Inspect observability telemetry, latency percentiles & Perfetto traces
+  pacbolt ui      <subcmd>     Pluggable headless UI: list skins, record/replay/demo traces
   pacbolt completions <shell>  Generate shell completion scripts (bash, zsh, fish, nushell, ...)
   pacbolt version              Show version"
     );
@@ -184,6 +186,118 @@ fn parse_flags(
         i += 1;
     }
     Ok(values)
+}
+
+fn parse_ui_args(
+    args: &[String],
+    specs: &[FlagSpec],
+) -> Result<(HashMap<String, String>, Vec<String>), FlagError> {
+    let mut values: HashMap<String, String> = HashMap::new();
+    let mut positionals: Vec<String> = Vec::new();
+    let mut after_sep = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if after_sep {
+            positionals.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            after_sep = true;
+            i += 1;
+            continue;
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            positionals.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        let body = if let Some(rest) = arg.strip_prefix("--") {
+            rest
+        } else {
+            &arg[1..]
+        };
+        if body.is_empty() || body.starts_with('-') || body.starts_with('=') {
+            let msg = format!("bad flag syntax: {}", arg);
+            eprintln!("{}", msg);
+            print_flag_usage("ui", specs);
+            return Err(FlagError::Message(msg));
+        }
+        let (name, inline_val) = match body.find('=') {
+            Some(idx) => (&body[..idx], Some(&body[idx + 1..])),
+            None => (body, None),
+        };
+        if name == "h" || name == "help" {
+            print_flag_usage("ui", specs);
+            return Err(FlagError::Help);
+        }
+        let spec = match specs.iter().find(|s| s.name == name) {
+            Some(s) => s,
+            None => {
+                let msg = format!("flag provided but not defined: -{}", name);
+                eprintln!("{}", msg);
+                print_flag_usage("ui", specs);
+                return Err(FlagError::Message(msg));
+            }
+        };
+        match spec.kind {
+            FlagKind::Bool => {
+                if let Some(v) = inline_val {
+                    match parse_bool_value(v) {
+                        Some(b) => {
+                            values.insert(name.to_string(), b.to_string());
+                        }
+                        None => {
+                            let msg =
+                                format!("invalid boolean value {:?} for -{}: parse error", v, name);
+                            eprintln!("{}", msg);
+                            print_flag_usage("ui", specs);
+                            return Err(FlagError::Message(msg));
+                        }
+                    }
+                } else {
+                    values.insert(name.to_string(), "true".to_string());
+                }
+            }
+            FlagKind::Str | FlagKind::Int | FlagKind::Float => {
+                let val = if let Some(v) = inline_val {
+                    v.to_string()
+                } else {
+                    if i + 1 >= args.len() {
+                        let msg = format!("flag needs an argument: -{}", name);
+                        eprintln!("{}", msg);
+                        print_flag_usage("ui", specs);
+                        return Err(FlagError::Message(msg));
+                    }
+                    i += 1;
+                    args[i].clone()
+                };
+                match spec.kind {
+                    FlagKind::Int => {
+                        if parse_go_int(&val).is_err() {
+                            let msg =
+                                format!("invalid value {:?} for flag -{}: parse error", val, name);
+                            eprintln!("{}", msg);
+                            print_flag_usage("ui", specs);
+                            return Err(FlagError::Message(msg));
+                        }
+                    }
+                    FlagKind::Float if (val.trim().is_empty() || val.parse::<f64>().is_err()) => {
+                        let msg =
+                            format!("invalid value {:?} for flag -{}: parse error", val, name);
+                        eprintln!("{}", msg);
+                        print_flag_usage("ui", specs);
+                        return Err(FlagError::Message(msg));
+                    }
+                    _ => {}
+                }
+                values.insert(name.to_string(), val);
+            }
+        }
+        i += 1;
+    }
+    Ok((values, positionals))
 }
 
 fn flag_str(values: &HashMap<String, String>, name: &str, default: &str) -> String {
@@ -526,6 +640,18 @@ fn resolve_renderer(cli: Option<&str>) -> Result<gfx::RendererMode, String> {
     Ok(gfx::parse_renderer_mode(None, env.as_deref()))
 }
 
+fn optional_record_path(values: &HashMap<String, String>) -> Result<Option<PathBuf>, String> {
+    match values.get("ui-record") {
+        Some(raw) if raw.is_empty() => Err("--ui-record path must not be empty".to_string()),
+        Some(raw) => {
+            let path = PathBuf::from(raw);
+            ui_proto::validate_record_path(&path)?;
+            Ok(Some(path))
+        }
+        None => Ok(None),
+    }
+}
+
 fn cmd_update(cancel: &Cancel, args: &[String]) -> Result<(), String> {
     let values = match parse_flags("update", args, UPDATE_FLAGS) {
         Ok(v) => v,
@@ -535,6 +661,14 @@ fn cmd_update(cancel: &Cancel, args: &[String]) -> Result<(), String> {
     let stall_sec = flag_int(&values, "stall-timeout", 8);
     let _ = checked_secs_to_ns("stall-timeout", stall_sec)?;
     let renderer = resolve_renderer(values.get("renderer").map(String::as_str))?;
+    let plain = flag_bool(&values, "plain", false);
+    let env_ui = std::env::var("PACBOLT_UI").ok();
+    let ui_mode = tui::resolve_update_ui_mode(
+        plain,
+        values.get("ui").map(String::as_str),
+        env_ui.as_deref(),
+    )?;
+    let ui_record = optional_record_path(&values)?;
     let opts = update::Options {
         sync: !flag_bool(&values, "no-sync", false),
         dry_run: flag_bool(&values, "dry-run", false),
@@ -550,9 +684,11 @@ fn cmd_update(cancel: &Cancel, args: &[String]) -> Result<(), String> {
         max_mirrors: flag_int(&values, "mirrors", 10),
         cache_dir: flag_str(&values, "cache", ""),
         stall_sec,
-        plain: flag_bool(&values, "plain", false),
+        plain,
         renderer,
         metrics_json: flag_str(&values, "metrics-json", ""),
+        ui_mode,
+        ui_record,
     };
     if opts.concurrency < 1 {
         return Err("--j must be >= 1".to_string());
@@ -576,8 +712,29 @@ fn cmd_aur(cancel: &Cancel, args: &[String]) -> Result<(), String> {
         Err(FlagError::Message(m)) => return Err(m),
     };
     let renderer = resolve_renderer(values.get("renderer").map(String::as_str))?;
+    let plain = flag_bool(&values, "plain", false);
+    let env_ui = std::env::var("PACBOLT_UI").ok();
+    let ui_mode = tui::resolve_update_ui_mode(
+        plain,
+        values.get("ui").map(String::as_str),
+        env_ui.as_deref(),
+    )?;
+    let ui_record = optional_record_path(&values)?;
 
     if flag_bool(&values, "bin-alts", false) {
+        if ui_mode != crate::ui_proto::UiMode::Builtin {
+            let label = values
+                .get("ui")
+                .map(String::as_str)
+                .unwrap_or("from PACBOLT_UI");
+            return Err(format!(
+                "--bin-alts cannot be combined with --ui {} (only builtin UI mode is supported for --bin-alts)",
+                label
+            ));
+        }
+        if ui_record.is_some() {
+            return Err("--bin-alts cannot be combined with --ui-record".to_string());
+        }
         let foreign = aur::list_foreign(cancel)?;
         println!(
             "==> Scanning {} foreign packages for prebuilt -bin alternatives...",
@@ -601,11 +758,18 @@ fn cmd_aur(cancel: &Cancel, args: &[String]) -> Result<(), String> {
 
     let dry_run = flag_bool(&values, "dry-run", false);
     let no_install = flag_bool(&values, "no-install", false);
-    let plain = flag_bool(&values, "plain", false);
     let metrics_json = flag_str(&values, "metrics-json", "");
     let interactive_tui = tui::should_enable_tui(plain, dry_run);
-    let ui =
-        tui::UpdateUi::start_titled_with_renderer(cancel, interactive_tui, "pacbolt aur", renderer);
+    let ui = tui::UpdateUi::start_with_config(
+        cancel,
+        interactive_tui,
+        "pacbolt aur",
+        tui::UiConfig {
+            renderer,
+            ui_mode: ui_mode.clone(),
+            record_path: ui_record.clone(),
+        },
+    )?;
 
     let log_file = config::parse_pacman_conf("/etc/pacman.conf")
         .map(|c| c.log_file)
@@ -906,6 +1070,169 @@ fn cmd_metrics(cancel: &Cancel, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn print_ui_usage() {
+    eprintln!("Usage of ui:");
+    eprintln!("  pacbolt ui list");
+    eprintln!("  pacbolt ui record [--out <path> | --ui-record <path>] [<path>] [--speed <f64>]");
+    eprintln!(
+        "  pacbolt ui replay <trace.jsonl> [--ui <mode>] [--renderer <mode>] [--ui-record <path>] [--speed <f64>] [--no-hold]"
+    );
+    eprintln!(
+        "  pacbolt ui demo [--ui <mode>] [--renderer <mode>] [--ui-record <path>] [--speed <f64>] [--no-hold]"
+    );
+    eprintln!();
+    eprintln!("UI modes: builtin (default), ndjson (headless protocol on stdout), a skin name, or a path to an executable.");
+}
+
+fn cmd_ui(cancel: &Cancel, args: &[String]) -> Result<(), String> {
+    let Some(first) = args.first() else {
+        print_ui_usage();
+        return Err("missing ui subcommand (expected list, record, replay, or demo)".to_string());
+    };
+    if first == "-h" || first == "--help" || first == "help" {
+        print_ui_usage();
+        return Err("__help__".to_string());
+    }
+    let sub = first.as_str();
+    let (values, positionals) = match parse_ui_args(&args[1..], UI_FLAGS) {
+        Ok(v) => v,
+        Err(FlagError::Help) => return Err("__help__".to_string()),
+        Err(FlagError::Message(m)) => return Err(m),
+    };
+    match sub {
+        "list" => {
+            if let Some(extra) = positionals.first() {
+                return Err(format!("unexpected argument for ui list: {}", extra));
+            }
+            println!("UI modes:");
+            println!("  builtin  built-in Split-Pane Gantt+NOM TUI (default)");
+            println!("  ndjson   headless NDJSON protocol events on stdout");
+            let entries = ui_proto::discover_uis();
+            if entries.is_empty() {
+                println!("No external UI skins installed.");
+            } else {
+                println!("External UI skins:");
+                for e in entries {
+                    let ver = if e.version.is_empty() {
+                        "unknown"
+                    } else {
+                        e.version.as_str()
+                    };
+                    println!(
+                        "  {:<16} {:<10} {}  {}",
+                        e.name,
+                        ver,
+                        e.path.display(),
+                        e.description
+                    );
+                }
+            }
+            let search_paths = if unsafe { libc::geteuid() } == 0 {
+                "/usr/share/pacbolt/uis".to_string()
+            } else {
+                "$XDG_CONFIG_HOME/pacbolt/uis, $XDG_DATA_HOME/pacbolt/uis, /usr/share/pacbolt/uis, ./examples/uis".to_string()
+            };
+            println!("Search paths: {}", search_paths);
+            Ok(())
+        }
+        "demo" => {
+            if let Some(extra) = positionals.first() {
+                return Err(format!("unexpected argument for ui demo: {}", extra));
+            }
+            let env_ui = std::env::var("PACBOLT_UI").ok();
+            let mode =
+                ui_proto::resolve_ui_mode(values.get("ui").map(String::as_str), env_ui.as_deref())?;
+            let renderer = resolve_renderer(values.get("renderer").map(String::as_str))?;
+            let record = optional_record_path(&values)?;
+            let speed = flag_float(&values, "speed", 1.0);
+            let no_hold = flag_bool(&values, "no-hold", false);
+            let events = ui_proto::demo_events();
+            ui_proto::replay_events(
+                &events,
+                cancel,
+                mode,
+                renderer,
+                record.as_deref(),
+                speed,
+                no_hold,
+            )
+        }
+        "record" => {
+            if positionals.len() > 1 {
+                return Err(format!(
+                    "unexpected extra argument for ui record: {}",
+                    positionals[1]
+                ));
+            }
+            let out_raw = match values.get("out") {
+                Some(raw) if raw.is_empty() => {
+                    return Err("ui record output path must not be empty".to_string());
+                }
+                Some(raw) => Some(raw.clone()),
+                None => values
+                    .get("ui-record")
+                    .cloned()
+                    .or_else(|| positionals.first().cloned()),
+            };
+            let Some(raw) = out_raw else {
+                return Err("ui record requires an output path (--out <path>, --ui-record <path>, or positional <path>)".to_string());
+            };
+            if raw.is_empty() {
+                return Err("ui record output path must not be empty".to_string());
+            }
+            let speed = flag_float(&values, "speed", 1.0);
+            if !speed.is_finite() || speed < 0.0 {
+                return Err(format!(
+                    "invalid replay speed {:?}: expected a finite value >= 0",
+                    speed
+                ));
+            }
+            let path = PathBuf::from(&raw);
+            let recorder = ui_proto::TraceRecorder::create(&path)?;
+            let events = ui_proto::demo_events();
+            for ev in &events {
+                recorder.record(ev);
+            }
+            recorder.flush();
+            println!("Recorded {} UI events to {}", events.len(), path.display());
+            Ok(())
+        }
+        "replay" => {
+            if positionals.is_empty() {
+                return Err("ui replay requires a trace path".to_string());
+            }
+            if positionals.len() > 1 {
+                return Err(format!(
+                    "unexpected extra argument for ui replay: {}",
+                    positionals[1]
+                ));
+            }
+            let trace_path = PathBuf::from(&positionals[0]);
+            let env_ui = std::env::var("PACBOLT_UI").ok();
+            let mode =
+                ui_proto::resolve_ui_mode(values.get("ui").map(String::as_str), env_ui.as_deref())?;
+            let renderer = resolve_renderer(values.get("renderer").map(String::as_str))?;
+            let record = optional_record_path(&values)?;
+            let speed = flag_float(&values, "speed", 1.0);
+            let no_hold = flag_bool(&values, "no-hold", false);
+            let events = ui_proto::load_trace(&trace_path)?;
+            ui_proto::replay_events(
+                &events,
+                cancel,
+                mode,
+                renderer,
+                record.as_deref(),
+                speed,
+                no_hold,
+            )
+        }
+        other => Err(format!(
+            "unknown ui subcommand: {} (expected list, record, replay, or demo)",
+            other
+        )),
+    }
+}
+
 fn cmd_completions(args: &[String]) -> Result<(), String> {
     let mut positionals: Vec<&str> = Vec::new();
     let mut after_sep = false;
@@ -1047,6 +1374,7 @@ fn main() {
         "aur" => cmd_aur(&cancel, &args[2..]),
         "tune" => cmd_tune(&args[2..]),
         "metrics" | "stats" => cmd_metrics(&cancel, &args[2..]),
+        "ui" => cmd_ui(&cancel, &args[2..]),
         "completions" | "completion" => cmd_completions(&args[2..]),
         "version" | "-v" | "--version" => {
             println!("pacbolt {}", VERSION);

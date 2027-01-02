@@ -60,6 +60,13 @@ pub const SHELL_CHOICES: &[(&str, &str)] = &[
 
 pub const SHELL_NAMES: &[&str] = &["bash", "zsh", "fish", "nushell", "elvish", "powershell"];
 
+pub const UI_SUBCOMMAND_CHOICES: &[(&str, &str)] = &[
+    ("list", "List installed UI skins and built-in modes"),
+    ("record", "Record demo UI trace to NDJSON"),
+    ("replay", "Replay a recorded UI trace"),
+    ("demo", "Play the built-in demo trace"),
+];
+
 impl Shell {
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
@@ -274,6 +281,20 @@ pub const UPDATE_FLAGS: &[FlagSpec] = &[
         usage: "Write structured observability JSON snapshot for this run to path",
         default_display: "",
     },
+    FlagSpec {
+        name: "ui",
+        kind: FlagKind::Str,
+        value_hint: ValueHint::Choices(&["builtin", "ndjson"]),
+        usage: "UI mode: builtin, ndjson, an installed skin name, or path to a UI executable",
+        default_display: "\"builtin\"",
+    },
+    FlagSpec {
+        name: "ui-record",
+        kind: FlagKind::Str,
+        value_hint: ValueHint::FilePath,
+        usage: "Record protocol UI events as NDJSON to path",
+        default_display: "",
+    },
 ];
 
 pub const AUR_FLAGS: &[FlagSpec] = &[
@@ -339,6 +360,65 @@ pub const AUR_FLAGS: &[FlagSpec] = &[
         kind: FlagKind::Str,
         value_hint: ValueHint::FilePath,
         usage: "Write structured observability JSON snapshot for this run to path",
+        default_display: "",
+    },
+    FlagSpec {
+        name: "ui",
+        kind: FlagKind::Str,
+        value_hint: ValueHint::Choices(&["builtin", "ndjson"]),
+        usage: "UI mode: builtin, ndjson, an installed skin name, or path to a UI executable",
+        default_display: "\"builtin\"",
+    },
+    FlagSpec {
+        name: "ui-record",
+        kind: FlagKind::Str,
+        value_hint: ValueHint::FilePath,
+        usage: "Record protocol UI events as NDJSON to path",
+        default_display: "",
+    },
+];
+
+pub const UI_FLAGS: &[FlagSpec] = &[
+    FlagSpec {
+        name: "ui",
+        kind: FlagKind::Str,
+        value_hint: ValueHint::Choices(&["builtin", "ndjson"]),
+        usage: "UI mode: builtin, ndjson, an installed skin name, or path to a UI executable",
+        default_display: "\"builtin\"",
+    },
+    FlagSpec {
+        name: "ui-record",
+        kind: FlagKind::Str,
+        value_hint: ValueHint::FilePath,
+        usage: "Record protocol UI events as NDJSON to path",
+        default_display: "",
+    },
+    FlagSpec {
+        name: "renderer",
+        kind: FlagKind::Str,
+        value_hint: ValueHint::Choices(&["auto", "kitty", "braille"]),
+        usage: "TUI graphics renderer: auto detects Kitty pixel placeholders, kitty forces them, braille uses 2x4 cells",
+        default_display: "auto",
+    },
+    FlagSpec {
+        name: "speed",
+        kind: FlagKind::Float,
+        value_hint: ValueHint::None,
+        usage: "Replay speed multiplier (0 = instant)",
+        default_display: "1",
+    },
+    FlagSpec {
+        name: "no-hold",
+        kind: FlagKind::Bool,
+        value_hint: ValueHint::None,
+        usage: "Exit immediately after finish instead of holding for keypress",
+        default_display: "",
+    },
+    FlagSpec {
+        name: "out",
+        kind: FlagKind::Str,
+        value_hint: ValueHint::FilePath,
+        usage: "Output trace path for `pacbolt ui record`",
         default_display: "",
     },
 ];
@@ -485,6 +565,13 @@ pub const COMMANDS: &[CommandSpec] = &[
         aliases: &["stats"],
         summary: "Inspect observability telemetry, latency percentiles & Perfetto traces",
         flags: METRICS_FLAGS,
+        positional: None,
+    },
+    CommandSpec {
+        name: "ui",
+        aliases: &[],
+        summary: "Pluggable headless UI protocol: list skins, record/replay/demo traces",
+        flags: UI_FLAGS,
         positional: None,
     },
     CommandSpec {
@@ -670,6 +757,19 @@ fn generate_bash() -> String {
             out.push_str("            ;;\n");
             continue;
         }
+        if cmd.name == "ui" {
+            let ui_names: Vec<&str> = UI_SUBCOMMAND_CHOICES.iter().map(|(n, _)| *n).collect();
+            out.push_str("            if [[ \"$cur\" != -* ]] && (( pos_count == 1 )); then\n");
+            out.push_str("                while IFS= read -r m; do\n");
+            out.push_str("                    COMPREPLY+=(\"$m\")\n");
+            let _ = writeln!(
+                out,
+                "                done < <(compgen -W \"{}\" -- \"$cur\")",
+                ui_names.join(" ")
+            );
+            out.push_str("                return 0\n");
+            out.push_str("            fi\n");
+        }
 
         let value_flags: Vec<&FlagSpec> = cmd
             .flags
@@ -773,6 +873,16 @@ fn generate_zsh() -> String {
     out.push_str("    _describe -t shells 'shell' shells\n");
     out.push_str("}\n\n");
 
+    out.push_str("_pacbolt_ui_subcommands() {\n");
+    out.push_str("    local -a ui_subcommands\n");
+    out.push_str("    ui_subcommands=(\n");
+    for (name, desc) in UI_SUBCOMMAND_CHOICES {
+        let _ = writeln!(out, "        '{}:{}'", name, escape_zsh_single(desc));
+    }
+    out.push_str("    )\n");
+    out.push_str("    _describe -t subcommands 'ui subcommand' ui_subcommands\n");
+    out.push_str("}\n\n");
+
     out.push_str("_pacbolt() {\n");
     out.push_str("    local context state state_descr line\n");
     out.push_str("    typeset -A opt_args\n\n");
@@ -833,6 +943,9 @@ fn generate_zsh() -> String {
                 }
             };
             let _ = writeln!(out, "                        {} \\", spec);
+        }
+        if cmd.name == "ui" {
+            out.push_str("                        '1:subcommand:_pacbolt_ui_subcommands' \\\n");
         }
         out.push_str("                        '(-h --help)'{-h,--help}'[Show help]'\n");
         out.push_str("                    ;;\n");
@@ -946,6 +1059,18 @@ fn generate_fish() -> String {
                 );
             }
         }
+        if cmd.name == "ui" {
+            let ui_cond = format!("{}; and test (__pacbolt_positional_count) -eq 1", cond);
+            for (name, desc) in UI_SUBCOMMAND_CHOICES {
+                let _ = writeln!(
+                    out,
+                    "complete -c pacbolt -n '{}' -a '{}' -d '{}'",
+                    ui_cond,
+                    name,
+                    escape_fish_single(desc)
+                );
+            }
+        }
     }
 
     out
@@ -965,6 +1090,19 @@ fn generate_nushell() -> String {
                 let _ = writeln!(out, "    [ {} ]", vals.join(" "));
                 out.push_str("  }\n\n");
             }
+        }
+        if cmd.name == "ui" {
+            out.push_str("  def \"nu-complete pacbolt ui subcommand\" [] {\n");
+            out.push_str("    [\n");
+            for (name, desc) in UI_SUBCOMMAND_CHOICES {
+                let _ = writeln!(
+                    out,
+                    "      {{ value: \"{}\", description: \"{}\" }}",
+                    name, desc
+                );
+            }
+            out.push_str("    ]\n");
+            out.push_str("  }\n\n");
         }
         if let Some(pos) = &cmd.positional {
             if matches!(pos.value_hint, ValueHint::Choices(_)) {
@@ -1011,6 +1149,11 @@ fn generate_nushell() -> String {
                 (FlagKind::Str, ValueHint::None) => ": string".to_string(),
             };
             let _ = writeln!(out, "    {}{} # {}", name_tok, ty, f.usage);
+        }
+        if cmd.name == "ui" {
+            out.push_str(
+                "    subcommand?: string@\"nu-complete pacbolt ui subcommand\" # UI subcommand\n",
+            );
         }
         if let Some(pos) = &cmd.positional {
             let ty = match pos.value_hint {
@@ -1102,7 +1245,17 @@ fn generate_elvish() -> String {
                     out.push_str("                edit:complete-filename $cur\n");
                     out.push_str("                return\n");
                 }
-                ValueHint::Choices(_) => {}
+                ValueHint::Choices(choices) => {
+                    for choice in choices {
+                        let _ = writeln!(
+                            out,
+                            "                cand {} '{}'",
+                            choice,
+                            escape_single_doubled(choice)
+                        );
+                    }
+                    out.push_str("                return\n");
+                }
                 ValueHint::None => {
                     out.push_str("                return\n");
                 }
@@ -1126,6 +1279,18 @@ fn generate_elvish() -> String {
     out.push_str("        }\n");
     out.push_str("        return\n");
     out.push_str("    }\n\n");
+
+    out.push_str("    if (and (==s $command 'pacbolt;ui') (not (str:has-prefix $cur '-')))\n");
+    out.push_str("        {\n        if (== $pos_count 1) {\n");
+    for (name, desc) in UI_SUBCOMMAND_CHOICES {
+        let _ = writeln!(
+            out,
+            "            cand {} '{}'",
+            name,
+            escape_single_doubled(desc)
+        );
+    }
+    out.push_str("        }\n        return\n    }\n\n");
 
     out.push_str("    var completions = [\n");
     out.push_str("        &'pacbolt'={\n");
@@ -1195,16 +1360,44 @@ fn generate_powershell() -> String {
     out.push_str("        $prev = $elements[$lastIndex - 1].Extent.Text\n");
     out.push_str("    }\n\n");
 
-    out.push_str("    if ($command -in @('pacbolt;mirrors', 'pacbolt;mirror') -and $prev -in @('--protocol', '-protocol')) {\n");
-    out.push_str("        $choices = @(\n");
-    out.push_str("            [CompletionResult]::new('https', 'https', [CompletionResultType]::ParameterValue, 'HTTPS mirrors')\n");
-    out.push_str("            [CompletionResult]::new('http', 'http', [CompletionResultType]::ParameterValue, 'HTTP mirrors')\n");
-    out.push_str("            [CompletionResult]::new('any', 'any', [CompletionResultType]::ParameterValue, 'Any protocol')\n");
-    out.push_str("        )\n");
-    out.push_str(
-        "        return $choices | Where-Object { $_.CompletionText -like \"$wordToComplete*\" }\n",
-    );
-    out.push_str("    }\n\n");
+    for cmd in COMMANDS {
+        for f in cmd.flags {
+            let ValueHint::Choices(choices) = f.value_hint else {
+                continue;
+            };
+            let cmd_list: Vec<String> = std::iter::once(cmd.name)
+                .chain(cmd.aliases.iter().copied())
+                .map(|n| format!("'pacbolt;{}'", n))
+                .collect();
+            let flag_list: Vec<String> = if f.name.len() == 1 {
+                vec![format!("'-{}'", f.name)]
+            } else {
+                vec![format!("'--{}'", f.name), format!("'-{}'", f.name)]
+            };
+            let _ = writeln!(
+                out,
+                "    if ($command -in @({}) -and $prev -in @({})) {{",
+                cmd_list.join(", "),
+                flag_list.join(", ")
+            );
+            out.push_str("        $choices = @(\n");
+            for choice in choices {
+                let _ = writeln!(
+                    out,
+                    "            [CompletionResult]::new('{}', '{}', [CompletionResultType]::ParameterValue, '{}')",
+                    choice,
+                    choice,
+                    escape_single_doubled(f.usage)
+                );
+            }
+            out.push_str("        )\n");
+            out.push_str(
+                "        return $choices | Where-Object { $_.CompletionText -like \"$wordToComplete*\" }\n",
+            );
+            out.push_str("    }\n");
+        }
+    }
+    out.push('\n');
 
     out.push_str("    if ($prev.StartsWith('-')) {\n");
     for cmd in COMMANDS {
@@ -1255,6 +1448,23 @@ fn generate_powershell() -> String {
     out.push_str("        }\n");
     out.push_str("        return\n");
     out.push_str("    }\n\n");
+
+    out.push_str(
+        "    if ($command -eq 'pacbolt;ui' -and -not $wordToComplete.StartsWith('-')) {\n",
+    );
+    out.push_str("        if ($posCount -eq 1) {\n            $subs = @(\n");
+    for (name, desc) in UI_SUBCOMMAND_CHOICES {
+        let _ = writeln!(
+            out,
+            "                [CompletionResult]::new('{}', '{}', [CompletionResultType]::ParameterValue, '{}')",
+            name,
+            name,
+            escape_single_doubled(desc)
+        );
+    }
+    out.push_str("            )\n");
+    out.push_str("            return $subs | Where-Object { $_.CompletionText -like \"$wordToComplete*\" }\n");
+    out.push_str("        }\n        return\n    }\n\n");
 
     out.push_str("    $completions = switch ($command) {\n");
     out.push_str("        'pacbolt' {\n");
@@ -1364,6 +1574,23 @@ mod tests {
                     choice
                 );
             }
+            for choice in ["builtin", "ndjson"] {
+                assert!(
+                    script.contains(choice),
+                    "{:?} missing --ui choice {}",
+                    shell,
+                    choice
+                );
+            }
+            for (name, _) in UI_SUBCOMMAND_CHOICES {
+                assert!(
+                    script.contains(name),
+                    "{:?} missing ui subcommand {}",
+                    shell,
+                    name
+                );
+            }
+
             for name in SHELL_NAMES {
                 assert!(
                     script.contains(name),
