@@ -261,6 +261,13 @@ pub const UPDATE_FLAGS: &[FlagSpec] = &[
         default_display: "",
     },
     FlagSpec {
+        name: "renderer",
+        kind: FlagKind::Str,
+        value_hint: ValueHint::Choices(&["auto", "kitty", "braille"]),
+        usage: "TUI graphics renderer: auto detects Kitty pixel placeholders, kitty forces them, braille uses 2x4 cells",
+        default_display: "auto",
+    },
+    FlagSpec {
         name: "metrics-json",
         kind: FlagKind::Str,
         value_hint: ValueHint::FilePath,
@@ -319,6 +326,13 @@ pub const AUR_FLAGS: &[FlagSpec] = &[
         value_hint: ValueHint::None,
         usage: "Disable interactive Split-Pane Gantt+NOM TUI and use plain text output",
         default_display: "",
+    },
+    FlagSpec {
+        name: "renderer",
+        kind: FlagKind::Str,
+        value_hint: ValueHint::Choices(&["auto", "kitty", "braille"]),
+        usage: "TUI graphics renderer: auto detects Kitty pixel placeholders, kitty forces them, braille uses 2x4 cells",
+        default_display: "auto",
     },
     FlagSpec {
         name: "metrics-json",

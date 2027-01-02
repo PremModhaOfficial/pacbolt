@@ -36,6 +36,7 @@ pub struct Options {
     pub cache_dir: String,
     pub stall_sec: i64,
     pub plain: bool,
+    pub renderer: crate::gfx::RendererMode,
     pub metrics_json: String,
 }
 
@@ -57,6 +58,7 @@ impl Default for Options {
             cache_dir: String::new(),
             stall_sec: 8,
             plain: false,
+            renderer: crate::gfx::RendererMode::Auto,
             metrics_json: String::new(),
         }
     }
@@ -1162,7 +1164,7 @@ pub fn run(cancel: &Cancel, opts: Options) -> Result<(), String> {
     } else {
         "pacbolt update"
     };
-    let ui = UpdateUi::start_titled(cancel, interactive_tui, title);
+    let ui = UpdateUi::start_titled_with_renderer(cancel, interactive_tui, title, opts.renderer);
     let mut telem = RunTelemetry::default();
     let result = run_inner(cancel, &aur_cancel, &opts, &handle_slot, &ui, &mut telem);
     if result.is_err() {
