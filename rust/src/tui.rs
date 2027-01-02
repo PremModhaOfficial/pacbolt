@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -116,6 +117,7 @@ pub struct TaskNode {
     pub logs: Vec<String>,
     pub parent_id: Option<String>,
     pub phases: Vec<SpanPhase>,
+    pub speed_timeline: Vec<(u64, u64)>, // (timestamp_ms, KiB/s sample) capped at 128
 }
 
 impl TaskNode {
@@ -240,6 +242,7 @@ impl FinishOutcome {
 
 const SPEED_HISTORY_CAP: usize = 256;
 const SPEED_TIMELINE_CAP: usize = 512;
+const NODE_SPEED_TIMELINE_CAP: usize = 128;
 const PHASE_CAP: usize = 64;
 const SPEED_KIB_PER_MIB: f64 = 1024.0;
 
@@ -274,6 +277,7 @@ pub struct UiState {
     pub cpu_cores: usize,
     pub ledger_note: String,
     pub nodes: Vec<TaskNode>,
+    pub collapsed: HashSet<String>,
     pub selected: usize,
     pub show_logs: bool,
     pub show_done: bool,
@@ -318,6 +322,7 @@ impl UiState {
             cpu_cores: num_cpus(),
             ledger_note: String::new(),
             nodes: Vec::new(),
+            collapsed: HashSet::new(),
             selected: 0,
             show_logs: false,
             show_done: true,
@@ -339,13 +344,113 @@ impl UiState {
         self.finished_ms.is_some() || self.finish_outcome.is_some()
     }
 
-    fn visible_indices(&self) -> Vec<usize> {
+    fn node_idx_by_id(&self, id: &str) -> Option<usize> {
+        self.nodes.iter().position(|n| n.id == id)
+    }
+
+    fn node_depth(&self, id: &str) -> usize {
+        let mut depth = 0usize;
+        let mut cur = self
+            .node_idx_by_id(id)
+            .and_then(|i| self.nodes[i].parent_id.clone());
+        let mut guard = 0usize;
+        while let Some(pid) = cur {
+            if guard >= self.nodes.len() {
+                break;
+            }
+            guard += 1;
+            depth += 1;
+            cur = self
+                .node_idx_by_id(&pid)
+                .and_then(|i| self.nodes[i].parent_id.clone());
+        }
+        depth
+    }
+
+    fn has_children_in_state(&self, id: &str) -> bool {
         self.nodes
             .iter()
-            .enumerate()
-            .filter(|(_, n)| self.show_done || n.status != NodeStatus::Done)
-            .map(|(i, _)| i)
-            .collect()
+            .any(|n| n.parent_id.as_deref() == Some(id))
+    }
+
+    fn child_count_in_state(&self, id: &str) -> usize {
+        self.nodes
+            .iter()
+            .filter(|n| n.parent_id.as_deref() == Some(id))
+            .count()
+    }
+
+    fn is_hidden_by_ancestor_collapse(&self, id: &str) -> bool {
+        if self.collapsed.is_empty() {
+            return false;
+        }
+        let mut cur = self
+            .node_idx_by_id(id)
+            .and_then(|i| self.nodes[i].parent_id.clone());
+        let mut guard = 0usize;
+        while let Some(pid) = cur {
+            if guard >= self.nodes.len() {
+                break;
+            }
+            guard += 1;
+            if self.collapsed.contains(&pid) {
+                return true;
+            }
+            cur = self
+                .node_idx_by_id(&pid)
+                .and_then(|i| self.nodes[i].parent_id.clone());
+        }
+        false
+    }
+
+    fn descendant_ids(&self, id: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        seen.insert(id.to_string());
+        let mut stack: Vec<String> = vec![id.to_string()];
+        while let Some(parent) = stack.pop() {
+            for n in &self.nodes {
+                if n.parent_id.as_deref() == Some(parent.as_str()) && seen.insert(n.id.clone()) {
+                    out.push(n.id.clone());
+                    stack.push(n.id.clone());
+                }
+            }
+        }
+        out
+    }
+
+    fn collect_visible_subtree(&self, idx: usize, seen: &mut HashSet<usize>, out: &mut Vec<usize>) {
+        if !seen.insert(idx) {
+            return;
+        }
+        let n = &self.nodes[idx];
+        if self.show_done || n.status != NodeStatus::Done {
+            out.push(idx);
+        }
+        if self.collapsed.contains(&n.id) {
+            return;
+        }
+        for (ci, child) in self.nodes.iter().enumerate() {
+            if child.parent_id.as_deref() == Some(n.id.as_str()) {
+                self.collect_visible_subtree(ci, seen, out);
+            }
+        }
+    }
+
+    fn visible_indices(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(self.nodes.len());
+        let mut seen: HashSet<usize> = HashSet::new();
+        for (i, n) in self.nodes.iter().enumerate() {
+            let parent_present = n
+                .parent_id
+                .as_deref()
+                .is_some_and(|pid| self.node_idx_by_id(pid).is_some());
+            if !parent_present {
+                self.collect_visible_subtree(i, &mut seen, &mut out);
+            }
+        }
+        out.retain(|&i| !self.is_hidden_by_ancestor_collapse(&self.nodes[i].id));
+        out
     }
 
     fn clamp_selected(&mut self) {
@@ -355,6 +460,55 @@ impl UiState {
         } else if self.selected >= vis.len() {
             self.selected = vis.len() - 1;
         }
+    }
+
+    fn anchor_selection(&mut self, prev_id: Option<&str>) {
+        let vis = self.visible_indices();
+        if vis.is_empty() {
+            self.selected = 0;
+            return;
+        }
+        if let Some(pid) = prev_id {
+            if let Some(pos) = vis.iter().position(|&i| self.nodes[i].id == pid) {
+                self.selected = pos;
+                return;
+            }
+            let mut cur = self
+                .nodes
+                .iter()
+                .find(|n| n.id == pid)
+                .and_then(|n| n.parent_id.clone());
+            let mut guard = 0usize;
+            while let Some(aid) = cur {
+                if guard >= self.nodes.len() {
+                    break;
+                }
+                guard += 1;
+                if let Some(pos) = vis.iter().position(|&i| self.nodes[i].id == aid) {
+                    self.selected = pos;
+                    return;
+                }
+                cur = self
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == aid)
+                    .and_then(|n| n.parent_id.clone());
+            }
+        }
+        self.clamp_selected();
+    }
+
+    fn set_collapsed_preserving_selection(&mut self, id: &str, collapsed: bool) {
+        let prev_id = self
+            .visible_indices()
+            .get(self.selected)
+            .map(|&i| self.nodes[i].id.clone());
+        if collapsed {
+            self.collapsed.insert(id.to_string());
+        } else {
+            self.collapsed.remove(id);
+        }
+        self.anchor_selection(prev_id.as_deref());
     }
 }
 
@@ -549,6 +703,46 @@ fn handle_key_event(s: &mut UiState, code: KeyCode, modifiers: KeyModifiers) -> 
             s.zoom_selected = !s.zoom_selected;
             KeyAction::Redraw
         }
+        KeyCode::Right => {
+            let vis = s.visible_indices();
+            if let Some(&idx) = vis.get(s.selected) {
+                let id = s.nodes[idx].id.clone();
+                if s.has_children_in_state(&id) && s.collapsed.contains(&id) {
+                    s.set_collapsed_preserving_selection(&id, false);
+                    return KeyAction::Redraw;
+                }
+            }
+            KeyAction::None
+        }
+        KeyCode::Left => {
+            let vis = s.visible_indices();
+            if let Some(&idx) = vis.get(s.selected) {
+                let id = s.nodes[idx].id.clone();
+                if s.has_children_in_state(&id) && !s.collapsed.contains(&id) {
+                    s.set_collapsed_preserving_selection(&id, true);
+                    return KeyAction::Redraw;
+                }
+                if let Some(pid) = s.nodes[idx].parent_id.clone() {
+                    if let Some(parent_pos) = vis.iter().position(|&i| s.nodes[i].id == pid) {
+                        s.selected = parent_pos;
+                        return KeyAction::Redraw;
+                    }
+                }
+            }
+            KeyAction::None
+        }
+        KeyCode::Char(' ') => {
+            let vis = s.visible_indices();
+            if let Some(&idx) = vis.get(s.selected) {
+                let id = s.nodes[idx].id.clone();
+                if s.has_children_in_state(&id) {
+                    let collapsing = !s.collapsed.contains(&id);
+                    s.set_collapsed_preserving_selection(&id, collapsing);
+                    return KeyAction::Redraw;
+                }
+            }
+            KeyAction::None
+        }
         KeyCode::Tab => {
             s.show_done = !s.show_done;
             s.clamp_selected();
@@ -707,6 +901,7 @@ impl UpdateUi {
             logs: Vec::new(),
             parent_id: None,
             phases: Vec::new(),
+            speed_timeline: Vec::new(),
         });
         if status == NodeStatus::Running {
             let kind = classify_node_phase(id, "");
@@ -714,6 +909,93 @@ impl UpdateUi {
                 record_node_phase(n, now_ms, kind);
             }
         }
+    }
+
+    pub fn add_child_node(
+        &self,
+        parent_id: Option<&str>,
+        id: &str,
+        tag: &str,
+        label: &str,
+        accent: Accent,
+        status: NodeStatus,
+    ) -> bool {
+        let mut s = self.state.lock().unwrap();
+        let now_ms = s.now_ms();
+        let clean_tag = sanitize_display_text(tag);
+        let clean_label = sanitize_display_text(label);
+        if let Some(existing) = s.nodes.iter_mut().find(|n| n.id == id) {
+            existing.tag = clean_tag;
+            existing.label = clean_label;
+            existing.accent = accent;
+            if let Some(pid) = parent_id {
+                existing.parent_id = Some(pid.to_string());
+            }
+            existing.status = status;
+            if status == NodeStatus::Running {
+                if existing.start_ms.is_none() {
+                    existing.start_ms = Some(now_ms);
+                }
+                existing.end_ms = None;
+                let kind = classify_node_phase(id, &existing.detail);
+                record_node_phase(existing, now_ms, kind);
+            } else if status != NodeStatus::Queued && existing.end_ms.is_none() {
+                existing.end_ms = Some(now_ms);
+            }
+            return false;
+        }
+        let (start_ms, end_ms) = match status {
+            NodeStatus::Running => (Some(now_ms), None),
+            NodeStatus::Queued => (None, None),
+            _ => (Some(now_ms), Some(now_ms)),
+        };
+        s.nodes.push(TaskNode {
+            id: id.to_string(),
+            tag: clean_tag,
+            label: clean_label,
+            detail: String::new(),
+            status,
+            accent,
+            start_ms,
+            end_ms,
+            logs: Vec::new(),
+            parent_id: parent_id.map(str::to_string),
+            phases: Vec::new(),
+            speed_timeline: Vec::new(),
+        });
+        if status == NodeStatus::Running {
+            let kind = classify_node_phase(id, "");
+            if let Some(n) = s.nodes.last_mut() {
+                record_node_phase(n, now_ms, kind);
+            }
+        }
+        true
+    }
+
+    pub fn record_node_speed(&self, id: &str, speed_bps: u64) {
+        let mut s = self.state.lock().unwrap();
+        let now_ms = s.now_ms();
+        let sample = if speed_bps > 0 {
+            ((speed_bps as f64 / 1024.0).round() as u64).max(1)
+        } else {
+            0
+        };
+        if let Some(n) = s.nodes.iter_mut().find(|n| n.id == id) {
+            let overflow = n
+                .speed_timeline
+                .len()
+                .saturating_add(1)
+                .saturating_sub(NODE_SPEED_TIMELINE_CAP);
+            if overflow > 0 {
+                n.speed_timeline.drain(..overflow);
+            }
+            n.speed_timeline.push((now_ms, sample));
+        }
+    }
+
+    pub fn set_node_collapsed(&self, id: &str, collapsed: bool) {
+        let mut s = self.state.lock().unwrap();
+        s.set_collapsed_preserving_selection(id, collapsed);
     }
 
     pub fn start_node(&self, id: &str, detail: &str) {
@@ -837,6 +1119,7 @@ impl UpdateUi {
             logs: Vec::new(),
             parent_id: Some(after_id.to_string()),
             phases: Vec::new(),
+            speed_timeline: Vec::new(),
         };
         if let Some(anchor) = s.nodes.iter().position(|n| n.id == after_id) {
             let mut insert_at = anchor + 1;
@@ -987,7 +1270,7 @@ impl UpdateUi {
         let now_ms = s.now_ms();
         s.nodes
             .iter()
-            .filter(|n| n.status != NodeStatus::Queued)
+            .filter(|n| n.status != NodeStatus::Queued && !n.id.starts_with("fetch:"))
             .map(|n| {
                 let st = n.start_ms.unwrap_or(now_ms);
                 let en = n.end_ms.unwrap_or(now_ms).max(st);
@@ -2223,52 +2506,42 @@ fn build_braille_canvas_row(
     let accent_color = n.accent.color();
 
     if let Some((st_dot, en_dot)) = range {
-        if is_parent {
-            for k in st_dot..en_dot {
-                let is_left = k.is_multiple_of(2);
-                let is_start = k == st_dot;
-                let is_end = k + 1 == en_dot;
-                let mask = if is_start || is_end {
-                    if is_left {
-                        0x47
-                    } else {
-                        0xB8
-                    }
-                } else if is_left {
-                    0x01
-                } else {
-                    0x08
-                };
-                sub_mask[k] = mask;
-                sub_color[k] = Some(accent_color);
-                sub_rank[k] = 1;
-            }
-        } else if n.id == "fetch" {
+        let is_fetch = n.id == "fetch";
+        let use_node_waveform = !is_fetch && !is_parent && !n.speed_timeline.is_empty();
+        if is_fetch || use_node_waveform {
             let active = en_dot - st_dot;
-            let timeline: Vec<(u64, u64)> = s
-                .speed_timeline
-                .iter()
-                .copied()
-                .filter(|&(t, _)| t >= start_ms && t <= end_ms)
-                .collect();
-            let history_has_nonzero = s.speed_history.iter().any(|&v| v > 0);
             let mut times: Vec<u64> = Vec::new();
             let mut vals: Vec<u64> = Vec::new();
             let mut use_times = false;
-            if !timeline.is_empty() {
-                for &(t, v) in &timeline {
+            if is_fetch {
+                let timeline: Vec<(u64, u64)> = s
+                    .speed_timeline
+                    .iter()
+                    .copied()
+                    .filter(|&(t, _)| t >= start_ms && t <= end_ms)
+                    .collect();
+                let history_has_nonzero = s.speed_history.iter().any(|&v| v > 0);
+                if !timeline.is_empty() {
+                    for &(t, v) in &timeline {
+                        times.push(t);
+                        vals.push(v);
+                    }
+                    use_times = true;
+                } else if !s.speed_timeline.is_empty() {
+                    for &(t, v) in &s.speed_timeline {
+                        times.push(t);
+                        vals.push(v);
+                    }
+                    use_times = true;
+                } else if history_has_nonzero {
+                    vals = s.speed_history.clone();
+                }
+            } else {
+                for &(t, v) in &n.speed_timeline {
                     times.push(t);
                     vals.push(v);
                 }
                 use_times = true;
-            } else if !s.speed_timeline.is_empty() {
-                for &(t, v) in &s.speed_timeline {
-                    times.push(t);
-                    vals.push(v);
-                }
-                use_times = true;
-            } else if history_has_nonzero {
-                vals = s.speed_history.clone();
             }
             let peak = vals.iter().copied().max().unwrap_or(0);
             for j in 0..active {
@@ -2300,6 +2573,26 @@ fn build_braille_canvas_row(
                 );
                 sub_color[k] = Some(braille_gradient_color(0, dots, 4));
                 sub_rank[k] = dots;
+            }
+        } else if is_parent {
+            for k in st_dot..en_dot {
+                let is_left = k.is_multiple_of(2);
+                let is_start = k == st_dot;
+                let is_end = k + 1 == en_dot;
+                let mask = if is_start || is_end {
+                    if is_left {
+                        0x47
+                    } else {
+                        0xB8
+                    }
+                } else if is_left {
+                    0x01
+                } else {
+                    0x08
+                };
+                sub_mask[k] = mask;
+                sub_color[k] = Some(accent_color);
+                sub_rank[k] = 1;
             }
         } else {
             let distinct_phase_kinds = {
@@ -2420,11 +2713,9 @@ fn build_braille_canvas_row(
     out
 }
 
-#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+#[allow(clippy::needless_range_loop)]
 fn build_concurrency_strip(
     s: &UiState,
-    vis: &[usize],
-    parent_ids: &[String],
     now_ms: u64,
     view_start_ms: u64,
     view_end_ms: u64,
@@ -2435,9 +2726,13 @@ fn build_concurrency_strip(
     }
     let total_dots = bar_w * 2;
     let mut counts = vec![0usize; total_dots];
-    for &idx in vis {
-        let n = &s.nodes[idx];
-        if n.status == NodeStatus::Queued || parent_ids.iter().any(|p| p == &n.id) {
+    let parent_ids: HashSet<&str> = s
+        .nodes
+        .iter()
+        .filter_map(|n| n.parent_id.as_deref())
+        .collect();
+    for n in &s.nodes {
+        if n.status == NodeStatus::Queued || parent_ids.contains(n.id.as_str()) {
             continue;
         }
         let Some(st) = n.start_ms else {
@@ -2492,16 +2787,18 @@ fn compute_waterfall_viewport(s: &UiState, now_ms: u64, total_span_ms: u64) -> (
         .max(st)
         .min(total_span_ms)
         .max(min_st);
-    for child in &s.nodes {
-        if child.parent_id.as_deref() == Some(node.id.as_str())
-            && child.status != NodeStatus::Queued
-        {
-            if let Some(cst) = child.start_ms {
-                let cst = cst.min(total_span_ms);
-                let cen = child.end_ms.unwrap_or(now_ms).max(cst).min(total_span_ms);
-                min_st = min_st.min(cst);
-                max_en = max_en.max(cen);
-            }
+    for did in s.descendant_ids(&node.id) {
+        let Some(child) = s.nodes.iter().find(|n| n.id == did) else {
+            continue;
+        };
+        if child.status == NodeStatus::Queued {
+            continue;
+        }
+        if let Some(cst) = child.start_ms {
+            let cst = cst.min(total_span_ms);
+            let cen = child.end_ms.unwrap_or(now_ms).max(cst).min(total_span_ms);
+            min_st = min_st.min(cst);
+            max_en = max_en.max(cen);
         }
     }
     let span = max_en.saturating_sub(min_st);
@@ -2706,6 +3003,34 @@ fn format_mirror_health_line(prefix: &str, m: &LiveMirror, right_m_inner: usize)
 }
 
 /// Ratatui cell-accurate observability dashboard renderer.
+fn tree_ancestor_cont(s: &UiState, idx: usize, last_sib: &HashMap<usize, bool>) -> (String, bool) {
+    let n = &s.nodes[idx];
+    let depth = s.node_depth(&n.id);
+    let mut ancestors: Vec<usize> = Vec::with_capacity(depth);
+    let mut cur = n.parent_id.as_deref();
+    while let Some(pid) = cur {
+        if ancestors.len() >= s.nodes.len() {
+            break;
+        }
+        let Some(pi) = s.nodes.iter().position(|m| m.id == pid) else {
+            break;
+        };
+        ancestors.push(pi);
+        cur = s.nodes[pi].parent_id.as_deref();
+    }
+    ancestors.reverse();
+    let mut cont = String::new();
+    for ai in ancestors {
+        if *last_sib.get(&ai).unwrap_or(&false) {
+            cont.push_str("   ");
+        } else {
+            cont.push_str("│  ");
+        }
+    }
+    let this_last = *last_sib.get(&idx).unwrap_or(&true);
+    (cont, this_last)
+}
+
 pub fn draw_ui(f: &mut Frame, s: &UiState) {
     let area = f.area();
     let now_ms = s.now_ms().max(1);
@@ -3308,6 +3633,15 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
         .iter()
         .filter_map(|&i| s.nodes[i].parent_id.clone())
         .collect();
+    let mut last_pos_by_parent: HashMap<Option<String>, usize> = HashMap::new();
+    for (pos, &idx) in vis.iter().enumerate() {
+        last_pos_by_parent.insert(s.nodes[idx].parent_id.clone(), pos);
+    }
+    let mut last_sib: HashMap<usize, bool> = HashMap::with_capacity(vis.len());
+    for (pos, &idx) in vis.iter().enumerate() {
+        let key = s.nodes[idx].parent_id.clone();
+        last_sib.insert(idx, last_pos_by_parent.get(&key) == Some(&pos));
+    }
     let insights = compute_run_insights(s);
     let (view_start_ms, view_end_ms, zoomed) = compute_waterfall_viewport(s, now_ms, total_span_ms);
     let ruler_text = build_ruler_range(bar_w, view_start_ms, view_end_ms);
@@ -3333,15 +3667,8 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
         right_inner_w,
     ));
 
-    let (strip_cells, peak_parallel) = build_concurrency_strip(
-        s,
-        &vis,
-        &parent_ids,
-        now_ms,
-        view_start_ms,
-        view_end_ms,
-        bar_w,
-    );
+    let (strip_cells, peak_parallel) =
+        build_concurrency_strip(s, now_ms, view_start_ms, view_end_ms, bar_w);
     let pipeline_summary = if peak_parallel <= 1 {
         " Pipeline · serial".to_string()
     } else {
@@ -3373,11 +3700,6 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
             selected_line_idx = left_lines.len();
         }
         let (glyph, gcol, _) = status_glyph(n.status, s.tick);
-        let branch = if pos + 1 == vis.len() {
-            "└─"
-        } else {
-            "├─"
-        };
         let dur_str = if n.status == NodeStatus::Queued {
             "wait".to_string()
         } else {
@@ -3391,8 +3713,30 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
         };
 
         let dur_w = disp_width(&dur_str).max(6);
-        if left_inner_w < dur_w + 10 {
-            let compact = format!("{} {} {}", glyph, n.tag, n.label);
+        let has_children = s.has_children_in_state(&n.id);
+        let child_count = s.child_count_in_state(&n.id);
+        let is_collapsed = s.collapsed.contains(&n.id);
+        let marker = if has_children {
+            if is_collapsed {
+                "▸"
+            } else {
+                "▾"
+            }
+        } else {
+            ""
+        };
+        let (cont, this_last) = tree_ancestor_cont(s, idx, &last_sib);
+        let branch_char = if this_last { "└─" } else { "├─" };
+        let branch_str = format!(" {}{}{} ", cont, branch_char, marker);
+        let branch_w = disp_width(&branch_str);
+        let badge = if has_children && is_collapsed {
+            format!(" ({})", child_count)
+        } else {
+            String::new()
+        };
+        let raw_title = format!("{} {}{}", n.tag, n.label, badge);
+        if left_inner_w < dur_w + branch_w + 6 {
+            let compact = format!("{} {} {} {}{}", marker, glyph, n.tag, n.label, badge);
             left_lines.push(budget_line(
                 Line::from(Span::styled(
                     trunc_display(&compact, left_inner_w),
@@ -3401,11 +3745,11 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
                 left_inner_w,
             ));
         } else {
-            let name_budget = left_inner_w.saturating_sub(dur_w + 8);
-            let title_str = pad_display_right(&format!("{} {}", n.tag, n.label), name_budget);
+            let name_budget = left_inner_w.saturating_sub(dur_w + branch_w + 4);
+            let title_str = pad_display_right(&raw_title, name_budget);
             left_lines.push(budget_line(
                 Line::from(vec![
-                    Span::styled(format!(" {} ", branch), row_bg.fg(Color::DarkGray)),
+                    Span::styled(branch_str, row_bg.fg(Color::DarkGray)),
                     Span::styled(format!("{} ", glyph), row_bg.fg(gcol)),
                     Span::styled(
                         title_str,
@@ -3459,14 +3803,11 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
                 || n.status == NodeStatus::Warn
                 || n.status == NodeStatus::Failed)
         {
-            let pipe = if pos + 1 == vis.len() { "  " } else { "│ " };
-            let det_w = left_inner_w.saturating_sub(7);
+            let lead = format!(" {}{} └─ ", cont, if this_last { "  " } else { "│ " });
+            let det_w = left_inner_w.saturating_sub(disp_width(&lead));
             left_lines.push(budget_line(
                 Line::from(vec![
-                    Span::styled(
-                        format!(" {} └─ ", pipe),
-                        Style::default().fg(Color::DarkGray),
-                    ),
+                    Span::styled(lead, Style::default().fg(Color::DarkGray)),
                     Span::styled(
                         trunc_display(&n.detail, det_w),
                         Style::default().fg(match n.status {
@@ -3599,107 +3940,61 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
     } else {
         " zoom "
     };
-    let footer_line = if let Some(outcome) = completed_outcome {
+    let width = area.width as usize;
+    let key_style = Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
+    let desc_style = Style::default().fg(Color::DarkGray);
+    let mut footer_spans: Vec<Span<'static>> = if let Some(outcome) = completed_outcome {
         let (_, exit_color) = outcome_badge_style(outcome.kind());
         let lead = if area.width >= 81 {
             " [Enter/q/Esc]"
         } else {
             "[Enter/q/Esc]"
         };
-        budget_line(
-            Line::from(vec![
-                Span::styled(
-                    lead,
-                    Style::default().fg(exit_color).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" exit  ", Style::default().fg(Color::White)),
-                Span::styled(
-                    "[j/k ↑↓]",
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" inspect  ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    "[l]",
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" peek log  ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    "[m]",
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" telemetry  ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    "[z]",
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(zoom_label, Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    "[Tab]",
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" whisper", Style::default().fg(Color::DarkGray)),
-            ]),
-            area.width as usize,
-        )
+        vec![
+            Span::styled(
+                lead,
+                Style::default().fg(exit_color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" exit  ", Style::default().fg(Color::White)),
+            Span::styled("[j/k ↑↓]", key_style),
+            Span::styled(" nav ", desc_style),
+            Span::styled("[l]", key_style),
+            Span::styled(" log  ", desc_style),
+            Span::styled("[m]", key_style),
+            Span::styled(" telem  ", desc_style),
+            Span::styled("[←→␣]", key_style),
+            Span::styled(" fold ", desc_style),
+            Span::styled("[z]", key_style),
+            Span::styled(zoom_label, desc_style),
+        ]
     } else {
-        budget_line(
-            Line::from(vec![
-                Span::styled(
-                    " [j/k ↑↓]",
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" select ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    "[Enter/l]",
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" peek log ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    "[m]",
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" telemetry ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    "[q/Ctrl-C]",
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" cancel ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    "[z]",
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(zoom_label, Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    "[Tab]",
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" whisper  ", Style::default().fg(Color::DarkGray)),
-            ]),
-            area.width as usize,
-        )
+        vec![
+            Span::styled(" [j/k ↑↓]", key_style),
+            Span::styled(" sel ", desc_style),
+            Span::styled("[Enter/l]", key_style),
+            Span::styled(" log ", desc_style),
+            Span::styled("[m]", key_style),
+            Span::styled(" telem ", desc_style),
+            Span::styled("[←→␣]", key_style),
+            Span::styled(" fold ", desc_style),
+            Span::styled("[q/Ctrl-C]", key_style),
+            Span::styled(" cancel ", desc_style),
+            Span::styled("[z]", key_style),
+            Span::styled(zoom_label, desc_style),
+        ]
     };
+    let used_w: usize = footer_spans
+        .iter()
+        .map(|sp| disp_width(sp.content.as_ref()))
+        .sum();
+    let whisper_w = disp_width("[Tab]") + disp_width(" whisper  ");
+    if used_w + whisper_w <= width {
+        footer_spans.push(Span::styled("[Tab]", key_style));
+        footer_spans.push(Span::styled(" whisper  ", desc_style));
+    }
+    let footer_line = budget_line(Line::from(footer_spans), width);
     let footer = Paragraph::new(footer_line);
     f.render_widget(footer, footer_area);
 }
@@ -3847,7 +4142,7 @@ pub fn render_receipt(s: &UiState, cols: usize) -> String {
     out.push_str(&format!("\n{bold}{title_text}{reset}\n"));
 
     for n in &s.nodes {
-        if n.status == NodeStatus::Queued {
+        if n.status == NodeStatus::Queued || n.id.starts_with("fetch:") {
             continue;
         }
         let dur_ms = n.elapsed_ms(total_ms);
@@ -3989,6 +4284,7 @@ mod tests {
             logs: vec!["synced core, extra".to_string()],
             parent_id: None,
             phases: Vec::new(),
+            speed_timeline: Vec::new(),
         });
         s.nodes.push(TaskNode {
             id: "aur-pkg:paru-bin".to_string(),
@@ -4002,6 +4298,7 @@ mod tests {
             logs: vec!["==> Starting build()...".to_string()],
             parent_id: None,
             phases: Vec::new(),
+            speed_timeline: Vec::new(),
         });
         s.show_logs = true;
         s.selected = 1;
@@ -4060,6 +4357,7 @@ mod tests {
             logs: Vec::new(),
             parent_id: None,
             phases: Vec::new(),
+            speed_timeline: Vec::new(),
         }
     }
 
@@ -4185,6 +4483,7 @@ mod tests {
             logs: vec!["log line with control \x1b[31mred\x1b[0m chars".to_string()],
             parent_id: None,
             phases: Vec::new(),
+            speed_timeline: Vec::new(),
         });
         s.show_logs = true;
         s.selected = 0;
@@ -4823,6 +5122,7 @@ mod tests {
                 logs: Vec::new(),
                 parent_id: Some("syu".to_string()),
                 phases: Vec::new(),
+                speed_timeline: Vec::new(),
             },
         ];
         let ins2 = compute_run_insights(&s2);
@@ -4895,6 +5195,7 @@ mod tests {
                 logs: vec!["synced core, extra, multilib".to_string()],
                 parent_id: None,
                 phases: Vec::new(),
+                speed_timeline: Vec::new(),
             },
             TaskNode {
                 id: "fetch".to_string(),
@@ -4908,6 +5209,7 @@ mod tests {
                 logs: vec!["Done in 6.1s: 11 downloaded, 3 cached".to_string()],
                 parent_id: None,
                 phases: Vec::new(),
+                speed_timeline: Vec::new(),
             },
             TaskNode {
                 id: "syu".to_string(),
@@ -4921,6 +5223,7 @@ mod tests {
                 logs: vec!["atomic install complete".to_string()],
                 parent_id: None,
                 phases: Vec::new(),
+                speed_timeline: Vec::new(),
             },
             TaskNode {
                 id: "aur-pkg:paru-bin".to_string(),
@@ -4934,6 +5237,7 @@ mod tests {
                 logs: vec!["built and installed".to_string()],
                 parent_id: None,
                 phases: Vec::new(),
+                speed_timeline: Vec::new(),
             },
         ];
         s.selected = 2;
@@ -5120,6 +5424,7 @@ mod tests {
                 logs: vec!["ERROR: A failure occurred in build().".to_string()],
                 parent_id: None,
                 phases: Vec::new(),
+                speed_timeline: Vec::new(),
             },
         ];
         s.finish_outcome = Some(FinishOutcome {
@@ -6219,9 +6524,7 @@ mod tests {
         );
         let parent = test_node("syu", "[syu]", "p", NodeStatus::Done, Some(0), Some(1000));
         s.nodes = vec![parent, leaf1, leaf2, leaf3];
-        let vis: Vec<usize> = (0..s.nodes.len()).collect();
-        let parent_ids = vec!["syu".to_string()];
-        let (cells, peak) = build_concurrency_strip(&s, &vis, &parent_ids, 1000, 0, 1000, 10);
+        let (cells, peak) = build_concurrency_strip(&s, 1000, 0, 1000, 10);
         assert_eq!(cells.len(), 10);
         assert_eq!(peak, 3);
         // first 5 cells (dots 0..9) have all three leaves active.
@@ -6248,8 +6551,7 @@ mod tests {
                 )
             })
             .collect();
-        let vis5: Vec<usize> = (0..5).collect();
-        let (cells5, peak5) = build_concurrency_strip(&s5, &vis5, &[], 1000, 0, 1000, 10);
+        let (cells5, peak5) = build_concurrency_strip(&s5, 1000, 0, 1000, 10);
         assert_eq!(peak5, 5);
         assert_eq!(cells5[0].ch, braille_cell(4, 4));
         assert_eq!(cells5[0].fg, Some(braille_gradient_color(0, 4, 4)));
@@ -6263,7 +6565,7 @@ mod tests {
             Some(0),
             Some(1000),
         )];
-        let (_, peak1) = build_concurrency_strip(&s1, &[0], &[], 1000, 0, 1000, 10);
+        let (_, peak1) = build_concurrency_strip(&s1, 1000, 0, 1000, 10);
         assert_eq!(peak1, 1);
     }
 
@@ -6730,8 +7032,6 @@ mod tests {
         );
         let queued = test_node("q", "[x]", "q", NodeStatus::Queued, None, None);
         s.nodes = vec![parent, child, fetch, phase_node, running, metadata, queued];
-        let vis: Vec<usize> = (0..s.nodes.len()).collect();
-        let parent_ids = vec!["syu".to_string()];
         for &bar_w in &[0usize, 1, 2, 10, 25, 50, 70] {
             for &(vs, ve) in &[(0u64, 1000u64), (200, 800)] {
                 for (i, n) in s.nodes.iter().enumerate() {
@@ -6761,8 +7061,7 @@ mod tests {
                         );
                     }
                 }
-                let (strip, _) =
-                    build_concurrency_strip(&s, &vis, &parent_ids, 1000, vs, ve, bar_w);
+                let (strip, _) = build_concurrency_strip(&s, 1000, vs, ve, bar_w);
                 assert_eq!(strip.len(), bar_w);
                 let ruler = build_ruler_range(bar_w, vs, ve);
                 assert_eq!(
@@ -7079,7 +7378,7 @@ mod tests {
         assert!(cells
             .iter()
             .all(|c| c.ch == ' ' && c.fg.is_none() && !c.bold));
-        let (strip, peak) = build_concurrency_strip(&s2, &[0], &[], 1000, 500, 500, 10);
+        let (strip, peak) = build_concurrency_strip(&s2, 1000, 500, 500, 10);
         assert_eq!(strip.len(), 10);
         assert_eq!(peak, 0);
         assert!(strip.iter().all(|c| c.ch == ' '));
@@ -7324,5 +7623,596 @@ mod tests {
         assert!(!receipt.contains('\u{2593}'));
         assert!(!receipt.contains('\u{28ff}'));
         assert!(!receipt.contains('\u{2895}'));
+    }
+
+    fn recursive_fetch_tree_state(final_screen: bool) -> UiState {
+        let mut s = UiState::new("pacbolt update");
+        s.total_pkgs = 3;
+        s.done_pkgs = 3;
+        s.cached_pkgs = 1;
+        s.bytes_done = 142 * 1024 * 1024;
+        s.bytes_total = 142 * 1024 * 1024;
+        s.speed_mbs = 42.1;
+        s.peak_speed_mbs = 42.1;
+        s.fetch_active = !final_screen;
+        s.speed_timeline = vec![
+            (0, 10_000),
+            (250, 30_000),
+            (500, 42_000),
+            (750, 25_000),
+            (1000, 38_000),
+        ];
+        s.speed_history = vec![10_000, 30_000, 42_000, 25_000, 38_000];
+        let mut fetch = test_node(
+            "fetch",
+            "[fetch]",
+            "multi-mirror ×12",
+            NodeStatus::Done,
+            Some(0),
+            Some(1000),
+        );
+        fetch.accent = Accent::Green;
+        fetch.detail = "3 dl · 1 cached · 142.0 MiB".to_string();
+        let mut pkg0 = test_node(
+            "fetch:pkg:0",
+            "[pkg]",
+            "linux-6.12.1",
+            NodeStatus::Done,
+            Some(100),
+            Some(900),
+        );
+        pkg0.parent_id = Some("fetch".to_string());
+        pkg0.detail = "142.0 MiB @ geo.mirror · 42.1 MiB/s".to_string();
+        pkg0.speed_timeline = vec![
+            (100, 4096),
+            (300, 20_480),
+            (500, 12_288),
+            (700, 30_720),
+            (900, 8192),
+        ];
+        let mut try1 = test_node(
+            "fetch:try:0:1",
+            "[try 1]",
+            "geo.mirror",
+            NodeStatus::Done,
+            Some(120),
+            Some(800),
+        );
+        try1.parent_id = Some("fetch:pkg:0".to_string());
+        try1.detail = "200 OK · 42.1 MiB/s".to_string();
+        let mut sig0 = test_node(
+            "fetch:sig:0",
+            "[sig]",
+            ".sig",
+            NodeStatus::Done,
+            Some(820),
+            Some(900),
+        );
+        sig0.parent_id = Some("fetch:pkg:0".to_string());
+        sig0.detail = "saved".to_string();
+        let mut pkg1 = test_node(
+            "fetch:pkg:1",
+            "[pkg]",
+            "mesa-24.3.4",
+            NodeStatus::Done,
+            Some(150),
+            Some(950),
+        );
+        pkg1.parent_id = Some("fetch".to_string());
+        pkg1.detail = "12.4 MiB @ mirror · 18.2 MiB/s".to_string();
+        pkg1.speed_timeline = vec![(150, 2048), (500, 18_432), (950, 4096)];
+        let mut try11 = test_node(
+            "fetch:try:1:1",
+            "[try 1]",
+            "mirror.example",
+            NodeStatus::Done,
+            Some(160),
+            Some(900),
+        );
+        try11.parent_id = Some("fetch:pkg:1".to_string());
+        try11.detail = "200 OK · 18.2 MiB/s".to_string();
+        let mut cache = test_node(
+            "fetch:pkg:2",
+            "[cache]",
+            "zlib-1.3.1",
+            NodeStatus::Done,
+            Some(90),
+            Some(90),
+        );
+        cache.parent_id = Some("fetch".to_string());
+        cache.accent = Accent::Amber;
+        cache.detail = "cached · 1.2 MiB".to_string();
+        s.nodes = vec![fetch, pkg0, try1, sig0, pkg1, try11, cache];
+        if final_screen {
+            s.finished_ms = Some(1200);
+            s.finish_outcome = Some(FinishOutcome {
+                success: true,
+                official_downloaded: 2,
+                official_cached: 1,
+                bytes_downloaded: 142 * 1024 * 1024,
+                mirror_failovers: 0,
+                ..Default::default()
+            });
+        }
+        s
+    }
+
+    #[test]
+    fn recursive_fetch_tree_arbitrary_depth_across_widths() {
+        let mut s = UiState::new("pacbolt update");
+        let fetch = test_node(
+            "fetch",
+            "[fetch]",
+            "multi-mirror",
+            NodeStatus::Done,
+            Some(0),
+            Some(1000),
+        );
+        let mut pkg0 = test_node(
+            "fetch:pkg:0",
+            "[pkg]",
+            "linux-6.12.1",
+            NodeStatus::Done,
+            Some(100),
+            Some(900),
+        );
+        pkg0.parent_id = Some("fetch".to_string());
+        let mut try_a = test_node(
+            "fetch:try:0:1",
+            "[try 1]",
+            "geo.mirror",
+            NodeStatus::Done,
+            Some(120),
+            Some(500),
+        );
+        try_a.parent_id = Some("fetch:pkg:0".to_string());
+        let mut try_b = test_node(
+            "fetch:try:0:2",
+            "[try 2]",
+            "mirror.two",
+            NodeStatus::Done,
+            Some(520),
+            Some(800),
+        );
+        try_b.parent_id = Some("fetch:pkg:0".to_string());
+        let mut deep = test_node(
+            "fetch:deep",
+            "[deep]",
+            "nested span",
+            NodeStatus::Done,
+            Some(300),
+            Some(450),
+        );
+        deep.parent_id = Some("fetch:try:0:1".to_string());
+        let mut pkg1 = test_node(
+            "fetch:pkg:1",
+            "[pkg]",
+            "mesa-24.3.4",
+            NodeStatus::Done,
+            Some(200),
+            Some(850),
+        );
+        pkg1.parent_id = Some("fetch".to_string());
+        s.nodes = vec![fetch, pkg0, try_a, deep, try_b, pkg1];
+        assert_eq!(s.node_depth("fetch"), 0);
+        assert_eq!(s.node_depth("fetch:pkg:0"), 1);
+        assert_eq!(s.node_depth("fetch:try:0:1"), 2);
+        assert_eq!(s.node_depth("fetch:deep"), 3);
+        assert!(s.has_children_in_state("fetch:pkg:0"));
+        assert!(!s.has_children_in_state("fetch:deep"));
+        for &(w, h) in &[(60u16, 28u16), (80, 26), (100, 30), (145, 36)] {
+            let buf = render_buf(&s, w, h);
+            let text = buf_text(&buf);
+            assert!(text.contains("fetch"), "w={} missing fetch:\n{}", w, text);
+            assert!(text.contains("[pkg]"), "w={} missing pkg:\n{}", w, text);
+            assert!(
+                text.contains("▾"),
+                "w={} missing expand marker:\n{}",
+                w,
+                text
+            );
+        }
+        let wide = buf_text(&render_buf(&s, 145, 36));
+        assert!(
+            wide.contains("│  │  └─"),
+            "arbitrary depth indentation missing:\n{}",
+            wide
+        );
+    }
+
+    #[test]
+    fn recursive_tree_left_right_space_expand_collapse_running_and_completed() {
+        for final_screen in [false, true] {
+            let mut s = recursive_fetch_tree_state(final_screen);
+            s.collapsed.insert("fetch".to_string());
+            s.clamp_selected();
+            assert_eq!(s.visible_indices().len(), 1);
+            assert!(s.is_hidden_by_ancestor_collapse("fetch:pkg:0"));
+            assert_eq!(s.descendant_ids("fetch").len(), 6);
+            s.selected = 0;
+            assert_eq!(
+                handle_key_event(&mut s, KeyCode::Right, KeyModifiers::NONE),
+                KeyAction::Redraw
+            );
+            assert!(!s.collapsed.contains("fetch"));
+            assert!(s.visible_indices().len() > 1);
+            let vis = s.visible_indices();
+            let pkg_pos = vis
+                .iter()
+                .position(|&i| s.nodes[i].id == "fetch:pkg:0")
+                .unwrap();
+            s.selected = pkg_pos;
+            assert_eq!(
+                handle_key_event(&mut s, KeyCode::Left, KeyModifiers::NONE),
+                KeyAction::Redraw
+            );
+            assert!(s.collapsed.contains("fetch:pkg:0"));
+            let vis = s.visible_indices();
+            s.selected = vis
+                .iter()
+                .position(|&i| s.nodes[i].id == "fetch:pkg:0")
+                .unwrap();
+            assert_eq!(
+                handle_key_event(&mut s, KeyCode::Right, KeyModifiers::NONE),
+                KeyAction::Redraw
+            );
+            assert!(!s.collapsed.contains("fetch:pkg:0"));
+            assert_eq!(
+                handle_key_event(&mut s, KeyCode::Char(' '), KeyModifiers::NONE),
+                KeyAction::Redraw
+            );
+            assert!(s.collapsed.contains("fetch:pkg:0"));
+            assert_eq!(
+                handle_key_event(&mut s, KeyCode::Char(' '), KeyModifiers::NONE),
+                KeyAction::Redraw
+            );
+            assert!(!s.collapsed.contains("fetch:pkg:0"));
+            let vis = s.visible_indices();
+            let try_pos = vis
+                .iter()
+                .position(|&i| s.nodes[i].id == "fetch:try:0:1")
+                .unwrap();
+            let pkg_pos = vis
+                .iter()
+                .position(|&i| s.nodes[i].id == "fetch:pkg:0")
+                .unwrap();
+            s.selected = try_pos;
+            assert_eq!(
+                handle_key_event(&mut s, KeyCode::Left, KeyModifiers::NONE),
+                KeyAction::Redraw
+            );
+            assert_eq!(s.selected, pkg_pos);
+            let vis = s.visible_indices();
+            s.selected = vis
+                .iter()
+                .position(|&i| s.nodes[i].id == "fetch:sig:0")
+                .unwrap();
+            assert_eq!(
+                handle_key_event(&mut s, KeyCode::Right, KeyModifiers::NONE),
+                KeyAction::None
+            );
+            assert_eq!(
+                handle_key_event(&mut s, KeyCode::Char(' '), KeyModifiers::NONE),
+                KeyAction::None
+            );
+        }
+    }
+
+    #[test]
+    fn recursive_zoom_covers_all_descendants() {
+        let mut s = UiState::new("test");
+        let fetch = test_node(
+            "fetch",
+            "[fetch]",
+            "f",
+            NodeStatus::Done,
+            Some(800),
+            Some(1000),
+        );
+        let mut pkg = test_node(
+            "fetch:pkg:0",
+            "[pkg]",
+            "p",
+            NodeStatus::Done,
+            Some(700),
+            Some(900),
+        );
+        pkg.parent_id = Some("fetch".to_string());
+        let mut attempt = test_node(
+            "fetch:try:0:1",
+            "[try 1]",
+            "m",
+            NodeStatus::Done,
+            Some(600),
+            Some(950),
+        );
+        attempt.parent_id = Some("fetch:pkg:0".to_string());
+        let mut deep = test_node(
+            "fetch:deep",
+            "[deep]",
+            "d",
+            NodeStatus::Done,
+            Some(400),
+            Some(1200),
+        );
+        deep.parent_id = Some("fetch:try:0:1".to_string());
+        s.nodes = vec![fetch, pkg, attempt, deep];
+        s.selected = 0;
+        s.zoom_selected = true;
+        let (vs, ve, zoomed) = compute_waterfall_viewport(&s, 5000, 5000);
+        assert!(zoomed);
+        assert!(vs <= 400 && ve >= 1200, "viewport=({}, {})", vs, ve);
+        for &(w, h) in &[(60u16, 28u16), (80, 26), (100, 30), (145, 36)] {
+            let buf = render_buf(&s, w, h);
+            let text = buf_text(&buf);
+            assert!(text.contains("WATERFALL"), "w={}:\n{}", w, text);
+            if w >= 80 {
+                assert!(text.contains("WATERFALL · ZOOM"), "w={}:\n{}", w, text);
+            }
+        }
+    }
+
+    #[test]
+    fn collapsed_fetch_pipeline_counts_deepest_leaf_concurrency() {
+        let mut s = UiState::new("test");
+        let fetch = test_node(
+            "fetch",
+            "[fetch]",
+            "f",
+            NodeStatus::Done,
+            Some(0),
+            Some(1000),
+        );
+        let mut p0 = test_node(
+            "fetch:pkg:0",
+            "[pkg]",
+            "p0",
+            NodeStatus::Done,
+            Some(0),
+            Some(1000),
+        );
+        p0.parent_id = Some("fetch".to_string());
+        let mut t01 = test_node(
+            "fetch:try:0:1",
+            "[try 1]",
+            "m1",
+            NodeStatus::Done,
+            Some(0),
+            Some(1000),
+        );
+        t01.parent_id = Some("fetch:pkg:0".to_string());
+        let mut t02 = test_node(
+            "fetch:try:0:2",
+            "[try 2]",
+            "m2",
+            NodeStatus::Done,
+            Some(0),
+            Some(1000),
+        );
+        t02.parent_id = Some("fetch:pkg:0".to_string());
+        let mut p1 = test_node(
+            "fetch:pkg:1",
+            "[pkg]",
+            "p1",
+            NodeStatus::Done,
+            Some(0),
+            Some(1000),
+        );
+        p1.parent_id = Some("fetch".to_string());
+        let mut t11 = test_node(
+            "fetch:try:1:1",
+            "[try 1]",
+            "m3",
+            NodeStatus::Done,
+            Some(0),
+            Some(1000),
+        );
+        t11.parent_id = Some("fetch:pkg:1".to_string());
+        s.nodes = vec![fetch, p0, t01, t02, p1, t11];
+        s.collapsed.insert("fetch".to_string());
+        let (_, peak) = build_concurrency_strip(&s, 1000, 0, 1000, 10);
+        assert_eq!(peak, 3);
+        let buf = render_buf(&s, 100, 30);
+        let text = buf_text(&buf);
+        assert!(text.contains("Pipeline · max 3× parallel"), "{}", text);
+        assert!(text.contains("▸"), "{}", text);
+        assert!(text.contains("(2)"), "{}", text);
+    }
+
+    #[test]
+    fn per_package_waveform_and_failover_bracket() {
+        let s = recursive_fetch_tree_state(false);
+        let pkg0 = s.nodes.iter().find(|n| n.id == "fetch:pkg:0").unwrap();
+        let bracket_cells = build_braille_canvas_row(&s, pkg0, 1000, 0, 1000, 20, true, false);
+        assert!(bracket_cells.iter().any(|c| c.ch == '\u{284F}'));
+        assert!(bracket_cells.iter().any(|c| c.ch == '\u{2809}'));
+        assert!(bracket_cells.iter().any(|c| c.ch == '\u{28B9}'));
+        let wave_cells = build_braille_canvas_row(&s, pkg0, 1000, 0, 1000, 20, false, false);
+        let chars: Vec<char> = wave_cells.iter().map(|c| c.ch).collect();
+        assert!(
+            chars.windows(2).any(|w| w[0] != w[1]),
+            "per-package waveform should vary: {:?}",
+            chars
+        );
+        let buf = render_buf(&s, 100, 30);
+        let text = buf_text(&buf);
+        assert!(text.contains('\u{284F}'), "{}", text);
+        assert!(text.contains('\u{28B9}'), "{}", text);
+    }
+
+    #[test]
+    fn running_and_completed_footer_fold_hint_keeps_cancel_and_zoom_at_80() {
+        let s = recursive_fetch_tree_state(false);
+        let buf = render_buf(&s, 80, 30);
+        let footer = sanitize_display_text(&buf_row(&buf, buf.area.height - 1));
+        assert!(disp_width(&footer) <= 80);
+        assert!(footer.contains("[←→␣] fold"), "footer {:?}", footer);
+        assert!(footer.contains("[q/Ctrl-C] cancel"), "footer {:?}", footer);
+        assert!(footer.contains("[z] zoom"), "footer {:?}", footer);
+        assert!(!footer.contains("[Tab]"), "footer {:?}", footer);
+        assert!(
+            !footer.contains("[Ta"),
+            "mid-token truncation: {:?}",
+            footer
+        );
+
+        let mut zs = recursive_fetch_tree_state(false);
+        zs.zoom_selected = true;
+        let zbuf = render_buf(&zs, 80, 30);
+        let zfooter = sanitize_display_text(&buf_row(&zbuf, zbuf.area.height - 1));
+        assert!(disp_width(&zfooter) <= 80);
+        assert!(zfooter.contains("[←→␣] fold"), "footer {:?}", zfooter);
+        assert!(
+            zfooter.contains("[q/Ctrl-C] cancel"),
+            "footer {:?}",
+            zfooter
+        );
+        assert!(zfooter.contains("[z] unzoom"), "footer {:?}", zfooter);
+        assert!(!zfooter.contains("[Tab]"), "footer {:?}", zfooter);
+        assert!(
+            !zfooter.contains("[Ta"),
+            "mid-token truncation: {:?}",
+            zfooter
+        );
+
+        let mut cs = recursive_fetch_tree_state(true);
+        cs.zoom_selected = true;
+        let cbuf = render_buf(&cs, 80, 30);
+        let cfooter = sanitize_display_text(&buf_row(&cbuf, cbuf.area.height - 1));
+        assert!(disp_width(&cfooter) <= 80);
+        assert!(
+            cfooter.contains("[Enter/q/Esc] exit"),
+            "footer {:?}",
+            cfooter
+        );
+        assert!(cfooter.contains("[←→␣] fold"), "footer {:?}", cfooter);
+        assert!(cfooter.contains("[z] unzoom"), "footer {:?}", cfooter);
+        assert!(!cfooter.contains("[Tab]"), "footer {:?}", cfooter);
+        assert!(
+            !cfooter.contains("[Ta"),
+            "mid-token truncation: {:?}",
+            cfooter
+        );
+
+        let wide = recursive_fetch_tree_state(false);
+        let wbuf = render_buf(&wide, 100, 30);
+        let wfooter = sanitize_display_text(&buf_row(&wbuf, wbuf.area.height - 1));
+        assert!(wfooter.contains("[Tab] whisper"), "footer {:?}", wfooter);
+    }
+
+    #[test]
+    fn receipt_keeps_concise_without_fetch_children() {
+        let s = recursive_fetch_tree_state(true);
+        let receipt = render_receipt(&s, 108);
+        assert!(receipt.contains("[fetch]"), "{}", receipt);
+        assert!(!receipt.contains("[pkg]"), "{}", receipt);
+        assert!(!receipt.contains("[try 1]"), "{}", receipt);
+        assert!(!receipt.contains("[sig]"), "{}", receipt);
+        assert!(!receipt.contains("[cache]"), "{}", receipt);
+    }
+
+    #[test]
+    fn snapshot_spans_excludes_fetch_children_but_keeps_phase_spans() {
+        let cancel = Cancel::new();
+        let ui = UpdateUi::start_titled(&cancel, false, "pacbolt update");
+        ui.add_node(
+            "fetch",
+            "[fetch]",
+            "multi-mirror",
+            Accent::Green,
+            NodeStatus::Done,
+        );
+        ui.add_node("sync", "[sync]", "repos", Accent::Cyan, NodeStatus::Done);
+        ui.add_child_node(
+            Some("fetch"),
+            "fetch:pkg:0",
+            "[pkg]",
+            "linux-6.12.1",
+            Accent::Cyan,
+            NodeStatus::Done,
+        );
+        ui.add_child_node(
+            Some("fetch:pkg:0"),
+            "fetch:try:0:1",
+            "[try 1]",
+            "geo.mirror",
+            Accent::Cyan,
+            NodeStatus::Done,
+        );
+        ui.add_child_node(
+            Some("fetch:pkg:0"),
+            "fetch:sig:0",
+            "[sig]",
+            ".sig",
+            Accent::Cyan,
+            NodeStatus::Done,
+        );
+        let spans = ui.snapshot_spans();
+        let ids: Vec<&str> = spans.iter().map(|s| s.id.as_str()).collect();
+        assert!(ids.contains(&"fetch"), "ids={:?}", ids);
+        assert!(ids.contains(&"sync"), "ids={:?}", ids);
+        assert!(
+            !ids.iter().any(|id| id.starts_with("fetch:")),
+            "ids={:?}",
+            ids
+        );
+        assert_eq!(ids.len(), 2);
+    }
+
+    #[test]
+    fn collapse_anchors_selection_to_nearest_visible_ancestor() {
+        let mut s = recursive_fetch_tree_state(false);
+        let vis = s.visible_indices();
+        let try_pos = vis
+            .iter()
+            .position(|&i| s.nodes[i].id == "fetch:try:0:1")
+            .unwrap();
+        s.selected = try_pos;
+        s.set_collapsed_preserving_selection("fetch:pkg:0", true);
+        let vis = s.visible_indices();
+        let sel_idx = vis[s.selected];
+        assert_eq!(s.nodes[sel_idx].id, "fetch:pkg:0");
+
+        let try11_pos = vis
+            .iter()
+            .position(|&i| s.nodes[i].id == "fetch:try:1:1")
+            .unwrap();
+        s.selected = try11_pos;
+        s.set_collapsed_preserving_selection("fetch", true);
+        let vis = s.visible_indices();
+        let sel_idx = vis[s.selected];
+        assert_eq!(s.nodes[sel_idx].id, "fetch");
+    }
+
+    #[test]
+    fn update_ui_child_nodes_speed_timeline_cap_and_collapse() {
+        let cancel = Cancel::new();
+        let ui = UpdateUi::start_titled(&cancel, false, "pacbolt update");
+        assert!(ui.add_child_node(
+            Some("fetch"),
+            "fetch:pkg:0",
+            "[pkg]",
+            "linux-6.12.1",
+            Accent::Cyan,
+            NodeStatus::Running
+        ));
+        assert!(!ui.add_child_node(
+            Some("fetch"),
+            "fetch:pkg:0",
+            "[pkg]",
+            "linux-6.12.1",
+            Accent::Cyan,
+            NodeStatus::Done
+        ));
+        for i in 0..200u64 {
+            ui.record_node_speed("fetch:pkg:0", (i + 1) * 4096);
+        }
+        ui.set_node_collapsed("fetch", true);
+        let s = ui.state.lock().unwrap();
+        let pkg = s.nodes.iter().find(|n| n.id == "fetch:pkg:0").unwrap();
+        assert_eq!(pkg.speed_timeline.len(), NODE_SPEED_TIMELINE_CAP);
+        assert!(pkg.speed_timeline.iter().all(|&(_, v)| v >= 1));
+        assert!(s.collapsed.contains("fetch"));
+        assert!(s.is_hidden_by_ancestor_collapse("fetch:pkg:0"));
     }
 }

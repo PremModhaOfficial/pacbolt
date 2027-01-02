@@ -898,6 +898,105 @@ fn short_host(raw: &str) -> String {
     s.to_string()
 }
 
+#[derive(Clone)]
+struct AttemptUiMeta {
+    mirror: String,
+    speed_bps: u64,
+    started: Instant,
+}
+
+fn bytes_to_mib(bytes: i64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
+
+fn bps_to_mibs(bps: u64) -> f64 {
+    bps as f64 / (1024.0 * 1024.0)
+}
+
+fn short_pkg_label(file_name: &str) -> String {
+    let mut base = file_name;
+    for suf in [
+        ".pkg.tar.zst",
+        ".pkg.tar.xz",
+        ".pkg.tar.gz",
+        ".pkg.tar.bz2",
+        ".pkg.tar.lz4",
+        ".pkg.tar.lrz",
+        ".pkg.tar.lzo",
+        ".pkg.tar.Z",
+    ] {
+        if let Some(s) = base.strip_suffix(suf) {
+            base = s;
+            break;
+        }
+    }
+    if let Some(idx) = base.find(".pkg.tar") {
+        base = &base[..idx];
+    }
+    let mut parts: Vec<&str> = base.split('-').collect();
+    if parts.len() > 3 {
+        parts.pop();
+        if parts.len() > 1 {
+            parts.pop();
+        }
+    }
+    let label = parts.join("-");
+    if label.is_empty() {
+        file_name.to_string()
+    } else {
+        label
+    }
+}
+
+fn short_transfer_err(err: &str) -> String {
+    let s = err.trim();
+    if let Some(pos) = s.rfind(": ") {
+        if s[..pos].contains("://") {
+            return s[pos + 2..].trim().to_string();
+        }
+    }
+    s.to_string()
+}
+
+fn attempt_done_ok_detail(http_status: u16, speed_bps: u64, bytes: i64) -> String {
+    let label = match http_status {
+        206 => "206 resumed".to_string(),
+        200 => "200 OK".to_string(),
+        0 => "partial reused".to_string(),
+        other => format!("HTTP {}", other),
+    };
+    if speed_bps > 0 {
+        format!("{} · {:.1} MiB/s", label, bps_to_mibs(speed_bps))
+    } else {
+        format!("{} · {:.1} MiB", label, bytes_to_mib(bytes))
+    }
+}
+
+fn sanitize_sig_detail(detail: &str) -> String {
+    let base = short_transfer_err(detail);
+    let mut out = String::with_capacity(base.len());
+    let mut rest = base.as_str();
+    while let Some(pos) = rest.find("://") {
+        let scheme_start = rest[..pos]
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let scheme = &rest[scheme_start..pos];
+        if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+            out.push_str(&rest[..scheme_start]);
+            let url_rest = &rest[scheme_start..];
+            let end = url_rest.find(char::is_whitespace).unwrap_or(url_rest.len());
+            out.push_str(&short_host(&url_rest[..end]));
+            rest = &url_rest[end..];
+        } else {
+            out.push_str(&rest[..pos + 3]);
+            rest = &rest[pos + 3..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 #[derive(Default)]
 struct RunTelemetry {
     official_downloaded: usize,
@@ -1534,6 +1633,8 @@ fn run_inner(
                     "fetch",
                     &format!("0/{} pkgs · starting mirrors...", plan.tasks.len()),
                 );
+                // Keep large package sweeps compact; 1–12 package runs show real pkg spans immediately.
+                ui.set_node_collapsed("fetch", plan.tasks.len() > 12);
                 ui.info(
                     "fetch",
                     &format!("==> [pacman] Downloading into {}", cache_dir),
@@ -1541,6 +1642,9 @@ fn run_inner(
                 let print_mu = Arc::new(Mutex::new(None::<Instant>));
                 let print_mu2 = print_mu.clone();
                 let ui_dl = ui.clone();
+                let ui_ev = ui.clone();
+                let attempt_meta: Arc<Mutex<HashMap<(usize, usize), AttemptUiMeta>>> =
+                    Arc::new(Mutex::new(HashMap::new()));
                 let is_tui = ui.is_interactive();
                 let progress_cb: Arc<dyn Fn(downloader::Progress) + Send + Sync> = Arc::new(
                     move |p: downloader::Progress| {
@@ -1612,6 +1716,295 @@ fn run_inner(
                         let _ = std::io::stdout().flush();
                     },
                 );
+                let event_cb: Arc<dyn Fn(downloader::TransferEvent) + Send + Sync> = {
+                    let ui_ev = ui_ev.clone();
+                    let meta = attempt_meta.clone();
+                    Arc::new(move |ev: downloader::TransferEvent| {
+                        use downloader::TransferEvent as E;
+                        match ev {
+                            E::PkgCached {
+                                task_idx,
+                                file_name,
+                                bytes,
+                                ..
+                            } => {
+                                let pkg_id = format!("fetch:pkg:{}", task_idx);
+                                let created = ui_ev.add_child_node(
+                                    Some("fetch"),
+                                    &pkg_id,
+                                    "[cache]",
+                                    &short_pkg_label(&file_name),
+                                    Accent::Amber,
+                                    NodeStatus::Done,
+                                );
+                                ui_ev.update_detail(
+                                    &pkg_id,
+                                    &format!("cached · {:.1} MiB", bytes_to_mib(bytes)),
+                                );
+                                if created {
+                                    ui_ev.set_node_collapsed(&pkg_id, true);
+                                }
+                            }
+                            E::PkgStart {
+                                task_idx,
+                                file_name,
+                                expected_bytes,
+                                ..
+                            } => {
+                                let pkg_id = format!("fetch:pkg:{}", task_idx);
+                                let created = ui_ev.add_child_node(
+                                    Some("fetch"),
+                                    &pkg_id,
+                                    "[pkg]",
+                                    &short_pkg_label(&file_name),
+                                    Accent::Cyan,
+                                    NodeStatus::Running,
+                                );
+                                let detail = if expected_bytes > 0 {
+                                    format!("{:.1} MiB · connecting…", bytes_to_mib(expected_bytes))
+                                } else {
+                                    "connecting…".to_string()
+                                };
+                                ui_ev.update_detail(&pkg_id, &detail);
+                                if created {
+                                    ui_ev.set_node_collapsed(&pkg_id, true);
+                                }
+                            }
+                            E::PkgAttemptStart {
+                                task_idx,
+                                attempt,
+                                mirror,
+                                resume_from,
+                            } => {
+                                let pkg_id = format!("fetch:pkg:{}", task_idx);
+                                let try_id = format!("fetch:try:{}:{}", task_idx, attempt);
+                                let host_raw = short_host(&mirror);
+                                let host = if host_raw.is_empty() {
+                                    "mirror".to_string()
+                                } else {
+                                    host_raw
+                                };
+                                let accent = if attempt > 1 {
+                                    Accent::Amber
+                                } else {
+                                    Accent::Cyan
+                                };
+                                ui_ev.add_child_node(
+                                    Some(&pkg_id),
+                                    &try_id,
+                                    &format!("[try {}]", attempt),
+                                    &host,
+                                    accent,
+                                    NodeStatus::Running,
+                                );
+                                let detail = if resume_from > 0 {
+                                    format!("resume +{:.1} MiB", bytes_to_mib(resume_from))
+                                } else {
+                                    "connecting".to_string()
+                                };
+                                ui_ev.update_detail(&try_id, &detail);
+                                if attempt > 1 {
+                                    ui_ev.set_node_collapsed(&pkg_id, false);
+                                }
+                                meta.lock().unwrap().insert(
+                                    (task_idx, attempt),
+                                    AttemptUiMeta {
+                                        mirror,
+                                        speed_bps: 0,
+                                        started: Instant::now(),
+                                    },
+                                );
+                            }
+                            E::PkgAttemptProgress {
+                                task_idx,
+                                attempt,
+                                bytes_done,
+                                expected_bytes,
+                                speed_bps,
+                            } => {
+                                let pkg_id = format!("fetch:pkg:{}", task_idx);
+                                let try_id = format!("fetch:try:{}:{}", task_idx, attempt);
+                                let expected = expected_bytes.max(bytes_done).max(1);
+                                ui_ev.update_detail(
+                                    &try_id,
+                                    &format!(
+                                        "{:.1}/{:.1} MiB · {:.1} MiB/s",
+                                        bytes_to_mib(bytes_done),
+                                        bytes_to_mib(expected),
+                                        bps_to_mibs(speed_bps)
+                                    ),
+                                );
+                                ui_ev.record_node_speed(&try_id, speed_bps);
+                                let host = {
+                                    let mut g = meta.lock().unwrap();
+                                    let e = g.entry((task_idx, attempt)).or_insert_with(|| {
+                                        AttemptUiMeta {
+                                            mirror: String::new(),
+                                            speed_bps: 0,
+                                            started: Instant::now(),
+                                        }
+                                    });
+                                    e.speed_bps = speed_bps;
+                                    let h = short_host(&e.mirror);
+                                    if h.is_empty() {
+                                        "mirror".to_string()
+                                    } else {
+                                        h
+                                    }
+                                };
+                                ui_ev.record_node_speed(&pkg_id, speed_bps);
+                                ui_ev.update_detail(
+                                    &pkg_id,
+                                    &format!(
+                                        "{:.1} MiB @ {} · {:.1} MiB/s",
+                                        bytes_to_mib(bytes_done),
+                                        host,
+                                        bps_to_mibs(speed_bps)
+                                    ),
+                                );
+                            }
+                            E::PkgAttemptDone {
+                                task_idx,
+                                attempt,
+                                mirror,
+                                http_status,
+                                ok,
+                                bytes,
+                                err,
+                            } => {
+                                let pkg_id = format!("fetch:pkg:{}", task_idx);
+                                let try_id = format!("fetch:try:{}:{}", task_idx, attempt);
+                                let speed_bps = {
+                                    let mut g = meta.lock().unwrap();
+                                    let e = g.entry((task_idx, attempt)).or_insert_with(|| {
+                                        AttemptUiMeta {
+                                            mirror: mirror.clone(),
+                                            speed_bps: 0,
+                                            started: Instant::now(),
+                                        }
+                                    });
+                                    if e.mirror.is_empty() {
+                                        e.mirror = mirror.clone();
+                                    }
+                                    if ok && e.speed_bps == 0 && bytes > 0 {
+                                        let secs = e.started.elapsed().as_secs_f64().max(0.001);
+                                        e.speed_bps = (bytes as f64 / secs).round() as u64;
+                                    }
+                                    e.speed_bps
+                                };
+                                if ok {
+                                    let detail =
+                                        attempt_done_ok_detail(http_status, speed_bps, bytes);
+                                    ui_ev.finish_node(&try_id, NodeStatus::Done, &detail);
+                                } else {
+                                    let edetail = short_transfer_err(&err);
+                                    ui_ev.set_node_accent(&try_id, Accent::Red);
+                                    ui_ev.finish_node(&try_id, NodeStatus::Warn, &edetail);
+                                    ui_ev.set_node_collapsed(&pkg_id, false);
+                                }
+                            }
+                            E::PkgSigStart {
+                                task_idx,
+                                file_name,
+                            } => {
+                                let pkg_id = format!("fetch:pkg:{}", task_idx);
+                                let sig_id = format!("fetch:sig:{}", task_idx);
+                                ui_ev.add_child_node(
+                                    Some(&pkg_id),
+                                    &sig_id,
+                                    "[sig]",
+                                    ".sig",
+                                    Accent::Cyan,
+                                    NodeStatus::Running,
+                                );
+                                ui_ev.update_detail(
+                                    &sig_id,
+                                    &format!(".sig for {}", short_pkg_label(&file_name)),
+                                );
+                            }
+                            E::PkgSigDone {
+                                task_idx,
+                                ok,
+                                detail,
+                                ..
+                            } => {
+                                let pkg_id = format!("fetch:pkg:{}", task_idx);
+                                let sig_id = format!("fetch:sig:{}", task_idx);
+                                if ok {
+                                    let d = if detail.is_empty() {
+                                        "saved".to_string()
+                                    } else {
+                                        sanitize_sig_detail(&detail)
+                                    };
+                                    ui_ev.finish_node(&sig_id, NodeStatus::Done, &d);
+                                } else {
+                                    let d = sanitize_sig_detail(&detail);
+                                    ui_ev.set_node_accent(&sig_id, Accent::Red);
+                                    ui_ev.finish_node(&sig_id, NodeStatus::Warn, &d);
+                                    ui_ev.set_node_collapsed(&pkg_id, false);
+                                }
+                            }
+                            E::PkgDone {
+                                task_idx,
+                                file_name,
+                                ok,
+                                bytes,
+                                mirror,
+                                err,
+                            } => {
+                                let pkg_id = format!("fetch:pkg:{}", task_idx);
+                                ui_ev.add_child_node(
+                                    Some("fetch"),
+                                    &pkg_id,
+                                    "[pkg]",
+                                    &short_pkg_label(&file_name),
+                                    if ok { Accent::Cyan } else { Accent::Red },
+                                    if ok {
+                                        NodeStatus::Done
+                                    } else {
+                                        NodeStatus::Warn
+                                    },
+                                );
+                                if ok {
+                                    let host = short_host(&mirror);
+                                    let host = if host.is_empty() {
+                                        "mirror".to_string()
+                                    } else {
+                                        host
+                                    };
+                                    let speed = {
+                                        let g = meta.lock().unwrap();
+                                        g.iter()
+                                            .filter(|((ti, _), _)| *ti == task_idx)
+                                            .max_by_key(|((_, a), _)| *a)
+                                            .map(|(_, m)| m.speed_bps)
+                                            .unwrap_or(0)
+                                    };
+                                    let detail = if speed > 0 {
+                                        format!(
+                                            "{:.1} MiB @ {} · {:.1} MiB/s",
+                                            bytes_to_mib(bytes),
+                                            host,
+                                            bps_to_mibs(speed)
+                                        )
+                                    } else {
+                                        format!("{:.1} MiB @ {}", bytes_to_mib(bytes), host)
+                                    };
+                                    ui_ev.finish_node(&pkg_id, NodeStatus::Done, &detail);
+                                } else {
+                                    let edetail = if err.is_empty() {
+                                        "download failed".to_string()
+                                    } else {
+                                        short_transfer_err(&err)
+                                    };
+                                    ui_ev.set_node_accent(&pkg_id, Accent::Red);
+                                    ui_ev.finish_node(&pkg_id, NodeStatus::Warn, &edetail);
+                                    ui_ev.set_node_collapsed(&pkg_id, false);
+                                }
+                            }
+                        }
+                    })
+                };
                 let dl_res: Result<BatchResult, String> = downloader::run(
                     cancel,
                     plan.tasks.clone(),
@@ -1623,6 +2016,7 @@ fn run_inner(
                         stall_timeout_ns: opts.stall_sec.saturating_mul(NS_PER_SEC),
                         user_agent: String::new(),
                         on_progress: Some(progress_cb),
+                        on_event: Some(event_cb),
                     },
                 );
                 if !ui.is_interactive() {
@@ -2276,5 +2670,58 @@ mod tests {
         let out = run_isolated_sync_cmd(&cancel, cmd).unwrap();
         assert!(out.status.success());
         assert_eq!(out.stdout, b"ok");
+    }
+
+    #[test]
+    fn transfer_event_labels_and_mirror_shortening() {
+        assert_eq!(
+            short_pkg_label("linux-6.12.1-1-x86_64.pkg.tar.zst"),
+            "linux-6.12.1"
+        );
+        assert_eq!(
+            short_pkg_label("pkg-0-1.0-1-x86_64.pkg.tar.zst"),
+            "pkg-0-1.0"
+        );
+        assert_eq!(
+            short_pkg_label("mesa-24.3.4-1-x86_64.pkg.tar.xz"),
+            "mesa-24.3.4"
+        );
+        assert_eq!(short_transfer_err("HTTP 503"), "HTTP 503");
+        assert_eq!(
+            short_transfer_err("http://127.0.0.1:8080/core/os/x86_64/x.pkg.tar.zst: HTTP 503"),
+            "HTTP 503"
+        );
+        assert_eq!(
+            short_transfer_err("slow mirror (1.2 KiB/s)"),
+            "slow mirror (1.2 KiB/s)"
+        );
+        assert_eq!(
+            short_host("http://geo.mirror.pkgbuild.com:8080/x"),
+            "geo.mirror.pkgbuild.com:8080"
+        );
+        assert_eq!(
+            attempt_done_ok_detail(200, 0, 1024 * 1024),
+            "200 OK · 1.0 MiB"
+        );
+        assert_eq!(
+            attempt_done_ok_detail(206, 1024 * 1024, 1024 * 1024),
+            "206 resumed · 1.0 MiB/s"
+        );
+        assert_eq!(attempt_done_ok_detail(0, 0, 0), "partial reused · 0.0 MiB");
+        let sig_err = sanitize_sig_detail(
+            "sig HTTP 404 for https://mirror.example/extra/os/x86_64/pkg-1.0-1-x86_64.pkg.tar.zst.sig",
+        );
+        assert_eq!(sig_err, "sig HTTP 404 for mirror.example");
+        assert!(!sig_err.contains("extra/os"));
+        assert_eq!(
+            sanitize_sig_detail(
+                "invalid sig size 0 from https://mirror.example/extra/os/x86_64/pkg-1.0-1-x86_64.pkg.tar.zst.sig"
+            ),
+            "invalid sig size 0 from mirror.example"
+        );
+        assert_eq!(
+            sanitize_sig_detail("sig HTTP 404 for HTTPS://mirror.example/core/os/x86_64/a.sig"),
+            "sig HTTP 404 for mirror.example"
+        );
     }
 }
