@@ -410,6 +410,7 @@ fn cmd_mirrors(cancel: &Cancel, args: &[String]) -> Result<(), String> {
     opts.concurrency = flag_int(&values, "j", 30);
     opts.probe_timeout_ns = checked_secs_to_ns("timeout", flag_int(&values, "timeout", 4))?;
     opts.top = flag_int(&values, "top", 15);
+    mirrors::validate_options(&mut opts)?;
     let current_only = flag_bool(&values, "current-only", false);
     let output = flag_str(&values, "output", "");
     let apply = flag_bool(&values, "apply", false);
@@ -537,6 +538,18 @@ fn cmd_update(cancel: &Cancel, args: &[String]) -> Result<(), String> {
         plain: flag_bool(&values, "plain", false),
         metrics_json: flag_str(&values, "metrics-json", ""),
     };
+    if opts.concurrency < 1 {
+        return Err("--j must be >= 1".to_string());
+    }
+    if opts.aur_jobs < 1 {
+        return Err("--aur-jobs must be >= 1".to_string());
+    }
+    if opts.max_mirrors < 1 {
+        return Err("--mirrors must be >= 1".to_string());
+    }
+    if opts.pacman_only && opts.aur_only {
+        return Err("--pacman-only and --aur-only are mutually exclusive".to_string());
+    }
     update::run(cancel, opts)
 }
 
@@ -924,7 +937,10 @@ fn cmd_tune(args: &[String]) -> Result<(), String> {
     };
     let mut opts = tune::default_options(num_cpus());
     opts.parallel_downloads = flag_int(&values, "parallel", 10);
-    opts.countries = flag_str(&values, "countries", "");
+    if let Some(countries) = values.get("countries") {
+        opts.countries = countries.clone();
+        opts.countries_set = true;
+    }
     opts.with_tmpfs = flag_bool(&values, "with-tmpfs", false);
     opts.keep_debug = flag_bool(&values, "keep-debug", false);
     opts.disable_lto = flag_bool(&values, "disable-lto", false);

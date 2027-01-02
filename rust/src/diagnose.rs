@@ -604,6 +604,16 @@ fn host_from_url(raw: &str) -> String {
     }
 }
 
+fn severity_rank(sev: &str) -> u8 {
+    match sev {
+        "CRITICAL" => 0,
+        "WARN" => 1,
+        "INFO" => 2,
+        "OK" => 3,
+        _ => 4,
+    }
+}
+
 fn analyze(rep: &Report) -> Vec<Finding> {
     let mut out: Vec<Finding> = Vec::new();
     let mut add = |severity: &str, area: &str, title: String, detail: String, fix: String| {
@@ -913,6 +923,7 @@ fn analyze(rep: &Report) -> Vec<Finding> {
         );
     }
     let _ = &mut add;
+    out.sort_by_key(|f| severity_rank(&f.severity));
     out
 }
 
@@ -997,7 +1008,9 @@ pub fn format_report(rep: &Report) -> String {
         }
     }
     b.push_str("\n--- Findings & Fixes ---\n");
-    for f in &rep.findings {
+    let mut sorted_findings: Vec<&Finding> = rep.findings.iter().collect();
+    sorted_findings.sort_by_key(|f| severity_rank(&f.severity));
+    for f in sorted_findings {
         b.push_str(&format!(
             "[{:<8}] {:<11} {}\n",
             f.severity,
@@ -1086,6 +1099,34 @@ mod tests {
     }
 
     #[test]
+    fn format_report_sorts_unsorted_findings_by_severity() {
+        let mk = |severity: &str| Finding {
+            severity: severity.to_string(),
+            area: "Test".to_string(),
+            title: format!("{} finding", severity),
+            ..Default::default()
+        };
+        let rep = Report {
+            findings: vec![mk("OK"), mk("INFO"), mk("WARN"), mk("CRITICAL")],
+            ..Default::default()
+        };
+        let text = format_report(&rep);
+        let crit = text.find("CRITICAL finding").unwrap();
+        let warn = text.find("WARN finding").unwrap();
+        let info = text.find("INFO finding").unwrap();
+        let ok = text.find("OK finding").unwrap();
+        assert!(
+            crit < warn && warn < info && info < ok,
+            "crit={} warn={} info={} ok={}\n{}",
+            crit,
+            warn,
+            info,
+            ok,
+            text
+        );
+    }
+
+    #[test]
     fn analyze_flags_key_risks() {
         let rep = Report {
             cpus: 8,
@@ -1135,6 +1176,32 @@ mod tests {
         assert!(findings
             .iter()
             .any(|f| f.area == "Mirrors" && f.title.contains("1/2 mirrors use plain HTTP")));
+        assert!(
+            findings
+                .windows(2)
+                .all(|w| severity_rank(&w[0].severity) <= severity_rank(&w[1].severity)),
+            "findings not severity-ranked: {:?}",
+            findings.iter().map(|f| &f.severity).collect::<Vec<_>>()
+        );
+        let crit = findings
+            .iter()
+            .position(|f| f.severity == "CRITICAL")
+            .expect("CRITICAL finding present");
+        let warn = findings
+            .iter()
+            .position(|f| f.severity == "WARN")
+            .expect("WARN finding present");
+        let info = findings
+            .iter()
+            .position(|f| f.severity == "INFO")
+            .expect("INFO finding present");
+        assert!(
+            crit < warn && warn < info,
+            "crit={} warn={} info={}",
+            crit,
+            warn,
+            info
+        );
         assert!(findings
             .iter()
             .any(|f| f.area == "Reflector" && f.severity == "WARN"));

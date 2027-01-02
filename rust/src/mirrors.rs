@@ -109,6 +109,22 @@ pub struct Options {
     pub status_endpoint: String,
 }
 
+pub fn validate_options(opts: &mut Options) -> Result<(), String> {
+    let raw = opts.protocol.clone();
+    let normalized = raw.trim().to_ascii_lowercase();
+    if !matches!(normalized.as_str(), "https" | "http" | "any") {
+        return Err(format!(
+            "invalid --protocol {:?}: expected https, http, or any",
+            raw
+        ));
+    }
+    opts.protocol = normalized;
+    if opts.top < 1 {
+        return Err("--top must be >= 1".to_string());
+    }
+    Ok(())
+}
+
 pub fn default_options() -> Options {
     Options {
         countries: Vec::new(),
@@ -1038,6 +1054,35 @@ mod tests {
         assert!(!rendered.contains("bad.example"));
         assert!(!rendered.contains("javascript"));
         assert!(rendered.contains("# 1.23 MiB/s | TTFB 999ms\n"));
+    }
+
+    #[test]
+    fn protocol_and_top_validation() {
+        let mut opts = default_options();
+        opts.protocol = "HTTPS".to_string();
+        opts.top = 1;
+        validate_options(&mut opts).unwrap();
+        assert_eq!(opts.protocol, "https");
+
+        opts.protocol = "Http".to_string();
+        validate_options(&mut opts).unwrap();
+        assert_eq!(opts.protocol, "http");
+
+        opts.protocol = "any".to_string();
+        validate_options(&mut opts).unwrap();
+
+        opts.protocol = "ftp".to_string();
+        assert_eq!(
+            validate_options(&mut opts).unwrap_err(),
+            "invalid --protocol \"ftp\": expected https, http, or any"
+        );
+
+        opts.protocol = "https".to_string();
+        opts.top = 0;
+        assert_eq!(
+            validate_options(&mut opts).unwrap_err(),
+            "--top must be >= 1"
+        );
     }
 
     #[test]

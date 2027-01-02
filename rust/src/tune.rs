@@ -18,6 +18,7 @@ pub struct Options {
     pub parallel_downloads: i64,
     pub cpus: usize,
     pub countries: String,
+    pub countries_set: bool,
     pub with_tmpfs: bool,
     pub keep_debug: bool,
     pub disable_lto: bool,
@@ -33,6 +34,7 @@ pub fn default_options(cpus: usize) -> Options {
         parallel_downloads: 10,
         cpus,
         countries: String::new(),
+        countries_set: false,
         with_tmpfs: false,
         keep_debug: false,
         disable_lto: false,
@@ -63,9 +65,7 @@ pub fn build_plan(opts: &Options) -> Result<Vec<Change>, String> {
             MIN_PARALLEL_DOWNLOADS, MAX_PARALLEL_DOWNLOADS, opts.parallel_downloads
         ));
     }
-    if opts.countries.contains(['\r', '\n', '\0']) {
-        return Err("--countries cannot contain newlines or control characters".to_string());
-    }
+    validate_countries(&opts.countries, opts.countries_set)?;
 
     let mut changes = Vec::new();
 
@@ -120,6 +120,54 @@ pub fn build_plan(opts: &Options) -> Result<Vec<Change>, String> {
     }
 
     Ok(changes)
+}
+
+fn validate_countries(countries: &str, countries_set: bool) -> Result<(), String> {
+    if countries
+        .chars()
+        .any(|c| c == '\r' || c == '\n' || c == '\0' || c.is_control())
+    {
+        return Err("--countries cannot contain newlines or control characters".to_string());
+    }
+    if countries.trim().is_empty() {
+        if countries_set || !countries.is_empty() {
+            return Err("--countries must not be empty".to_string());
+        }
+        return Ok(());
+    }
+    for raw in countries.split(',') {
+        let token = raw.trim();
+        if token.is_empty() {
+            return Err("--countries contains an empty country entry".to_string());
+        }
+        if token.starts_with('-') {
+            return Err(format!(
+                "invalid --countries token {:?}: must not start with '-'",
+                token
+            ));
+        }
+        if token.split_whitespace().any(|word| word.starts_with('-')) {
+            return Err(format!(
+                "invalid --countries token {:?}: must not contain a flag-like word starting with '-'",
+                token
+            ));
+        }
+        if token.contains("--") {
+            return Err(format!(
+                "invalid --countries token {:?}: flag injection not allowed",
+                token
+            ));
+        }
+        for c in token.chars() {
+            if !(c.is_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-' | '\'')) {
+                return Err(format!(
+                    "invalid --countries token {:?}: contains disallowed character {:?}",
+                    token, c
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn make_change(path: &str, old_body: &str, new_body: &str, summary: Vec<String>) -> Change {
@@ -843,7 +891,7 @@ pub fn patch_reflector_conf(content: &str, countries: &str) -> (String, Vec<Stri
 }
 
 fn format_reflector_line(flag: &str, val: &str, quote_if_space: bool) -> String {
-    if quote_if_space && val.contains([' ', '\t']) {
+    if quote_if_space && val.contains([' ', '\t', '\'']) {
         let escaped = val.replace('\'', "'\\''");
         format!("{} '{}'", flag, escaped)
     } else {
@@ -1147,6 +1195,52 @@ mod tests {
     }
 
     #[test]
+    fn countries_validation_rejects_injection_and_accepts_real_names() {
+        for ok in [
+            "US",
+            "United States",
+            "India,Singapore,Japan",
+            "Côte d'Ivoire",
+            "O'Brien",
+        ] {
+            assert_eq!(validate_countries(ok, true), Ok(()), "should accept {}", ok);
+        }
+        assert_eq!(validate_countries("", false), Ok(()));
+        for bad in [
+            "",
+            ",",
+            "-US",
+            "US;id",
+            "US --protocol http",
+            "US -p http",
+            "US`id",
+        ] {
+            assert!(
+                validate_countries(bad, true).is_err(),
+                "should reject {:?}",
+                bad
+            );
+        }
+        assert!(
+            validate_countries("US;id", false).is_err(),
+            "programmatic non-empty countries must still be validated"
+        );
+        assert_eq!(
+            validate_countries("India\nGermany", true),
+            Err("--countries cannot contain newlines or control characters".to_string())
+        );
+    }
+
+    #[test]
+    fn build_plan_validates_countries_without_explicit_flag_set() {
+        let mut opts = default_options(4);
+        opts.countries = "US;id".to_string();
+        opts.countries_set = false;
+        let err = build_plan(&opts).unwrap_err();
+        assert!(err.contains("--countries"), "err={}", err);
+    }
+
+    #[test]
     fn reflector_apostrophe_escaping_and_short_flag_canonicalization() {
         let raw = "-c 'Old,Land' -l 5 -p http --save /old --sort age\n";
         let (patched, summary) = patch_reflector_conf(raw, "O'Brien Land,US");
@@ -1155,6 +1249,16 @@ mod tests {
             "--country 'O'\\''Brien Land,US' --latest 30 --protocol https --save /etc/pacman.d/mirrorlist --sort rate\n--number 15\n"
         );
         assert!(summary.iter().any(|s| s.contains("O'Brien Land,US")));
+        assert_eq!(
+            format_reflector_line("--country", "O'Brien", true),
+            "--country 'O'\\''Brien'"
+        );
+        let (patched, _) = patch_reflector_conf("--sort age\n", "O'Brien");
+        assert!(
+            patched.contains("--country 'O'\\''Brien'"),
+            "patched={}",
+            patched
+        );
     }
 
     #[test]
