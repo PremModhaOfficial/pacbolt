@@ -4,6 +4,7 @@ mod completions;
 mod config;
 mod diagnose;
 mod downloader;
+mod gfx;
 mod metrics;
 mod mirrors;
 mod net;
@@ -512,6 +513,19 @@ fn cmd_mirrors(cancel: &Cancel, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn resolve_renderer(cli: Option<&str>) -> Result<gfx::RendererMode, String> {
+    if let Some(raw) = cli {
+        return gfx::RendererMode::parse(raw).ok_or_else(|| {
+            format!(
+                "invalid --renderer value: {} (expected auto|kitty|braille)",
+                raw
+            )
+        });
+    }
+    let env = std::env::var("PACBOLT_RENDERER").ok();
+    Ok(gfx::parse_renderer_mode(None, env.as_deref()))
+}
+
 fn cmd_update(cancel: &Cancel, args: &[String]) -> Result<(), String> {
     let values = match parse_flags("update", args, UPDATE_FLAGS) {
         Ok(v) => v,
@@ -520,6 +534,7 @@ fn cmd_update(cancel: &Cancel, args: &[String]) -> Result<(), String> {
     };
     let stall_sec = flag_int(&values, "stall-timeout", 8);
     let _ = checked_secs_to_ns("stall-timeout", stall_sec)?;
+    let renderer = resolve_renderer(values.get("renderer").map(String::as_str))?;
     let opts = update::Options {
         sync: !flag_bool(&values, "no-sync", false),
         dry_run: flag_bool(&values, "dry-run", false),
@@ -536,6 +551,7 @@ fn cmd_update(cancel: &Cancel, args: &[String]) -> Result<(), String> {
         cache_dir: flag_str(&values, "cache", ""),
         stall_sec,
         plain: flag_bool(&values, "plain", false),
+        renderer,
         metrics_json: flag_str(&values, "metrics-json", ""),
     };
     if opts.concurrency < 1 {
@@ -559,6 +575,7 @@ fn cmd_aur(cancel: &Cancel, args: &[String]) -> Result<(), String> {
         Err(FlagError::Help) => return Err("__help__".to_string()),
         Err(FlagError::Message(m)) => return Err(m),
     };
+    let renderer = resolve_renderer(values.get("renderer").map(String::as_str))?;
 
     if flag_bool(&values, "bin-alts", false) {
         let foreign = aur::list_foreign(cancel)?;
@@ -587,7 +604,8 @@ fn cmd_aur(cancel: &Cancel, args: &[String]) -> Result<(), String> {
     let plain = flag_bool(&values, "plain", false);
     let metrics_json = flag_str(&values, "metrics-json", "");
     let interactive_tui = tui::should_enable_tui(plain, dry_run);
-    let ui = tui::UpdateUi::start_titled(cancel, interactive_tui, "pacbolt aur");
+    let ui =
+        tui::UpdateUi::start_titled_with_renderer(cancel, interactive_tui, "pacbolt aur", renderer);
 
     let log_file = config::parse_pacman_conf("/etc/pacman.conf")
         .map(|c| c.log_file)

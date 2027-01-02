@@ -18,6 +18,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Widget, Wrap};
 use ratatui::{Frame, Terminal};
 
+use crate::gfx::{
+    self, GfxPhaseKind, PhaseSegment, RendererMode, Rgb, TerminalCaps, WaterfallCanvasSpec,
+    WaterfallSpanSpec,
+};
 use crate::metrics::{current_rss_kib, system_load_1m, AurPkgMetric, SpanRecord};
 use crate::util::{num_cpus, Cancel};
 
@@ -287,6 +291,9 @@ pub struct UiState {
     pub tick: u64,
     pub finished_ms: Option<u64>,
     pub finish_outcome: Option<FinishOutcome>,
+    pub caps: TerminalCaps,
+    pub prefer_kitty: bool,
+    pub kitty_active: bool,
 }
 
 impl UiState {
@@ -332,6 +339,9 @@ impl UiState {
             tick: 0,
             finished_ms: None,
             finish_outcome: None,
+            caps: TerminalCaps::default(),
+            prefer_kitty: false,
+            kitty_active: false,
         }
     }
 
@@ -513,7 +523,34 @@ impl UiState {
 }
 
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static KITTY_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK_ONCE: std::sync::Once = std::sync::Once::new();
+
+const KITTY_TELEMETRY_IDS: [u32; 2] = [0x101001, 0x101002];
+const KITTY_WATERFALL_IDS: [u32; 2] = [0x101011, 0x101012];
+const KITTY_ALL_IMAGE_IDS: [u32; 4] = [0x101001, 0x101002, 0x101011, 0x101012];
+
+fn env_in_tmux() -> bool {
+    std::env::var_os("TMUX").is_some_and(|v| !v.is_empty())
+}
+
+fn write_stdout_raw(bytes: &str) {
+    let mut out = io::stdout();
+    let _ = out.write_all(bytes.as_bytes());
+    let _ = out.flush();
+}
+
+fn kitty_cleanup_sequence() -> String {
+    gfx::encode_kitty_delete_all_ids(&KITTY_ALL_IMAGE_IDS, env_in_tmux())
+}
+
+fn live_frame_wrappers(sync_output: bool, raw: &str) -> (String, &'static str) {
+    if sync_output {
+        (format!("{}{}", gfx::SYNC_START, raw), gfx::SYNC_END)
+    } else {
+        (raw.to_string(), "")
+    }
+}
 
 fn install_panic_restore_hook() {
     PANIC_HOOK_ONCE.call_once(|| {
@@ -522,6 +559,12 @@ fn install_panic_restore_hook() {
             // panic="abort" in release still runs the hook even though Drop does not.
             if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
                 let mut out = io::stdout();
+                if KITTY_ACTIVE.swap(false, Ordering::SeqCst) {
+                    let cleanup = kitty_cleanup_sequence();
+                    let _ = out.write_all(cleanup.as_bytes());
+                }
+                // Never leave the terminal stuck in DEC 2026 synchronized update mode.
+                let _ = out.write_all(gfx::SYNC_END.as_bytes());
                 let _ = out.write_all(b"\x1b[?25h\x1b[?1049l");
                 let _ = out.flush();
                 let _ = disable_raw_mode();
@@ -537,6 +580,7 @@ fn enter_terminal() -> io::Result<RatatuiTerm> {
     install_panic_restore_hook();
     enable_raw_mode()?;
     TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
+    KITTY_ACTIVE.store(false, Ordering::SeqCst);
     let mut stdout = io::stdout();
     if let Err(e) = stdout.execute(EnterAlternateScreen) {
         let _ = disable_raw_mode();
@@ -567,6 +611,12 @@ fn enter_terminal() -> io::Result<RatatuiTerm> {
 }
 
 fn leave_terminal(term: &mut RatatuiTerm) {
+    if KITTY_ACTIVE.swap(false, Ordering::SeqCst) {
+        let cleanup = kitty_cleanup_sequence();
+        if !cleanup.is_empty() {
+            let _ = io::stdout().write_all(cleanup.as_bytes());
+        }
+    }
     let _ = term.show_cursor();
     let _ = term.backend_mut().execute(LeaveAlternateScreen);
     let _ = disable_raw_mode();
@@ -580,27 +630,91 @@ trait TerminalBackend: Send {
     fn restore(&mut self);
 }
 
-struct RatatuiBackend(RatatuiTerm);
+struct RatatuiBackend {
+    term: RatatuiTerm,
+    transmitted_ids: Vec<u32>,
+}
 
 impl TerminalBackend for RatatuiBackend {
     fn draw_state(&mut self, snapshot: &UiState) {
-        let _ = self.0.draw(|f| draw_ui(f, snapshot));
+        let area = match self.term.size() {
+            Ok(size) => Rect::new(0, 0, size.width, size.height),
+            Err(_) => Rect::new(0, 0, 0, 0),
+        };
+        let plan = compute_render_plan(area, snapshot);
+        let mut raw = String::new();
+        let mut new_ids: Vec<u32> = Vec::new();
+        // Delete old ids first (including a reused id), then transmit the new
+        // ping-pong frame; all inside the same DEC 2026 sync frame.
+        for old in &self.transmitted_ids {
+            raw.push_str(&gfx::encode_kitty_delete(*old, snapshot.caps.in_tmux));
+        }
+        if snapshot.kitty_active {
+            for target in plan.targets() {
+                new_ids.push(target.image_id);
+                raw.push_str(&gfx::encode_kitty_transmit(
+                    target.image_id,
+                    target.rect.width,
+                    target.rect.height,
+                    &target.canvas,
+                    snapshot.caps.in_tmux,
+                ));
+            }
+        }
+        self.transmitted_ids = new_ids;
+        KITTY_ACTIVE.store(!self.transmitted_ids.is_empty(), Ordering::SeqCst);
+
+        let (pre, post) = live_frame_wrappers(snapshot.caps.sync_output, &raw);
+        if !pre.is_empty() {
+            write_stdout_raw(&pre);
+        }
+        let _ = self.term.draw(|f| draw_ui_with_plan(f, snapshot, &plan));
+        if !post.is_empty() {
+            write_stdout_raw(post);
+        }
     }
 
     fn restore(&mut self) {
-        leave_terminal(&mut self.0);
+        self.transmitted_ids.clear();
+        leave_terminal(&mut self.term);
     }
 }
 
 trait TerminalFactory: Send + Sync {
     fn enter(&self) -> io::Result<Box<dyn TerminalBackend>>;
+    fn probe_caps(&self) -> TerminalCaps {
+        TerminalCaps::default()
+    }
 }
 
-struct RealTerminalFactory;
+struct RealTerminalFactory {
+    mode: RendererMode,
+    caps: std::sync::OnceLock<TerminalCaps>,
+}
+
+impl RealTerminalFactory {
+    fn new(mode: RendererMode) -> Self {
+        Self {
+            mode,
+            caps: std::sync::OnceLock::new(),
+        }
+    }
+}
 
 impl TerminalFactory for RealTerminalFactory {
     fn enter(&self) -> io::Result<Box<dyn TerminalBackend>> {
-        enter_terminal().map(|t| Box::new(RatatuiBackend(t)) as Box<dyn TerminalBackend>)
+        enter_terminal().map(|t| {
+            Box::new(RatatuiBackend {
+                term: t,
+                transmitted_ids: Vec::new(),
+            }) as Box<dyn TerminalBackend>
+        })
+    }
+
+    fn probe_caps(&self) -> TerminalCaps {
+        *self
+            .caps
+            .get_or_init(|| gfx::probe_terminal_caps(self.mode))
     }
 }
 
@@ -743,6 +857,16 @@ fn handle_key_event(s: &mut UiState, code: KeyCode, modifiers: KeyModifiers) -> 
             }
             KeyAction::None
         }
+        KeyCode::Char('g') => {
+            if s.caps.kitty_placeholders {
+                s.prefer_kitty = !s.prefer_kitty;
+                s.kitty_active = s.prefer_kitty;
+            } else {
+                s.prefer_kitty = false;
+                s.kitty_active = false;
+            }
+            KeyAction::Redraw
+        }
         KeyCode::Tab => {
             s.show_done = !s.show_done;
             s.clamp_selected();
@@ -763,17 +887,54 @@ pub struct UpdateUi {
 }
 
 impl UpdateUi {
+    #[allow(dead_code)]
     pub fn start_titled(cancel: &Cancel, interactive: bool, title: &str) -> Arc<Self> {
-        Self::start_with_factory(cancel, interactive, title, Arc::new(RealTerminalFactory))
+        Self::start_titled_with_renderer(cancel, interactive, title, RendererMode::Auto)
     }
 
+    pub fn start_titled_with_renderer(
+        cancel: &Cancel,
+        interactive: bool,
+        title: &str,
+        renderer: RendererMode,
+    ) -> Arc<Self> {
+        let factory: Arc<dyn TerminalFactory> = Arc::new(RealTerminalFactory::new(renderer));
+        Self::start_with_factory_and_mode(cancel, interactive, title, factory, renderer)
+    }
+
+    #[allow(dead_code)]
     fn start_with_factory(
         cancel: &Cancel,
         interactive: bool,
         title: &str,
         factory: Arc<dyn TerminalFactory>,
     ) -> Arc<Self> {
+        Self::start_with_factory_and_mode(cancel, interactive, title, factory, RendererMode::Auto)
+    }
+
+    fn start_with_factory_and_mode(
+        cancel: &Cancel,
+        interactive: bool,
+        title: &str,
+        factory: Arc<dyn TerminalFactory>,
+        renderer: RendererMode,
+    ) -> Arc<Self> {
+        let caps = if interactive {
+            factory.probe_caps()
+        } else {
+            TerminalCaps::default()
+        };
         let state = Arc::new(Mutex::new(UiState::new(title)));
+        {
+            let mut s = state.lock().unwrap();
+            s.caps = caps;
+            s.prefer_kitty = match renderer {
+                RendererMode::Braille => false,
+                RendererMode::Kitty => true,
+                RendererMode::Auto => caps.kitty_placeholders,
+            };
+            s.kitty_active = s.prefer_kitty && caps.kitty_placeholders;
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let (active, term_opt) = if interactive {
             match factory.enter() {
@@ -3002,7 +3163,6 @@ fn format_mirror_health_line(prefix: &str, m: &LiveMirror, right_m_inner: usize)
     budget_line(Line::from(spans), right_m_inner)
 }
 
-/// Ratatui cell-accurate observability dashboard renderer.
 fn tree_ancestor_cont(s: &UiState, idx: usize, last_sib: &HashMap<usize, bool>) -> (String, bool) {
     let n = &s.nodes[idx];
     let depth = s.node_depth(&n.id);
@@ -3031,11 +3191,8 @@ fn tree_ancestor_cont(s: &UiState, idx: usize, last_sib: &HashMap<usize, bool>) 
     (cont, this_last)
 }
 
-pub fn draw_ui(f: &mut Frame, s: &UiState) {
-    let area = f.area();
-    let now_ms = s.now_ms().max(1);
-    let total_span_ms = s
-        .nodes
+fn compute_total_span_ms(s: &UiState, now_ms: u64) -> u64 {
+    s.nodes
         .iter()
         .filter_map(|n| match n.status {
             NodeStatus::Running => Some(now_ms),
@@ -3044,8 +3201,20 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
         })
         .max()
         .unwrap_or(now_ms)
-        .max(1000);
+        .max(1000)
+}
 
+struct UiLayout {
+    header_area: Rect,
+    results_area: Option<Rect>,
+    metrics_area: Option<Rect>,
+    main_area: Rect,
+    log_area: Option<Rect>,
+    footer_area: Rect,
+    results_lines: Vec<Line<'static>>,
+}
+
+fn compute_ui_layout(area: Rect, s: &UiState) -> UiLayout {
     let metrics_height: u16 = if area.height >= 26 { 5 } else { 4 };
     let completed_outcome = s.finish_outcome.as_ref();
     let inner_w_full = area.width.saturating_sub(2) as usize;
@@ -3130,6 +3299,406 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
         None
     };
     let footer_area = vertical[slot];
+
+    UiLayout {
+        header_area,
+        results_area,
+        metrics_area,
+        main_area,
+        log_area,
+        footer_area,
+        results_lines,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RightLineKind {
+    Ruler,
+    Strip,
+    Span(usize),
+    Blank,
+}
+
+struct KitCanvasPlan {
+    rect: Rect,
+    image_id: u32,
+    canvas: gfx::RgbaCanvas,
+    active_rows: Vec<u16>,
+}
+
+struct RenderPlan {
+    layout: UiLayout,
+    telemetry: Option<KitCanvasPlan>,
+    waterfall: Option<KitCanvasPlan>,
+}
+
+impl RenderPlan {
+    fn targets(&self) -> Vec<&KitCanvasPlan> {
+        let mut out = Vec::new();
+        if let Some(t) = self.telemetry.as_ref() {
+            out.push(t);
+        }
+        if let Some(w) = self.waterfall.as_ref() {
+            out.push(w);
+        }
+        out
+    }
+}
+
+fn accent_to_rgb(accent: Accent) -> Rgb {
+    match accent.color() {
+        Color::Rgb(r, g, b) => Rgb::new(r, g, b),
+        Color::Cyan => Rgb::new(86, 208, 208),
+        Color::Green => Rgb::new(96, 210, 128),
+        Color::Yellow => Rgb::new(235, 225, 110),
+        Color::Magenta => Rgb::new(205, 125, 235),
+        Color::Red => Rgb::new(235, 120, 120),
+        Color::Indexed(215) => Rgb::new(230, 175, 80),
+        Color::Indexed(221) => Rgb::new(235, 215, 95),
+        Color::Indexed(177) => Rgb::new(205, 125, 235),
+        Color::Indexed(203) => Rgb::new(235, 120, 120),
+        _ => Rgb::new(190, 190, 190),
+    }
+}
+
+fn gfx_phase_kind(kind: PhaseKind) -> GfxPhaseKind {
+    match kind {
+        PhaseKind::VerifySource => GfxPhaseKind::VerifySource,
+        PhaseKind::Build => GfxPhaseKind::Build,
+        PhaseKind::Package => GfxPhaseKind::Package,
+        _ => GfxPhaseKind::Other,
+    }
+}
+
+fn compute_render_plan(area: Rect, s: &UiState) -> RenderPlan {
+    let layout = compute_ui_layout(area, s);
+    let mut plan = RenderPlan {
+        layout,
+        telemetry: None,
+        waterfall: None,
+    };
+    if !s.kitty_active {
+        return plan;
+    }
+    let now_ms = s.now_ms().max(1);
+    let total_span_ms = compute_total_span_ms(s, now_ms);
+    let cs = s.caps.cell_size;
+    let palette = &s.caps.palette;
+    let parity = (s.tick & 1) as usize;
+
+    if let Some(ma) = plan.layout.metrics_area {
+        let m_split = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
+            .split(ma);
+        let has_braille = !s.speed_history.is_empty() && s.speed_history.iter().any(|&v| v > 0);
+        if has_braille {
+            let inner = Block::default().borders(Borders::ALL).inner(m_split[0]);
+            let axis_w = if inner.width as usize >= BRAILLE_AXIS_MIN_INNER_W {
+                BRAILLE_AXIS_WIDTH as u16
+            } else {
+                0
+            };
+            if inner.width > axis_w && inner.height > 0 {
+                let rect = Rect::new(
+                    inner.x + axis_w,
+                    inner.y,
+                    inner.width - axis_w,
+                    inner.height,
+                );
+                let grid_ok = rect.width as usize <= gfx::MAX_CANVAS_GRID_DIM
+                    && rect.height as usize <= gfx::MAX_CANVAS_GRID_DIM;
+                if grid_ok {
+                    let peak = s
+                        .speed_history
+                        .iter()
+                        .copied()
+                        .max()
+                        .unwrap_or(0)
+                        .max((s.peak_speed_mbs * SPEED_KIB_PER_MIB).round().max(0.0) as u64);
+                    let canvas = gfx::render_telemetry_canvas(
+                        rect.width as usize,
+                        rect.height as usize,
+                        cs,
+                        &s.speed_history,
+                        peak,
+                        palette,
+                    );
+                    if canvas.width > 0 && canvas.height > 0 {
+                        plan.telemetry = Some(KitCanvasPlan {
+                            rect,
+                            image_id: KITTY_TELEMETRY_IDS[parity],
+                            canvas,
+                            active_rows: (0..rect.height).collect(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    {
+        let ma = plan.layout.main_area;
+        let split = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
+            .split(ma);
+        let right = split[1];
+        let inner = Block::default().borders(Borders::ALL).inner(right);
+        let right_inner_w = right.width.saturating_sub(2) as usize;
+        let inner_h = right.height.saturating_sub(2) as usize;
+        let dur_w_col = fmt_dur_ms(total_span_ms).chars().count().max(7);
+        let tag_col = 8usize.min(right_inner_w.saturating_sub(3 + dur_w_col + 1));
+        let bar_w = right_inner_w.saturating_sub(tag_col + 3 + dur_w_col);
+        if bar_w > 0 && inner_h > 0 && inner.width > 0 {
+            let vis = s.visible_indices();
+            let parent_ids: Vec<String> = vis
+                .iter()
+                .filter_map(|&i| s.nodes[i].parent_id.clone())
+                .collect();
+            let (view_start_ms, view_end_ms, _) =
+                compute_waterfall_viewport(s, now_ms, total_span_ms);
+            let insights = compute_run_insights(s);
+            let mut right_kinds: Vec<RightLineKind> = Vec::with_capacity(inner_h + 2);
+            right_kinds.push(RightLineKind::Ruler);
+            right_kinds.push(RightLineKind::Strip);
+            let mut left_len = 2usize;
+            let mut selected_line_idx = 0usize;
+            for (pos, &idx) in vis.iter().enumerate() {
+                let n = &s.nodes[idx];
+                if pos == s.selected {
+                    selected_line_idx = left_len;
+                }
+                left_len += 1;
+                right_kinds.push(RightLineKind::Span(idx));
+                let has_detail = !n.detail.is_empty()
+                    && (pos == s.selected
+                        || n.status == NodeStatus::Running
+                        || n.status == NodeStatus::Warn
+                        || n.status == NodeStatus::Failed);
+                if has_detail {
+                    left_len += 1;
+                    right_kinds.push(RightLineKind::Blank);
+                }
+            }
+            let scroll_y: u16 = if inner_h > 0 && selected_line_idx + 2 >= inner_h {
+                (selected_line_idx + 2 - inner_h) as u16
+            } else {
+                0
+            };
+            let total_dots = bar_w * 2;
+            let mut counts = vec![0u32; total_dots];
+            // Match #25 build_concurrency_strip: count deepest leaves across
+            // all nodes (including collapsed descendants) and skip parent_ids.
+            let all_parent_ids: std::collections::HashSet<&str> = s
+                .nodes
+                .iter()
+                .filter_map(|n| n.parent_id.as_deref())
+                .collect();
+            for n in &s.nodes {
+                if n.status == NodeStatus::Queued || all_parent_ids.contains(n.id.as_str()) {
+                    continue;
+                }
+                let Some(st) = n.start_ms else { continue };
+                let en = n.end_ms.unwrap_or(now_ms).max(st);
+                if let Some((sd, ed)) =
+                    clipped_dot_range(st, en, view_start_ms, view_end_ms, total_dots)
+                {
+                    for count in &mut counts[sd..ed] {
+                        *count += 1;
+                    }
+                }
+            }
+            let throughput: Vec<(u64, u64)> = if !s.speed_timeline.is_empty() {
+                s.speed_timeline.clone()
+            } else if s.speed_history.iter().any(|&v| v > 0) {
+                let n = s.speed_history.len();
+                let span = view_end_ms.saturating_sub(view_start_ms);
+                s.speed_history
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| {
+                        let t =
+                            view_start_ms + ((span as u128 * i as u128) / n.max(1) as u128) as u64;
+                        (t, v)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut spec = WaterfallCanvasSpec {
+                view_start_ms,
+                view_end_ms,
+                now_ms,
+                heatmap_row: None,
+                concurrency: Vec::new(),
+                throughput,
+                spans: Vec::new(),
+            };
+            let mut active_rows: Vec<u16> = Vec::new();
+            for row_i in 0..inner_h {
+                let line_idx = scroll_y as usize + row_i;
+                let Some(kind) = right_kinds.get(line_idx).copied() else {
+                    continue;
+                };
+                match kind {
+                    RightLineKind::Ruler | RightLineKind::Blank => {}
+                    RightLineKind::Strip => {
+                        if spec.heatmap_row.is_none() {
+                            spec.heatmap_row = Some(row_i);
+                            spec.concurrency = counts.clone();
+                        }
+                        active_rows.push(row_i as u16);
+                    }
+                    RightLineKind::Span(idx) => {
+                        let n = &s.nodes[idx];
+                        if n.status == NodeStatus::Queued {
+                            continue;
+                        }
+                        let Some(st) = n.start_ms else { continue };
+                        let end = n.end_ms;
+                        let is_running = n.status == NodeStatus::Running;
+                        let is_fetch = n.id == "fetch";
+                        let parent = parent_ids.iter().any(|p| p == &n.id);
+                        let is_bottleneck = insights.bottleneck.as_ref().is_some_and(|b| {
+                            (b.tag == n.tag && b.label == n.label) || b.label == n.id
+                        });
+                        let mut distinct_kinds: Vec<PhaseKind> = Vec::new();
+                        for p in &n.phases {
+                            if !distinct_kinds.contains(&p.kind) {
+                                distinct_kinds.push(p.kind);
+                            }
+                        }
+                        let phases: Vec<PhaseSegment> =
+                            if !n.phases.is_empty() && distinct_kinds.len() >= 2 {
+                                n.phases
+                                    .iter()
+                                    .map(|p| PhaseSegment {
+                                        start_ms: p.start_ms,
+                                        end_ms: p
+                                            .end_ms
+                                            .unwrap_or(end.unwrap_or(now_ms))
+                                            .max(p.start_ms),
+                                        kind: gfx_phase_kind(p.kind),
+                                    })
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                        // Match #25 per-package waveforms: non-fetch, non-parent
+                        // nodes with a node-local speed timeline render their own
+                        // waveform instead of a flat pill.
+                        let waveform = if !is_fetch && !parent && !n.speed_timeline.is_empty() {
+                            n.speed_timeline.clone()
+                        } else {
+                            Vec::new()
+                        };
+                        spec.spans.push(WaterfallSpanSpec {
+                            row: row_i,
+                            start_ms: st,
+                            end_ms: end,
+                            accent: accent_to_rgb(n.accent),
+                            parent,
+                            bottleneck: is_bottleneck,
+                            running: is_running,
+                            is_fetch,
+                            waveform,
+                            phases,
+                        });
+                        active_rows.push(row_i as u16);
+                    }
+                }
+            }
+            if !active_rows.is_empty()
+                && bar_w <= gfx::MAX_CANVAS_GRID_DIM
+                && inner_h <= gfx::MAX_CANVAS_GRID_DIM
+            {
+                let rect = Rect::new(
+                    inner.x + (tag_col as u16 + 2),
+                    inner.y,
+                    bar_w as u16,
+                    inner_h as u16,
+                );
+                let canvas = gfx::render_waterfall_canvas(bar_w, inner_h, cs, &spec, palette);
+                if canvas.width > 0 && canvas.height > 0 {
+                    plan.waterfall = Some(KitCanvasPlan {
+                        rect,
+                        image_id: KITTY_WATERFALL_IDS[parity],
+                        canvas,
+                        active_rows,
+                    });
+                }
+            }
+        }
+    }
+    plan
+}
+
+fn renderer_indicator_spans(s: &UiState) -> Vec<Span<'static>> {
+    let (label, color) = if s.kitty_active {
+        ("Kitty", Color::Green)
+    } else {
+        ("Braille", Color::Yellow)
+    };
+    vec![
+        Span::styled(
+            "[g]",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" {} ", label),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ),
+    ]
+}
+
+fn overlay_kitty_placeholders(buf: &mut Buffer, target: &KitCanvasPlan) {
+    let fg = gfx::image_id_to_fg_color(target.image_id);
+    let max_y = buf.area.y.saturating_add(buf.area.height);
+    let max_x = buf.area.x.saturating_add(buf.area.width);
+    for &row in &target.active_rows {
+        if row >= target.rect.height {
+            continue;
+        }
+        let y = target.rect.y.saturating_add(row);
+        if y >= max_y {
+            continue;
+        }
+        for col in 0..target.rect.width {
+            let x = target.rect.x.saturating_add(col);
+            if x >= max_x {
+                break;
+            }
+            let cell = &mut buf[(x, y)];
+            cell.set_symbol(&gfx::placeholder_cell_string(row as usize, col as usize));
+            cell.modifier = Modifier::empty();
+            cell.set_style(Style::default().fg(fg).bg(Color::Reset));
+        }
+    }
+}
+
+/// Ratatui cell-accurate observability dashboard renderer.
+#[allow(dead_code)]
+pub fn draw_ui(f: &mut Frame, s: &UiState) {
+    let plan = compute_render_plan(f.area(), s);
+    draw_ui_with_plan(f, s, &plan);
+}
+
+fn draw_ui_with_plan(f: &mut Frame, s: &UiState, plan: &RenderPlan) {
+    let area = f.area();
+    let layout = &plan.layout;
+    let header_area = layout.header_area;
+    let results_area = layout.results_area;
+    let metrics_area = layout.metrics_area;
+    let main_area = layout.main_area;
+    let log_area = layout.log_area;
+    let footer_area = layout.footer_area;
+    let now_ms = s.now_ms().max(1);
+    let total_span_ms = compute_total_span_ms(s, now_ms);
+    let completed_outcome = s.finish_outcome.as_ref();
+    let inner_w_full = area.width.saturating_sub(2) as usize;
 
     // 1. Top Header Bar
     let inner_header_w = inner_w_full;
@@ -3348,7 +3917,10 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(outcome_color));
-        f.render_widget(Paragraph::new(results_lines).block(r_block), ra);
+        f.render_widget(
+            Paragraph::new(layout.results_lines.clone()).block(r_block),
+            ra,
+        );
     }
 
     // 2. Observability Telemetry Strip (Braille chart + Mirror/System/AUR Health)
@@ -3436,6 +4008,9 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
         if has_braille {
             let chart = BrailleChart::new(&s.speed_history).block(left_m_block);
             f.render_widget(chart, m_split[0]);
+            if let Some(target) = plan.telemetry.as_ref() {
+                overlay_kitty_placeholders(f.buffer_mut(), target);
+            }
         } else {
             let done_nodes = s
                 .nodes
@@ -3888,6 +4463,9 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
             .block(right_block),
         split[1],
     );
+    if let Some(target) = plan.waterfall.as_ref() {
+        overlay_kitty_placeholders(f.buffer_mut(), target);
+    }
 
     // 4. Optional Bottom Log Peek Drawer
     if let Some(la) = log_area {
@@ -3945,54 +4523,87 @@ pub fn draw_ui(f: &mut Frame, s: &UiState) {
         .fg(Color::Cyan)
         .add_modifier(Modifier::BOLD);
     let desc_style = Style::default().fg(Color::DarkGray);
-    let mut footer_spans: Vec<Span<'static>> = if let Some(outcome) = completed_outcome {
+    let indicator = renderer_indicator_spans(s);
+    let mk_group = |key: &'static str, label: &'static str| -> Vec<Span<'static>> {
+        vec![
+            Span::styled(key, key_style),
+            Span::styled(label, desc_style),
+        ]
+    };
+    let mut groups: Vec<(Vec<Span<'static>>, bool)> = Vec::new();
+    if let Some(outcome) = completed_outcome {
         let (_, exit_color) = outcome_badge_style(outcome.kind());
         let lead = if area.width >= 81 {
             " [Enter/q/Esc]"
         } else {
             "[Enter/q/Esc]"
         };
-        vec![
-            Span::styled(
-                lead,
-                Style::default().fg(exit_color).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" exit  ", Style::default().fg(Color::White)),
-            Span::styled("[j/k ↑↓]", key_style),
-            Span::styled(" nav ", desc_style),
-            Span::styled("[l]", key_style),
-            Span::styled(" log  ", desc_style),
-            Span::styled("[m]", key_style),
-            Span::styled(" telem  ", desc_style),
-            Span::styled("[←→␣]", key_style),
-            Span::styled(" fold ", desc_style),
-            Span::styled("[z]", key_style),
-            Span::styled(zoom_label, desc_style),
-        ]
+        groups.push((
+            vec![
+                Span::styled(
+                    lead,
+                    Style::default().fg(exit_color).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" exit  ", Style::default().fg(Color::White)),
+            ],
+            true,
+        ));
+        let full = area.width >= 115;
+        if full {
+            groups.push((mk_group("[j/k ↑↓]", " nav "), false));
+        } else {
+            groups.push((mk_group("[j/k]", " nav "), false));
+        }
+        groups.push((mk_group("[l]", " log  "), false));
+        groups.push((mk_group("[m]", " telem  "), false));
+        groups.push((mk_group("[←→␣]", " fold "), true));
+        groups.push((indicator, true));
+        groups.push((mk_group("[z]", zoom_label), true));
     } else {
-        vec![
-            Span::styled(" [j/k ↑↓]", key_style),
-            Span::styled(" sel ", desc_style),
-            Span::styled("[Enter/l]", key_style),
-            Span::styled(" log ", desc_style),
-            Span::styled("[m]", key_style),
-            Span::styled(" telem ", desc_style),
-            Span::styled("[←→␣]", key_style),
-            Span::styled(" fold ", desc_style),
-            Span::styled("[q/Ctrl-C]", key_style),
-            Span::styled(" cancel ", desc_style),
-            Span::styled("[z]", key_style),
-            Span::styled(zoom_label, desc_style),
-        ]
-    };
+        let full = area.width >= 115;
+        if full {
+            groups.push((mk_group(" [j/k ↑↓]", " sel "), false));
+            groups.push((mk_group("[Enter/l]", " log "), false));
+        } else {
+            groups.push((mk_group(" [j/k]", " sel "), false));
+            groups.push((mk_group("[l]", " log "), false));
+        }
+        groups.push((mk_group("[m]", " telem "), false));
+        groups.push((mk_group("[←→␣]", " fold "), true));
+        groups.push((indicator, true));
+        groups.push((mk_group("[q/Ctrl-C]", " cancel "), true));
+        groups.push((mk_group("[z]", zoom_label), true));
+    }
+    let group_w =
+        |g: &[Span<'static>]| -> usize { g.iter().map(|sp| disp_width(sp.content.as_ref())).sum() };
+    let mandatory_w: usize = groups
+        .iter()
+        .filter(|(_, mandatory)| *mandatory)
+        .map(|(spans, _)| group_w(spans))
+        .sum();
+    let mut optional_budget = width.saturating_sub(mandatory_w);
+    let mut footer_spans: Vec<Span<'static>> = Vec::new();
+    for (spans, mandatory) in groups {
+        if mandatory {
+            footer_spans.extend(spans);
+        } else {
+            let w = group_w(&spans);
+            if w <= optional_budget {
+                optional_budget -= w;
+                footer_spans.extend(spans);
+            }
+        }
+    }
+    let whisper = vec![
+        Span::styled("[Tab]", key_style),
+        Span::styled(" whisper  ", desc_style),
+    ];
     let used_w: usize = footer_spans
         .iter()
         .map(|sp| disp_width(sp.content.as_ref()))
         .sum();
-    let whisper_w = disp_width("[Tab]") + disp_width(" whisper  ");
-    if used_w + whisper_w <= width {
-        footer_spans.push(Span::styled("[Tab]", key_style));
-        footer_spans.push(Span::styled(" whisper  ", desc_style));
+    if used_w + group_w(&whisper) <= width {
+        footer_spans.extend(whisper);
     }
     let footer_line = budget_line(Line::from(footer_spans), width);
     let footer = Paragraph::new(footer_line);
@@ -7341,6 +7952,274 @@ mod tests {
             zfooter
         );
         assert!(zfooter.contains("[z] unzoom"), "footer {:?}", zfooter);
+    }
+
+    #[test]
+    fn running_footer_at_80_keeps_cancel_zoom_and_renderer_indicator() {
+        for kitty in [false, true] {
+            let mut s = waterfall_feature_state(false);
+            s.caps.kitty_placeholders = true;
+            s.prefer_kitty = kitty;
+            s.kitty_active = kitty;
+            let buf = render_buf(&s, 80, 30);
+            let footer = sanitize_display_text(&buf_row(&buf, buf.area.height - 1));
+            assert!(disp_width(&footer) <= 80, "footer {:?}", footer);
+            assert!(footer.contains("[q/Ctrl-C] cancel"), "footer {:?}", footer);
+            assert!(footer.contains("[z] zoom"), "footer {:?}", footer);
+            assert!(footer.contains("[g]"), "footer {:?}", footer);
+            assert!(
+                footer.contains(if kitty { "Kitty" } else { "Braille" }),
+                "footer {:?}",
+                footer
+            );
+        }
+    }
+
+    #[test]
+    fn kitty_active_emits_placeholder_cells_and_g_toggles_to_braille() {
+        let mut s = waterfall_feature_state(false);
+        s.caps.kitty_placeholders = true;
+        s.prefer_kitty = true;
+        s.kitty_active = true;
+        s.tick = 0;
+        let buf = render_buf(&s, 100, 30);
+        let ph = gfx::PLACEHOLDER;
+        let tele_img = gfx::image_id_to_fg_color(KITTY_TELEMETRY_IDS[0]);
+        let wf_img = gfx::image_id_to_fg_color(KITTY_WATERFALL_IDS[0]);
+        let mut total = 0usize;
+        let mut tele = 0usize;
+        let mut wf = 0usize;
+        let mut saw_tele_fg = false;
+        let mut saw_wf_fg = false;
+        let mut clean_modifier = true;
+        let rows: Vec<String> = (0..buf.area.height).map(|y| buf_row(&buf, y)).collect();
+        let main_row = rows
+            .iter()
+            .position(|r| r.contains("LIVE WATERFALL"))
+            .expect("LIVE WATERFALL title") as u16;
+        let tele_row = rows
+            .iter()
+            .position(|r| r.contains("TELEMETRY"))
+            .unwrap_or(3) as u16;
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let cell = &buf[(x, y)];
+                if cell.symbol().starts_with(ph) {
+                    total += 1;
+                    if y > tele_row && y < main_row {
+                        tele += 1;
+                    }
+                    if y >= main_row {
+                        wf += 1;
+                    }
+                    if cell.fg == tele_img {
+                        saw_tele_fg = true;
+                    }
+                    if cell.fg == wf_img {
+                        saw_wf_fg = true;
+                    }
+                    if cell.modifier != ratatui::style::Modifier::empty() {
+                        clean_modifier = false;
+                    }
+                }
+            }
+        }
+        assert!(total > 50, "placeholder cells: {}", total);
+        assert!(tele > 0, "telemetry placeholder cells: {}", tele);
+        assert!(wf > 0, "waterfall placeholder cells: {}", wf);
+        assert!(saw_tele_fg && saw_wf_fg, "image-id fg colors missing");
+        assert!(clean_modifier, "placeholder cells kept residual modifiers");
+        assert!(buf_text(&buf).contains(ph));
+
+        // [g] toggles live from Kitty placeholders to 2x4 Braille.
+        assert_eq!(
+            handle_key_event(&mut s, KeyCode::Char('g'), KeyModifiers::NONE),
+            KeyAction::Redraw
+        );
+        assert!(!s.prefer_kitty);
+        assert!(!s.kitty_active);
+        let braille_buf = render_buf(&s, 100, 30);
+        let braille_text = buf_text(&braille_buf);
+        assert!(!braille_text.contains(ph));
+        assert!(braille_text
+            .chars()
+            .any(|c| ('\u{2801}'..='\u{28FF}').contains(&c)));
+
+        // [g] toggles back on, and a non-Kitty terminal safely stays Braille.
+        assert_eq!(
+            handle_key_event(&mut s, KeyCode::Char('g'), KeyModifiers::NONE),
+            KeyAction::Redraw
+        );
+        assert!(s.prefer_kitty && s.kitty_active);
+        assert!(buf_text(&render_buf(&s, 100, 30)).contains(ph));
+
+        let mut no_caps = waterfall_feature_state(false);
+        no_caps.caps.kitty_placeholders = false;
+        no_caps.prefer_kitty = false;
+        no_caps.kitty_active = false;
+        assert_eq!(
+            handle_key_event(&mut no_caps, KeyCode::Char('g'), KeyModifiers::NONE),
+            KeyAction::Redraw
+        );
+        assert!(!no_caps.prefer_kitty);
+        assert!(!no_caps.kitty_active);
+    }
+
+    fn row_band_pixels(canvas: &gfx::RgbaCanvas, row: usize, cell_h: u16) -> Vec<u8> {
+        let y0 = row * cell_h as usize;
+        let y1 = ((row + 1) * cell_h as usize).min(canvas.height);
+        if y0 >= y1 || canvas.width == 0 {
+            return Vec::new();
+        }
+        canvas.pixels[y0 * canvas.width * 4..y1 * canvas.width * 4].to_vec()
+    }
+
+    fn enable_kitty(s: &mut UiState) {
+        s.caps.kitty_placeholders = true;
+        s.prefer_kitty = true;
+        s.kitty_active = true;
+        s.tick = 0;
+    }
+
+    #[test]
+    fn kitty_waterfall_flows_recursive_pkg_waveforms_and_parent_brackets() {
+        let area = Rect::new(0, 0, 100, 30);
+        let cell_h = UiState::new("t").caps.cell_size.height_px;
+
+        // Expanded [pkg] is a parent bracket: its own waveform is suppressed,
+        // just like #25 build_braille_canvas_row.
+        let mut expanded = recursive_fetch_tree_state(false);
+        enable_kitty(&mut expanded);
+        let plan_expanded = compute_render_plan(area, &expanded);
+        let wf_expanded = plan_expanded.waterfall.as_ref().expect("waterfall canvas");
+        assert!(wf_expanded.canvas.width > 0 && wf_expanded.canvas.height > 0);
+        let mut expanded_no_tl = recursive_fetch_tree_state(false);
+        enable_kitty(&mut expanded_no_tl);
+        expanded_no_tl
+            .nodes
+            .iter_mut()
+            .find(|n| n.id == "fetch:pkg:0")
+            .unwrap()
+            .speed_timeline
+            .clear();
+        let plan_no_tl = compute_render_plan(area, &expanded_no_tl);
+        assert_eq!(
+            wf_expanded.canvas.pixels,
+            plan_no_tl.waterfall.as_ref().unwrap().canvas.pixels,
+            "expanded [pkg] parent bracket must take precedence over pkg waveform"
+        );
+
+        // Removing pkg parent bracket changes the expanded pkg row band.
+        let mut nonparent = recursive_fetch_tree_state(false);
+        enable_kitty(&mut nonparent);
+        for n in &mut nonparent.nodes {
+            if n.parent_id.as_deref() == Some("fetch:pkg:0") {
+                n.parent_id = Some("fetch".to_string());
+            }
+        }
+        let plan_nonparent = compute_render_plan(area, &nonparent);
+        let band_expanded = row_band_pixels(&wf_expanded.canvas, 4, cell_h);
+        let band_nonparent = row_band_pixels(
+            &plan_nonparent.waterfall.as_ref().unwrap().canvas,
+            4,
+            cell_h,
+        );
+        assert_ne!(
+            band_expanded, band_nonparent,
+            "[pkg] parent bracket and per-pkg waveform must differ on row band"
+        );
+
+        // Once [pkg] is collapsed (no visible try/sig children), its own
+        // speed timeline renders as a per-package waveform in the Kitty canvas.
+        let mut collapsed = recursive_fetch_tree_state(false);
+        enable_kitty(&mut collapsed);
+        collapsed.collapsed.insert("fetch:pkg:0".to_string());
+        let plan_collapsed = compute_render_plan(area, &collapsed);
+        let mut collapsed_no_tl = recursive_fetch_tree_state(false);
+        enable_kitty(&mut collapsed_no_tl);
+        collapsed_no_tl.collapsed.insert("fetch:pkg:0".to_string());
+        collapsed_no_tl
+            .nodes
+            .iter_mut()
+            .find(|n| n.id == "fetch:pkg:0")
+            .unwrap()
+            .speed_timeline
+            .clear();
+        let plan_collapsed_no_tl = compute_render_plan(area, &collapsed_no_tl);
+        assert_ne!(
+            plan_collapsed.waterfall.as_ref().unwrap().canvas.pixels,
+            plan_collapsed_no_tl
+                .waterfall
+                .as_ref()
+                .unwrap()
+                .canvas
+                .pixels,
+            "collapsed [pkg] per-package waveform must flow into Kitty canvas"
+        );
+    }
+
+    #[test]
+    fn kitty_waterfall_uses_deepest_leaf_concurrency_when_collapsed() {
+        let area = Rect::new(0, 0, 100, 30);
+        let cell_h = UiState::new("t").caps.cell_size.height_px;
+        let mut full = recursive_fetch_tree_state(false);
+        enable_kitty(&mut full);
+        full.collapsed.insert("fetch".to_string());
+        let plan_full = compute_render_plan(area, &full);
+
+        let mut fewer = recursive_fetch_tree_state(false);
+        enable_kitty(&mut fewer);
+        fewer.collapsed.insert("fetch".to_string());
+        fewer
+            .nodes
+            .retain(|n| n.id != "fetch:try:0:2" && n.id != "fetch:try:1:1");
+        let plan_fewer = compute_render_plan(area, &fewer);
+
+        let band_full = row_band_pixels(&plan_full.waterfall.as_ref().unwrap().canvas, 1, cell_h);
+        let band_fewer = row_band_pixels(&plan_fewer.waterfall.as_ref().unwrap().canvas, 1, cell_h);
+        assert_ne!(
+            band_full, band_fewer,
+            "collapsed fetch heatmap must count deepest leaves across hidden descendants"
+        );
+    }
+
+    #[test]
+    fn braille_fallback_zero_regression_across_widths_when_kitty_pref_off() {
+        for &w in &[60u16, 80, 100, 145] {
+            let mut s = waterfall_feature_state(false);
+            s.caps.kitty_placeholders = true;
+            s.prefer_kitty = false;
+            s.kitty_active = false;
+            let buf = render_buf(&s, w, 30);
+            assert_rounded_borders_intact(&buf);
+            let text = buf_text(&buf);
+            assert!(!text.contains(gfx::PLACEHOLDER), "w={}", w);
+            assert!(
+                text.chars().any(|c| ('\u{2801}'..='\u{28FF}').contains(&c)),
+                "w={} missing Braille fallback",
+                w
+            );
+        }
+    }
+
+    #[test]
+    fn dec_2026_sync_framing_helper_wraps_live_flush() {
+        let body = "raw-kitty-and-cells";
+        let (pre, post) = live_frame_wrappers(true, body);
+        assert_eq!(pre, format!("{}{}", gfx::SYNC_START, body));
+        assert_eq!(post, gfx::SYNC_END);
+        assert!(pre.starts_with("\x1b[?2026h"));
+        assert!(post.ends_with("\x1b[?2026l"));
+        // sync_output=false emits no DEC 2026 markers.
+        let (pre_off, post_off) = live_frame_wrappers(false, body);
+        assert_eq!(pre_off, body);
+        assert!(post_off.is_empty());
+
+        let wrapped = gfx::wrap_sync_output(body);
+        assert_eq!(
+            wrapped,
+            format!("{}{}{}", gfx::SYNC_START, body, gfx::SYNC_END)
+        );
     }
 
     #[test]
