@@ -69,6 +69,48 @@ fn flag_errors_and_validation() {
         "error: --countries cannot contain newlines or control characters\n"
     );
 
+    let (rc, _, err) = run(&["tune", "--countries", ""]);
+    assert_eq!(rc, 1);
+    assert_eq!(err, "error: --countries must not be empty\n");
+
+    for bad in ["US;id", "US --protocol http", "US -p http", "-US", ","] {
+        let (rc, _, err) = run(&["tune", "--countries", bad]);
+        assert_eq!(rc, 1, "bad={:?} stderr={}", bad, err);
+        assert!(err.contains("--countries"), "bad={:?} stderr={}", bad, err);
+    }
+
+    for good in ["Côte d'Ivoire", "O'Brien"] {
+        let (_, _, err) = run(&["tune", "--countries", good]);
+        assert!(
+            !err.contains("--countries") && !err.contains("invalid --countries"),
+            "valid country {:?} must not be rejected: {}",
+            good,
+            err
+        );
+    }
+
+    for (args, want) in [
+        (&["update", "--j", "0"][..], "--j must be >= 1"),
+        (
+            &["update", "--aur-jobs", "0"][..],
+            "--aur-jobs must be >= 1",
+        ),
+        (&["update", "--mirrors", "0"][..], "--mirrors must be >= 1"),
+        (
+            &["update", "--pacman-only", "--aur-only"][..],
+            "--pacman-only and --aur-only are mutually exclusive",
+        ),
+        (
+            &["mirrors", "--protocol", "ftp"][..],
+            "invalid --protocol \"ftp\": expected https, http, or any",
+        ),
+        (&["mirrors", "--top", "0"][..], "--top must be >= 1"),
+    ] {
+        let (rc, out, err) = run(args);
+        assert_eq!(rc, 1, "args={:?} out={} err={}", args, out, err);
+        assert_eq!(err, format!("error: {}\n", want), "args={:?}", args);
+    }
+
     let (rc, _, err) = run(&["mirrors", "--bogus"]);
     assert_eq!(rc, 1);
     assert!(err.starts_with("flag provided but not defined: -bogus\nUsage of mirrors:\n"));
@@ -125,6 +167,24 @@ fn apply_validation_fails_before_auto_sudo() {
         .env("PATH", &dir)
         .env_remove("PACBOLT_ELEVATED")
         .env_remove("PACBOLT_NO_AUTO_SUDO")
+        .args(["tune", "--apply", "--countries", ""])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "error: --countries must not be empty\n"
+    );
+    assert!(
+        !called.exists(),
+        "sudo must not be invoked on empty --countries"
+    );
+
+    let out = Command::new(bin())
+        .env("PATH", &dir)
+        .env_remove("PACBOLT_ELEVATED")
+        .env_remove("PACBOLT_NO_AUTO_SUDO")
         .args(["mirrors", "--apply", "--timeout", "999999999999"])
         .output()
         .unwrap();
@@ -134,6 +194,42 @@ fn apply_validation_fails_before_auto_sudo() {
     assert!(
         !called.exists(),
         "sudo must not be invoked on timeout range error"
+    );
+
+    let out = Command::new(bin())
+        .env("PATH", &dir)
+        .env_remove("PACBOLT_ELEVATED")
+        .env_remove("PACBOLT_NO_AUTO_SUDO")
+        .args(["mirrors", "--apply", "--protocol", "ftp"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "error: invalid --protocol \"ftp\": expected https, http, or any\n"
+    );
+    assert!(
+        !called.exists(),
+        "sudo must not be invoked on invalid --protocol"
+    );
+
+    let out = Command::new(bin())
+        .env("PATH", &dir)
+        .env_remove("PACBOLT_ELEVATED")
+        .env_remove("PACBOLT_NO_AUTO_SUDO")
+        .args(["mirrors", "--apply", "--top", "0"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "error: --top must be >= 1\n"
+    );
+    assert!(
+        !called.exists(),
+        "sudo must not be invoked on invalid --top"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

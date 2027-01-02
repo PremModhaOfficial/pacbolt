@@ -156,6 +156,51 @@ pub fn extract_safe_url_file_name(raw: &str) -> Option<String> {
     Some(fname)
 }
 
+fn package_in_dir(dir: &str, file_name: &str, expected_size: i64) -> Option<String> {
+    if dir.is_empty() {
+        return None;
+    }
+    let path = join_paths(&[dir, file_name]);
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if meta.is_file() {
+            let size = meta.len() as i64;
+            if expected_size <= 0 || size == expected_size {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+fn sig_exists_non_empty(package_path: &str) -> bool {
+    match fs::metadata(format!("{}.sig", package_path)) {
+        Ok(meta) => meta.is_file() && meta.len() > 0,
+        Err(_) => false,
+    }
+}
+
+fn cached_package_available(
+    cache_dir: &str,
+    extra_dirs: &[String],
+    file_name: &str,
+    expected_size: i64,
+    download_sig: bool,
+) -> bool {
+    if let Some(path) = package_in_dir(cache_dir, file_name, expected_size) {
+        if !download_sig || sig_exists_non_empty(&path) {
+            return true;
+        }
+        // The downloader would queue a SigJob for a target-cache package missing its .sig.
+        return false;
+    }
+    for dir in extra_dirs {
+        if package_in_dir(dir, file_name, expected_size).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn parse_upgrade_plan(
     output: &str,
     pc: &PacmanConfig,
@@ -163,6 +208,7 @@ pub fn parse_upgrade_plan(
     arch: &str,
     max_mirrors: i64,
     download_sig: bool,
+    cache_dir: &str,
 ) -> Plan {
     let mut parsed_inc: HashMap<String, Vec<String>> = HashMap::new();
     let mut load_include = |pattern: &str| -> Vec<String> {
@@ -209,6 +255,14 @@ pub fn parse_upgrade_plan(
         repo_mirrors.insert(r.name.clone(), list);
     }
 
+    let mut extra_cache_dirs: Vec<String> = Vec::new();
+    for d in std::iter::once(pc.cache_dir.as_str()).chain(pc.cache_dirs.iter().map(String::as_str))
+    {
+        if !d.is_empty() && d != cache_dir && !extra_cache_dirs.iter().any(|x| x == d) {
+            extra_cache_dirs.push(d.to_string());
+        }
+    }
+
     let mut plan = Plan::default();
     for raw_line in output.split('\n') {
         let line = raw_line.trim();
@@ -225,6 +279,16 @@ pub fn parse_upgrade_plan(
                 continue;
             }
             if let Some(fname) = extract_safe_url_file_name(&primary) {
+                if cached_package_available(
+                    cache_dir,
+                    &extra_cache_dirs,
+                    &fname,
+                    size,
+                    download_sig,
+                ) {
+                    plan.cached_count += 1;
+                    continue;
+                }
                 let custom_repo = if !config::is_official_repo(&repo) {
                     Some(repo.clone())
                 } else {
@@ -248,6 +312,10 @@ pub fn parse_upgrade_plan(
             continue;
         }
         if let Some(fname) = extract_safe_url_file_name(line) {
+            if cached_package_available(cache_dir, &extra_cache_dirs, &fname, 0, download_sig) {
+                plan.cached_count += 1;
+                continue;
+            }
             plan.tasks.push(Task {
                 repo: String::new(),
                 custom_repo: None,
@@ -1357,6 +1425,23 @@ fn run_inner(
         }
 
         let arch = detect_arch();
+        let (cache_dir, using_custom_cache) = match resolve_pkg_cache_dir(&opts.cache_dir, &pc) {
+            Ok(v) => v,
+            Err(e) => {
+                if !opts.dry_run {
+                    return Err(e);
+                }
+                ui.push_log("plan", &format!("cache dir resolution fallback: {}", e));
+                ui.info(
+                    "plan",
+                    &format!(
+                        "==> [pacman] Warning: {}; inspecting configured cache dirs only",
+                        e
+                    ),
+                );
+                (pc.cache_dir.clone(), false)
+            }
+        };
         let plan = parse_upgrade_plan(
             &String::from_utf8_lossy(&plan_out.stdout),
             &pc,
@@ -1364,6 +1449,7 @@ fn run_inner(
             &arch,
             opts.max_mirrors,
             opts.download_sig,
+            &cache_dir,
         );
         let has_official_upgrades = !plan.tasks.is_empty() || plan.cached_count > 0;
         let total_size: i64 = plan.tasks.iter().map(|t| t.expected_size).sum();
@@ -1408,8 +1494,8 @@ fn run_inner(
                 run_pacman_install_attributed(
                     cancel,
                     &pc,
-                    "",
-                    false,
+                    &cache_dir,
+                    using_custom_cache,
                     "[pacman] Running atomic: sudo pacman -Syu --needed",
                     "atomic install complete",
                     ui,
@@ -1439,7 +1525,6 @@ fn run_inner(
                     );
                 }
             } else {
-                let (cache_dir, using_custom_cache) = resolve_pkg_cache_dir(&opts.cache_dir, &pc)?;
                 let extra_caches = if using_custom_cache {
                     pc.cache_dirs.clone()
                 } else {
@@ -1767,7 +1852,7 @@ mod tests {
             "core|evil|1.0-1|10|https://m1.example/..",
         ]
         .join("\n");
-        let plan = parse_upgrade_plan(&out, &pc, &default_mirrors, "x86_64", 10, true);
+        let plan = parse_upgrade_plan(&out, &pc, &default_mirrors, "x86_64", 10, true, "");
         assert_eq!(plan.cached_count, 1);
         assert_eq!(plan.tasks.len(), 1);
         assert_eq!(plan.tasks[0].file_name, "wb-app-1.2.3-1-x86_64.pkg.tar.zst");
@@ -1808,6 +1893,104 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_plan_uses_resolved_cache_dir_and_skips_all_cached_downloads() {
+        let dir = crate::testutil::temp_dir("update-plan-cache");
+        let file_name = "alpha-1.0-1-x86_64.pkg.tar.zst";
+        fs::write(dir.join(file_name), vec![0u8; 1024]).unwrap();
+        fs::write(dir.join(format!("{}.sig", file_name)), b"sig").unwrap();
+        let pc = PacmanConfig::default();
+        let default_mirrors = vec!["https://m1.example/$repo/os/$arch".to_string()];
+        let out = format!(
+            "core|alpha|1.0-1|1024|https://m1.example/core/os/x86_64/{}",
+            file_name
+        );
+        let cache_dir = dir.to_str().unwrap();
+        let plan = parse_upgrade_plan(&out, &pc, &default_mirrors, "x86_64", 10, true, cache_dir);
+        assert_eq!(plan.cached_count, 1);
+        assert!(plan.tasks.is_empty());
+
+        let mismatch = format!(
+            "core|alpha|1.0-1|999|https://m1.example/core/os/x86_64/{}",
+            file_name
+        );
+        let plan = parse_upgrade_plan(
+            &mismatch,
+            &pc,
+            &default_mirrors,
+            "x86_64",
+            10,
+            true,
+            cache_dir,
+        );
+        assert_eq!(plan.cached_count, 0);
+        assert_eq!(plan.tasks.len(), 1);
+
+        let other = dir.join("other-empty");
+        let plan = parse_upgrade_plan(
+            &out,
+            &pc,
+            &default_mirrors,
+            "x86_64",
+            10,
+            true,
+            other.to_str().unwrap(),
+        );
+        assert_eq!(plan.cached_count, 0);
+        assert_eq!(plan.tasks.len(), 1);
+
+        let configured_pc = PacmanConfig {
+            cache_dir: cache_dir.to_string(),
+            cache_dirs: vec![cache_dir.to_string()],
+            ..Default::default()
+        };
+        let plan = parse_upgrade_plan(
+            &out,
+            &configured_pc,
+            &default_mirrors,
+            "x86_64",
+            10,
+            true,
+            "",
+        );
+        assert_eq!(plan.cached_count, 1);
+        assert!(plan.tasks.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upgrade_plan_requires_nonempty_sig_for_target_cached_package_when_download_sig() {
+        let dir = crate::testutil::temp_dir("update-plan-cache-sig");
+        let file_name = "beta-1.0-1-x86_64.pkg.tar.zst";
+        fs::write(dir.join(file_name), vec![0u8; 2048]).unwrap();
+        let pc = PacmanConfig::default();
+        let default_mirrors = vec!["https://m1.example/$repo/os/$arch".to_string()];
+        let out = format!(
+            "core|beta|1.0-1|2048|https://m1.example/core/os/x86_64/{}",
+            file_name
+        );
+        let cache_dir = dir.to_str().unwrap();
+        let plan = parse_upgrade_plan(&out, &pc, &default_mirrors, "x86_64", 10, true, cache_dir);
+        assert_eq!(plan.cached_count, 0);
+        assert_eq!(plan.tasks.len(), 1);
+
+        let plan = parse_upgrade_plan(&out, &pc, &default_mirrors, "x86_64", 10, false, cache_dir);
+        assert_eq!(plan.cached_count, 1);
+        assert!(plan.tasks.is_empty());
+
+        let sig_path = dir.join(format!("{}.sig", file_name));
+        fs::write(&sig_path, b"").unwrap();
+        let plan = parse_upgrade_plan(&out, &pc, &default_mirrors, "x86_64", 10, true, cache_dir);
+        assert_eq!(plan.cached_count, 0);
+        assert_eq!(plan.tasks.len(), 1);
+
+        fs::write(&sig_path, b"nonempty").unwrap();
+        let plan = parse_upgrade_plan(&out, &pc, &default_mirrors, "x86_64", 10, true, cache_dir);
+        assert_eq!(plan.cached_count, 1);
+        assert!(plan.tasks.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn upgrade_plan_multiple_lines_and_warnings() {
         let pc = PacmanConfig {
             repos: vec![Repo {
@@ -1829,7 +2012,7 @@ mod tests {
             "https://direct.example/gamma-3.0-1-x86_64.pkg.tar.zst",
         ]
         .join("\n");
-        let plan = parse_upgrade_plan(&out, &pc, &default_mirrors, "x86_64", 1, true);
+        let plan = parse_upgrade_plan(&out, &pc, &default_mirrors, "x86_64", 1, true, "");
         assert_eq!(plan.cached_count, 1);
         assert_eq!(plan.tasks.len(), 2);
         assert_eq!(plan.tasks[0].file_name, "alpha-1.0-1-x86_64.pkg.tar.zst");
@@ -1859,7 +2042,7 @@ mod tests {
             "core|neg|1|-5|ftp://x.example/pkg.tar.zst",
         ]
         .join("\n");
-        let plan = parse_upgrade_plan(&out, &pc, &[], "x86_64", 10, false);
+        let plan = parse_upgrade_plan(&out, &pc, &[], "x86_64", 10, false, "");
         assert_eq!(plan.tasks.len(), 1);
         assert_eq!(plan.tasks[0].repo, "unknownrepo");
         assert_eq!(plan.tasks[0].expected_size, 0);
@@ -1964,7 +2147,7 @@ mod tests {
         };
         let default_mirrors = vec!["https://fallback.example/$repo/os/$arch".to_string()];
         let out = "core|alpha|1.0-1|1048576|https://resolved.example/core/os/x86_64/alpha-1.0-1-x86_64.pkg.tar.zst";
-        let plan = parse_upgrade_plan(out, &pc, &default_mirrors, "x86_64", 10, true);
+        let plan = parse_upgrade_plan(out, &pc, &default_mirrors, "x86_64", 10, true, "");
         assert_eq!(plan.tasks.len(), 1);
         assert_eq!(
             plan.tasks[0].mirrors,
