@@ -12,7 +12,8 @@ use crate::aur;
 use crate::config::{self, PacmanConfig};
 use crate::downloader::{self, BatchResult, Task};
 use crate::metrics::{self, HookMetric, MirrorMetric, PacmanLogCursor, RunRecord};
-use crate::tui::{self, Accent, LiveMirror, NodeStatus, UpdateUi};
+use crate::tui::{self, Accent, LiveMirror, NodeStatus, UiConfig, UpdateUi};
+use crate::ui_proto::UiMode;
 use crate::util::{
     clean_path, create_dir_all_mode, create_temp_file, detect_arch, euid, exit_status_message,
     glob_expand, io_err_string, join_paths, mkdir_temp, num_cpus, round_100ms_string,
@@ -38,6 +39,8 @@ pub struct Options {
     pub plain: bool,
     pub renderer: crate::gfx::RendererMode,
     pub metrics_json: String,
+    pub ui_mode: UiMode,
+    pub ui_record: Option<std::path::PathBuf>,
 }
 
 impl Default for Options {
@@ -60,6 +63,8 @@ impl Default for Options {
             plain: false,
             renderer: crate::gfx::RendererMode::Auto,
             metrics_json: String::new(),
+            ui_mode: UiMode::Builtin,
+            ui_record: None,
         }
     }
 }
@@ -732,11 +737,21 @@ pub fn is_dir_writable(dir: &str) -> bool {
     }
 }
 
+fn stderr_stdio() -> Stdio {
+    use std::os::unix::io::FromRawFd;
+    let fd = unsafe { libc::dup(libc::STDERR_FILENO) };
+    if fd < 0 {
+        return Stdio::inherit();
+    }
+    Stdio::from(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
 fn run_pacman_install(
     cancel: &Cancel,
     pc: &PacmanConfig,
     staging_cache: &str,
     using_custom_cache: bool,
+    ui: &Arc<UpdateUi>,
 ) -> Result<(), String> {
     if cancel.is_cancelled() {
         return Err("context canceled".to_string());
@@ -751,11 +766,18 @@ fn run_pacman_install(
         args.push("--cachedir".to_string());
         args.push(staging_cache.to_string());
     }
+    let stdout_stdio = || {
+        if ui.is_ndjson() {
+            stderr_stdio()
+        } else {
+            Stdio::inherit()
+        }
+    };
     let status = if euid() == 0 {
         Command::new("pacman")
             .args(&args)
             .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
+            .stdout(stdout_stdio())
             .stderr(Stdio::inherit())
             .status()
             .map_err(|e| format!("pacman install failed: {}", e))?
@@ -764,7 +786,7 @@ fn run_pacman_install(
             .arg("pacman")
             .args(&args)
             .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
+            .stdout(stdout_stdio())
             .stderr(Stdio::inherit())
             .status()
             .map_err(|e| format!("pacman install failed: {}", e))?
@@ -778,15 +800,25 @@ fn run_pacman_install(
     Ok(())
 }
 
-fn run_aur_helper(cancel: &Cancel) -> Result<(), String> {
+fn run_aur_helper(cancel: &Cancel, ui: Option<&Arc<UpdateUi>>) -> Result<(), String> {
     let _ = cancel;
     for helper in ["paru", "yay"] {
         if let Some(path) = which(helper) {
-            println!("==> [AUR] Running upgrade with {}...", helper);
+            let msg = format!("==> [AUR] Running upgrade with {}...", helper);
+            if let Some(u) = ui {
+                u.info("aur-helper", &msg);
+            } else {
+                println!("{}", msg);
+            }
+            let stdout = if ui.map(|u| u.is_ndjson()).unwrap_or(false) {
+                stderr_stdio()
+            } else {
+                Stdio::inherit()
+            };
             let status = Command::new(&path)
                 .arg("-Sua")
                 .stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
+                .stdout(stdout)
                 .stderr(Stdio::inherit())
                 .status()
                 .map_err(|e| e.to_string())?;
@@ -796,7 +828,12 @@ fn run_aur_helper(cancel: &Cancel) -> Result<(), String> {
             return Ok(());
         }
     }
-    println!("==> [AUR] No AUR helper (paru/yay) found.");
+    let msg = "==> [AUR] No AUR helper (paru/yay) found.";
+    if let Some(u) = ui {
+        u.info("aur-helper", msg);
+    } else {
+        println!("{}", msg);
+    }
     Ok(())
 }
 
@@ -809,7 +846,27 @@ fn run_aur_phase(
     telem: &mut RunTelemetry,
 ) -> Result<aur::BuildResult, String> {
     if opts.aur_helper {
-        run_aur_helper(cancel)?;
+        let banner = "[AUR] Running upgrade with AUR helper...";
+        if let Some(ref u) = ui {
+            u.start_node("aur-helper", "delegating to paru/yay...");
+            u.suspend(banner);
+        } else {
+            println!("==> {}", banner);
+        }
+        let res = run_aur_helper(cancel, ui.as_ref());
+        if let Some(ref u) = ui {
+            u.resume();
+            match &res {
+                Ok(()) => {
+                    u.finish_node("aur-helper", NodeStatus::Done, "AUR helper complete");
+                }
+                Err(e) => {
+                    u.push_log("aur-helper", e);
+                    u.finish_node("aur-helper", NodeStatus::Failed, e);
+                }
+            }
+        }
+        res?;
         return Ok(aur::BuildResult::default());
     }
     let log_file = match pc {
@@ -1040,7 +1097,7 @@ fn run_pacman_install_attributed(
         println!("==> {}", banner);
         let _ = std::io::stdout().flush();
     }
-    let syu_res = run_pacman_install(cancel, pc, cache_dir, using_custom_cache);
+    let syu_res = run_pacman_install(cancel, pc, cache_dir, using_custom_cache, ui);
     let syu_end_unix = metrics::now_unix_secs() as i64;
     let syu_end_ms = ui.elapsed_ms().max(syu_start_ms);
     ui.resume();
@@ -1164,7 +1221,16 @@ pub fn run(cancel: &Cancel, opts: Options) -> Result<(), String> {
     } else {
         "pacbolt update"
     };
-    let ui = UpdateUi::start_titled_with_renderer(cancel, interactive_tui, title, opts.renderer);
+    let ui = UpdateUi::start_with_config(
+        cancel,
+        interactive_tui,
+        title,
+        UiConfig {
+            renderer: opts.renderer,
+            ui_mode: opts.ui_mode.clone(),
+            record_path: opts.ui_record.clone(),
+        },
+    )?;
     let mut telem = RunTelemetry::default();
     let result = run_inner(cancel, &aur_cancel, &opts, &handle_slot, &ui, &mut telem);
     if result.is_err() {
@@ -1617,12 +1683,15 @@ fn run_inner(
             );
             if opts.dry_run {
                 for t in &plan.tasks {
-                    println!(
-                        "  [{}] {} ({:.2} MiB, {} mirrors)",
-                        t.repo,
-                        t.file_name,
-                        t.expected_size as f64 / (1024.0 * 1024.0),
-                        t.mirrors.len()
+                    ui.info(
+                        "fetch",
+                        &format!(
+                            "  [{}] {} ({:.2} MiB, {} mirrors)",
+                            t.repo,
+                            t.file_name,
+                            t.expected_size as f64 / (1024.0 * 1024.0),
+                            t.mirrors.len()
+                        ),
                     );
                 }
             } else {
@@ -2146,7 +2215,7 @@ fn run_inner(
         }
         ui.start_node("aur-helper", "delegating to paru/yay...");
         ui.suspend("[AUR] Running upgrade with AUR helper...");
-        let res = run_aur_helper(cancel);
+        let res = run_aur_helper(cancel, Some(ui));
         ui.resume();
         match res {
             Ok(()) => {
@@ -2173,10 +2242,13 @@ fn run_inner(
         return Err(format!("AUR check failed: {}", e));
     }
     if opts.dry_run {
-        println!(
-            "==> [AUR] Checked {} foreign packages: {} outdated",
-            ap.foreign,
-            ap.outdated.len()
+        ui.info(
+            "aur-check",
+            &format!(
+                "==> [AUR] Checked {} foreign packages: {} outdated",
+                ap.foreign,
+                ap.outdated.len()
+            ),
         );
         for p in &ap.outdated {
             let tag = if p.is_bin {
@@ -2186,9 +2258,12 @@ fn run_inner(
             } else {
                 "src"
             };
-            println!(
-                "  {:<28} {:<18} -> {:<18} [{}]",
-                p.name, p.installed_version, p.aur_version, tag
+            ui.info(
+                "aur-check",
+                &format!(
+                    "  {:<28} {:<18} -> {:<18} [{}]",
+                    p.name, p.installed_version, p.aur_version, tag
+                ),
             );
         }
         return Ok(());

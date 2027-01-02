@@ -1,0 +1,977 @@
+#!/usr/bin/python3 -I
+"""pacbolt Mission Control reference external UI skin.
+
+Zero-dependency (Python stdlib only) reference skin for the pacbolt pluggable
+headless UI protocol (PACBOLT_UI_SOCK + NDJSON over AF_UNIX).
+"""
+import collections
+import errno
+import json
+import os
+import select
+import shutil
+import signal
+import socket
+import sys
+import termios
+import time
+import re
+import tty
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?")
+_DCS_APC_RE = re.compile(r"\x1b[P_^][^\x1b]*(?:\x1b\\)?")
+_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_ESC_RE = re.compile(r"\x1b[@-Z\\-_]?")
+MAX_LINE_BYTES = 65536
+MAX_NODES = 2048
+
+
+def clean_text(value):
+    text = str(value)
+    for pat in (_OSC_RE, _DCS_APC_RE, _CSI_RE, _ESC_RE):
+        text = pat.sub("", text)
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if code < 32 or 0x7F <= code <= 0x9F:
+            continue
+        out.append(ch)
+    return "".join(out)
+
+
+def visible_len(text):
+    return len(ANSI_RE.sub("", text))
+
+
+def clip_ansi(text, width):
+    out = []
+    used = 0
+    i = 0
+    while i < len(text) and used < width:
+        if text[i] == "\x1b":
+            m = ANSI_RE.match(text, i)
+            if m:
+                out.append(m.group(0))
+                i = m.end()
+                continue
+        out.append(text[i])
+        used += 1
+        i += 1
+    return "".join(out)
+
+
+def fit_ansi(text, width):
+    vis = visible_len(text)
+    if vis >= width:
+        return clip_ansi(text, width)
+    return text + " " * (width - vis)
+
+RESIZED = False
+TERMINATE = False
+
+
+def on_winch(_signum, _frame):
+    global RESIZED
+    RESIZED = True
+
+
+def on_term(_signum, _frame):
+    global TERMINATE
+    TERMINATE = True
+
+
+class Terminal:
+    def __init__(self):
+        self.tty = sys.stdin.isatty() and sys.stdout.isatty()
+        self.fd = sys.stdin.fileno() if self.tty else None
+        self.orig = None
+        if self.tty:
+            try:
+                self.orig = termios.tcgetattr(self.fd)
+            except (termios.error, OSError):
+                self.tty = False
+                self.fd = None
+                self.orig = None
+        self.active = False
+
+    def enter(self):
+        if not self.tty or self.active:
+            return
+        try:
+            self.active = True
+            sys.stdout.write("\x1b[?1049h\x1b[?25l")
+            sys.stdout.flush()
+            tty.setraw(self.fd)
+        except (OSError, termios.error):
+            self.leave()
+
+    def leave(self):
+        if not self.tty or not self.active:
+            return
+        try:
+            termios.tcsetattr(self.fd, termios.TCSADRAIN, self.orig)
+        except (termios.error, OSError):
+            pass
+        try:
+            sys.stdout.write("\x1b[?2026l\x1b[?25h\x1b[?1049l")
+            sys.stdout.flush()
+        except OSError:
+            pass
+        self.active = False
+
+
+def fit(text, width):
+    if width <= 0:
+        return ""
+    if len(text) <= width:
+        return text + " " * (width - len(text))
+    if width == 1:
+        return text[:1]
+    return text[: width - 1] + "…"
+
+
+def fmt_bytes(n):
+    n = float(max(0, n))
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if n < 1024.0 or unit == "TiB":
+            return f"{n:.1f} {unit}"
+        n /= 1024.0
+    return f"{n:.1f} TiB"
+
+
+def fmt_rate(bps):
+    bps = float(max(0, bps))
+    if bps >= 1024.0 * 1024.0:
+        return f"{bps / (1024.0 * 1024.0):.2f} MiB/s"
+    if bps >= 1024.0:
+        return f"{bps / 1024.0:.1f} KiB/s"
+    return f"{bps:.0f} B/s"
+
+
+def fmt_met(elapsed_s):
+    if elapsed_s < 0:
+        elapsed_s = 0.0
+    mins = int(elapsed_s // 60)
+    secs = elapsed_s - mins * 60
+    return f"{mins:02d}:{secs:04.1f}"
+
+
+def safe_int(value, default=0):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def safe_float(value, default=0.0):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def status_glyph(status):
+    return {
+        "done": "✓",
+        "failed": "✗",
+        "warn": "!",
+        "running": "◉",
+        "queued": "○",
+    }.get(status, "•")
+
+
+def accent_color(accent, text):
+    code = {
+        "cyan": "36",
+        "green": "32",
+        "orange": "38;5;215",
+        "amber": "33",
+        "magenta": "35",
+        "red": "31",
+    }.get(accent, "36")
+    return f"\x1b[{code}m{text}\x1b[0m"
+
+
+def dim(text):
+    return f"\x1b[2m{text}\x1b[0m"
+
+
+def bold(text):
+    return f"\x1b[1m{text}\x1b[0m"
+
+
+def send_cmd(sock, obj):
+    try:
+        sock.sendall((json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8"))
+    except OSError:
+        pass
+
+
+def terminal_size():
+    size = shutil.get_terminal_size((100, 30))
+    return max(40, size.columns), max(12, size.lines)
+
+
+def node_depth(nodes, node):
+    depth = 0
+    parent = node.get("parent_id")
+    guard = 0
+    while parent and guard < 64:
+        depth += 1
+        guard += 1
+        parent = nodes.get(parent, {}).get("parent_id")
+    return depth
+
+
+def visible_nodes(state):
+    nodes = state["nodes"]
+    collapsed = state["collapsed"]
+    out = []
+    for nid in state["node_order"]:
+        node = nodes.get(nid)
+        if not node:
+            continue
+        parent = node.get("parent_id")
+        hidden = False
+        guard = 0
+        while parent and guard < 64:
+            if parent in collapsed:
+                hidden = True
+                break
+            parent = nodes.get(parent, {}).get("parent_id")
+            guard += 1
+        if not hidden:
+            out.append(node)
+    return out
+
+
+def handle_event(ev, state):
+    if not isinstance(ev, dict):
+        return
+    etype = ev.get("type")
+    nodes = state["nodes"]
+    order = state["node_order"]
+    if etype == "hello":
+        proto = ev.get("proto")
+        if proto is not None and proto != 1:
+            state["proto_warn"] = f"PROTO {clean_text(proto)}!=1"
+            try:
+                sys.stderr.write(
+                    f"mission-control: warning: protocol version {clean_text(proto)} (expected 1); continuing\n"
+                )
+                sys.stderr.flush()
+            except (BrokenPipeError, OSError):
+                pass
+        hello = dict(ev)
+        hello["title"] = clean_text(ev.get("title", ""))
+        hello["app"] = clean_text(ev.get("app", ""))
+        hello["version"] = clean_text(ev.get("version", ""))
+        state["hello"] = hello
+        return
+    if etype == "node_add":
+        nid = str(ev.get("id", ""))
+        if not nid:
+            return
+        node = nodes.get(nid)
+        if node is None:
+            if len(nodes) >= MAX_NODES:
+                return
+            node = {
+                "id": nid,
+                "parent_id": ev.get("parent_id"),
+                "tag": clean_text(ev.get("tag", "")),
+                "label": clean_text(ev.get("label", "")),
+                "accent": clean_text(ev.get("accent", "cyan")),
+                "status": clean_text(ev.get("status", "queued")),
+                "detail": clean_text(ev.get("detail", "")),
+                "speed_bps": None,
+            }
+            nodes[nid] = node
+            after = ev.get("after_id")
+            if after and after in order:
+                idx = order.index(after) + 1
+                while idx < len(order) and (
+                    order[idx].startswith("alpm:") or order[idx].startswith("hook:")
+                ):
+                    idx += 1
+                order.insert(idx, nid)
+            else:
+                order.append(nid)
+        else:
+            if ev.get("parent_id") is not None:
+                node["parent_id"] = ev.get("parent_id")
+            for key in ("tag", "label", "accent", "status"):
+                val = ev.get(key)
+                if val:
+                    node[key] = clean_text(val)
+            if ev.get("detail"):
+                node["detail"] = clean_text(ev.get("detail"))
+        return
+    if etype == "node_start":
+        nid = str(ev.get("id", ""))
+        node = nodes.get(nid)
+        if node is None:
+            if len(nodes) >= MAX_NODES:
+                return
+            node = {
+                "id": nid,
+                "parent_id": None,
+                "tag": "",
+                "label": clean_text(nid),
+                "accent": "cyan",
+                "status": "running",
+                "detail": "",
+                "speed_bps": None,
+            }
+            nodes[nid] = node
+            order.append(nid)
+        node["status"] = "running"
+        detail = ev.get("detail")
+        if detail:
+            node["detail"] = clean_text(detail)
+        return
+    if etype == "node_update":
+        node = nodes.get(str(ev.get("id", "")))
+        if not node:
+            return
+        detail = ev.get("detail")
+        if detail is not None:
+            node["detail"] = clean_text(detail)
+        accent = ev.get("accent")
+        if accent:
+            node["accent"] = clean_text(accent)
+        if "speed_bps" in ev and ev.get("speed_bps") is not None:
+            try:
+                node["speed_bps"] = int(ev.get("speed_bps"))
+            except (TypeError, ValueError):
+                pass
+        return
+    if etype == "node_finish":
+        nid = str(ev.get("id", ""))
+        node = nodes.get(nid)
+        if node is None:
+            if len(nodes) >= MAX_NODES:
+                return
+            node = {
+                "id": nid,
+                "parent_id": None,
+                "tag": "",
+                "label": clean_text(nid),
+                "accent": "cyan",
+                "status": "done",
+                "detail": "",
+                "speed_bps": None,
+            }
+            nodes[nid] = node
+            order.append(nid)
+        node["status"] = clean_text(ev.get("status", "done"))
+        detail = ev.get("detail")
+        if detail:
+            node["detail"] = clean_text(detail)
+        return
+    if etype == "node_collapse":
+        nid = str(ev.get("id", ""))
+        if ev.get("collapsed"):
+            if nid in state["nodes"]:
+                state["collapsed"].add(nid)
+        else:
+            state["collapsed"].discard(nid)
+        return
+    if etype == "telemetry":
+        tel = state["telemetry"]
+        for key in (
+            "total_pkgs",
+            "done_pkgs",
+            "cached_pkgs",
+            "bytes_done",
+            "bytes_total",
+            "speed_bps",
+            "active_conns",
+            "fetch_active",
+            "aur_outdated",
+            "active_workers",
+            "aur_done",
+            "aur_total",
+            "aur_layer_cur",
+            "aur_layer_total",
+            "aur_failed",
+            "aur_skipped",
+        ):
+            if key in ev:
+                tel[key] = ev.get(key)
+        if "ledger_note" in ev:
+            note = ev.get("ledger_note")
+            tel["ledger_note"] = clean_text(note) if note is not None else None
+        if "mirrors" in ev and isinstance(ev["mirrors"], list):
+            mirrors = []
+            for m in ev["mirrors"][:64]:
+                if not isinstance(m, dict):
+                    continue
+                mm = dict(m)
+                mm["host"] = clean_text(m.get("host", ""))
+                mm["status"] = clean_text(m.get("status", ""))
+                mirrors.append(mm)
+            state["mirrors"] = mirrors
+        return
+    if etype == "log":
+        line = clean_text(ev.get("line", ""))
+        if line:
+            state["logs"].append((clean_text(ev.get("id", "")), line))
+        return
+
+
+def process_line(raw, state, term, sock):
+    try:
+        ev = json.loads(raw.decode("utf-8", "replace"))
+    except Exception:
+        return None
+    etype = ev.get("type") if isinstance(ev, dict) else None
+    if etype == "suspend":
+        handle_event(ev, state)
+        if term.tty and term.active:
+            term.leave()
+        banner = clean_text(ev.get("banner", ""))
+        if banner:
+            try:
+                sys.stdout.write(f"==> {banner}\n")
+                sys.stdout.flush()
+            except (BrokenPipeError, OSError):
+                pass
+        state["suspended"] = True
+        send_cmd(sock, {"type": "suspended"})
+        return "suspend"
+    if etype == "resume":
+        handle_event(ev, state)
+        state["suspended"] = False
+        if term.tty:
+            term.enter()
+        return "resume"
+    if etype == "finish":
+        handle_event(ev, state)
+        clean_finish = dict(ev)
+        clean_finish["kind"] = clean_text(ev.get("kind", "complete"))
+        clean_finish["headline"] = clean_text(ev.get("headline", "Mission complete"))
+        raw_lines = ev.get("lines", [])
+        clean_finish["lines"] = (
+            [clean_text(x) for x in raw_lines] if isinstance(raw_lines, list) else []
+        )
+        state["finish"] = clean_finish
+        return "finish"
+    handle_event(ev, state)
+    if etype == "hello":
+        state["started"] = time.monotonic()
+    return None
+
+
+def pump(sock, buf, state, term):
+    try:
+        data = sock.recv(65536)
+    except (socket.timeout, BlockingIOError, InterruptedError):
+        return buf, None
+    except OSError:
+        return buf, "eof"
+    if not data:
+        return buf, "eof"
+    buf += data
+    action = None
+    while True:
+        nl = buf.find(b"\n")
+        if nl == -1:
+            if state.get("discard_line"):
+                buf = b""
+            elif len(buf) > MAX_LINE_BYTES:
+                buf = b""
+                state["discard_line"] = True
+            break
+        raw = buf[:nl]
+        buf = buf[nl + 1 :]
+        if state.get("discard_line"):
+            state["discard_line"] = False
+            continue
+        if len(raw) > MAX_LINE_BYTES:
+            continue
+        raw = raw.strip()
+        if not raw:
+            continue
+        a = process_line(raw, state, term, sock)
+        if a == "finish":
+            action = "finish"
+            break
+    return buf, action
+
+
+def build_header(state, cols, elapsed, phase):
+    hello = state.get("hello") or {}
+    title = clean_text(hello.get("title", "pacbolt")) or "pacbolt"
+    met = fmt_met(elapsed)
+    warn = state.get("proto_warn")
+    phase_txt = f"{phase} · {warn}" if warn else phase
+    if cols >= 64:
+        inner = cols - 2
+        top = "╔" + "═" * inner + "╗"
+        bot = "╚" + "═" * inner + "╝"
+        l1_text = f" PACBOLT MISSION CONTROL · {title}"
+        line1 = "║" + fit(l1_text, inner - 18) + fit(f"MET T+{met} ", 18) + "║"
+        link = "● ONLINE" if phase == "ACTIVE" else f"● {phase}"
+        l2 = f" UPLINK {link}   LINK: AF_UNIX · PACBOLT_UI_SOCK   PHASE: {phase_txt}"
+        line2 = "║" + fit(l2, inner) + "║"
+        return [
+            bold(accent_color("cyan", top)),
+            bold(accent_color("cyan", line1)),
+            accent_color("cyan", line2),
+            accent_color("cyan", bot),
+        ]
+    link = "ONLINE" if phase == "ACTIVE" else phase
+    return [
+        bold(accent_color("cyan", fit(f"PACBOLT MISSION CONTROL · {title}", cols))),
+        accent_color("cyan", fit(f"UPLINK {link}  MET T+{met}  {warn or ''}", cols)),
+    ]
+
+
+def build_stage(state, cols):
+    nodes = state["nodes"]
+    top = [nodes[nid] for nid in state["node_order"] if nid in nodes and not nodes[nid].get("parent_id")]
+    if not top:
+        parts = ["○ SYNC", "○ FETCH", "○ SYU", "○ AUR"]
+    else:
+        parts = []
+        for n in top[:8]:
+            tag = clean_text(n.get("tag") or n.get("id") or "?")
+            glyph = status_glyph(clean_text(n.get("status", "queued")))
+            parts.append(accent_color(n.get("accent", "cyan"), f"{glyph} {tag}"))
+    line = " ━━━ ".join(parts)
+    return dim("LAUNCH SEQUENCE  ") + line
+
+
+def build_tasks(state, cols, budget):
+    out = [bold(fit("STAGE   TAG           TASK / DETAIL", cols - 26) + fit("STATUS", 12) + fit("DETAIL", 14))]
+    nodes = state["nodes"]
+    vis = visible_nodes(state)
+    if budget <= 1:
+        return out[: max(1, budget)]
+    max_rows = budget - 1
+    shown = vis
+    if len(shown) > max_rows:
+        running = [n for n in shown if n.get("status") == "running"]
+        others = [n for n in shown if n.get("status") != "running"]
+        shown = (running + others[::-1])[:max_rows]
+    for n in shown:
+        depth = node_depth(nodes, n)
+        indent = ("  " * min(depth, 4)) + ("└─ " if depth > 0 else "")
+        tag = fit(clean_text(n.get("tag") or "")[:10], 10)
+        label = clean_text(n.get("label") or n.get("id") or "")
+        detail = clean_text(n.get("detail") or "")
+        left = f"{indent}{label}"
+        if detail:
+            left += f" · {detail}"
+        elif n.get("speed_bps"):
+            left += f" · ↓ {fmt_rate(safe_int(n.get('speed_bps')))}"
+        max_left = max(8, cols - 10 - 24)
+        left = fit(left, max_left)
+        status = n.get("status", "queued")
+        glyph = status_glyph(status)
+        status_txt = fit(f"{glyph} {status}", 12)
+        right = fit(tag, 10) + " " + left
+        line = accent_color(n.get("accent", "cyan"), right) + " " + status_txt + fit(detail, 14)
+        out.append(fit_ansi(line, cols))
+    return out
+
+
+def progress_bar(done, total, width):
+    if total <= 0:
+        return "░" * width
+    ratio = max(0.0, min(1.0, float(done) / float(total)))
+    filled = int(round(ratio * width))
+    return "█" * filled + "░" * (width - filled)
+
+
+def build_telemetry(state, cols):
+    tel = state["telemetry"]
+    bar_w = max(8, min(32, cols - 46))
+    total = safe_int(tel.get("total_pkgs"))
+    done = safe_int(tel.get("done_pkgs"))
+    cached = safe_int(tel.get("cached_pkgs"))
+    bytes_done = safe_int(tel.get("bytes_done"))
+    bytes_total = safe_int(tel.get("bytes_total"))
+    speed = safe_int(tel.get("speed_bps"))
+    pct = (100.0 * done / total) if total > 0 else 0.0
+    downlink = progress_bar(bytes_done, bytes_total, bar_w)
+    lines = [
+        bold(dim("TELEMETRY / DOWNLINK")) + dim("  " + "─" * max(1, cols - 18)),
+        accent_color(
+            "green",
+            f" DOWNLINK {fmt_rate(speed):>12}  {downlink}  {fmt_bytes(bytes_done)} / {fmt_bytes(bytes_total)}",
+        ),
+        accent_color(
+            "cyan",
+            f" PACKAGES {done}/{total} ({pct:5.1f}%)  cached={cached}  conns={safe_int(tel.get('active_conns'))}"
+            + (f"  aur_outdated={safe_int(tel.get('aur_outdated'))}" if tel.get("aur_outdated") is not None else ""),
+        ),
+    ]
+    aur_total = tel.get("aur_total")
+    if aur_total is not None and safe_int(aur_total) > 0:
+        layer = ""
+        layer_total = safe_int(tel.get("aur_layer_total"))
+        if layer_total > 0:
+            layer = f" · L{safe_int(tel.get('aur_layer_cur'))}/{layer_total}"
+        lines.append(
+            accent_color(
+                "magenta",
+                f" AUR      {safe_int(tel.get('aur_done'))}/{safe_int(aur_total)} built{layer} · failed={safe_int(tel.get('aur_failed'))} · skipped={safe_int(tel.get('aur_skipped'))} · workers={safe_int(tel.get('active_workers'))}",
+            )
+        )
+    else:
+        lines.append(dim(f" AUR      workers={safe_int(tel.get('active_workers'))}"))
+    mirrors = state.get("mirrors") or []
+    if mirrors:
+        lines.append(dim(" MIRROR LOCK MATRIX"))
+        for m in mirrors[:3]:
+            host = clean_text(m.get("host", "?"))
+            active = bool(m.get("active", False))
+            glyph = "●" if active else "◌"
+            status = clean_text(m.get("status", "idle"))
+            sp = fmt_rate(safe_int(m.get("speed_bps")))
+            line = f"  {glyph} {fit(host, max(10, cols - 44))} {fit(status.upper(), 9)} {fit(sp, 12)} done={safe_int(m.get('done'))} fail={safe_int(m.get('failures'))}"
+            lines.append(accent_color("green" if active else "amber", fit(line, cols)))
+    else:
+        lines.append(dim(" MIRROR LOCK MATRIX  awaiting telemetry"))
+    note = tel.get("ledger_note")
+    if note:
+        lines.append(dim(fit(f" NOTE {clean_text(note)}", cols)))
+    return lines
+
+
+def build_comms(state, cols, count):
+    lines = [bold(dim("COMMS / LOG TAIL")) + dim("  " + "─" * max(1, cols - 17))]
+    logs = list(state["logs"])[-count:]
+    if not logs:
+        lines.append(dim("  [no downlink log lines yet]"))
+    for nid, text in logs:
+        clean_id = clean_text(nid)
+        prefix = f"[{clean_id}] " if clean_id else ""
+        lines.append(fit(accent_color("amber", f"  ▸ {prefix}") + clean_text(text), cols))
+    return lines
+
+
+def build_frame(state, cols, rows, elapsed):
+    if state.get("finish") is not None:
+        return build_finish_frame(state, cols, rows, elapsed)
+    phase = "CANCELLED" if state.get("cancel_sent") else "ACTIVE"
+    header = build_header(state, cols, elapsed, phase)
+    stage = [build_stage(state, cols)]
+    telemetry = build_telemetry(state, cols)
+    comms_n = 6 if rows >= 28 else (4 if rows >= 20 else 2)
+    comms = build_comms(state, cols, comms_n)
+    sep = dim("─" * min(cols, 120))
+    used = len(header) + 1 + len(stage) + 1 + 1 + len(telemetry) + 1 + len(comms) + 2
+    task_budget = max(1, rows - used)
+    tasks = build_tasks(state, cols, task_budget + 1)
+    lines = list(header) + [sep] + stage + [sep] + tasks + [sep] + telemetry + [sep] + comms
+    return lines[:rows]
+
+
+def build_finish_frame(state, cols, rows, elapsed):
+    ev = state.get("finish") or {}
+    kind = clean_text(ev.get("kind", "complete"))
+    exit_code = safe_int(ev.get("exit_code"))
+    failed = kind == "failed" or exit_code != 0
+    badge = "✗ FAILED" if failed else ("✓ UP TO DATE" if kind == "up_to_date" else "✓ COMPLETE")
+    color = "red" if failed else "green"
+    headline = clean_text(ev.get("headline", "Mission complete"))
+    lines = []
+    if cols >= 64:
+        inner = cols - 2
+        top = accent_color(color, "╔" + "═" * inner + "╗")
+        mid1 = accent_color(color, "║" + fit(f" MISSION CONTROL · {badge}", inner) + "║")
+        mid2 = accent_color(color, "║" + fit(f" {headline}", inner) + "║")
+        stat = (
+            f" exit={exit_code}  elapsed={safe_float(ev.get('elapsed_ms')) / 1000.0:.1f}s"
+            f"  peak downlink={safe_float(ev.get('peak_speed_mbs')):.2f} MiB/s"
+            f"  peak RSS={fmt_bytes(safe_int(ev.get('peak_rss_kib')) * 1024)}"
+        )
+        mid3 = accent_color(color, "║" + fit(stat, inner) + "║")
+        bot = accent_color(color, "╚" + "═" * inner + "╝")
+        lines.extend([top, mid1, mid2, mid3, bot])
+    else:
+        lines.extend(
+            [
+                bold(accent_color(color, fit(f"MISSION CONTROL {badge}", cols))),
+                bold(fit(f" {headline}", cols)),
+            ]
+        )
+    lines.append("")
+    raw_lines = ev.get("lines", [])
+    if isinstance(raw_lines, list):
+        for ln in raw_lines:
+            lines.append(fit(f"  {clean_text(ln)}", cols))
+    lines.append("")
+    met = fmt_met(elapsed)
+    lines.append(dim(f" MET T+{met} · telemetry locked · uplink holding"))
+    logs = list(state["logs"])[-4:]
+    if logs:
+        lines.append(dim(" COMMS TAIL"))
+        for nid, text in logs:
+            lines.append(
+                fit(dim(f"  ▸ [{clean_text(nid)}] ") + clean_text(text), cols)
+            )
+    prompt = bold(
+        accent_color(
+            "cyan", fit(" [ RELEASE HOLD ] PRESS ENTER / q / ESC / Ctrl-C ", cols)
+        )
+    )
+    if rows <= 1:
+        return [prompt]
+    while len(lines) < rows - 1:
+        lines.append("")
+    return lines[: rows - 1] + [prompt]
+
+
+def draw(term, state, elapsed):
+    cols, rows = terminal_size()
+    lines = build_frame(state, cols, rows, elapsed)
+    while len(lines) < rows:
+        lines.append("")
+    out_lines = [fit_ansi(line, cols) + "\x1b[K" for line in lines[:rows]]
+    body = "\r\n".join(out_lines) + "\x1b[0J"
+    try:
+        if term.tty:
+            sys.stdout.write("\x1b[?2026h\x1b[H" + body + "\x1b[?2026l")
+        else:
+            sys.stdout.write(body.replace("\r\n", "\n"))
+        sys.stdout.flush()
+    except (BrokenPipeError, OSError):
+        return
+
+
+def print_finish_plain(ev):
+    headline = clean_text(ev.get("headline", "Mission complete"))
+    kind = clean_text(ev.get("kind", "complete"))
+    lines = [f"==> [mission-control] {kind}: {headline}"]
+    raw_lines = ev.get("lines", [])
+    if isinstance(raw_lines, list):
+        for ln in raw_lines:
+            lines.append(f"    {clean_text(ln)}")
+    lines.append(
+        "    exit={} elapsed_ms={} peak_speed_mbs={} peak_rss_kib={}".format(
+            clean_text(ev.get("exit_code", 0)),
+            clean_text(ev.get("elapsed_ms", 0)),
+            clean_text(ev.get("peak_speed_mbs", 0)),
+            clean_text(ev.get("peak_rss_kib", 0)),
+        )
+    )
+    try:
+        sys.stdout.write("\n".join(lines) + "\n")
+        sys.stdout.flush()
+    except (BrokenPipeError, OSError):
+        pass
+
+
+def hold_loop(term, sock, state):
+    dirty = True
+    last_draw = 0.0
+    while True:
+        if TERMINATE:
+            send_cmd(sock, {"type": "exit_hold"})
+            return
+        now = time.monotonic()
+        if dirty or now - last_draw >= 0.2:
+            draw(term, state, now - state["started"])
+            last_draw = now
+            dirty = False
+        try:
+            r, _, _ = select.select([term.fd, sock], [], [], 0.1)
+        except InterruptedError:
+            continue
+        except OSError as exc:
+            if exc.errno == errno.EBADF:
+                send_cmd(sock, {"type": "exit_hold"})
+                break
+            continue
+        if term.fd in r:
+            try:
+                keys = os.read(term.fd, 32)
+            except OSError:
+                send_cmd(sock, {"type": "exit_hold"})
+                return
+            if not keys:
+                send_cmd(sock, {"type": "exit_hold"})
+                return
+            if any(k in (0x0D, 0x0A, 0x1B, 0x03, ord("q"), ord("Q")) for k in keys):
+                send_cmd(sock, {"type": "exit_hold"})
+                return
+            dirty = True
+        if sock in r:
+            try:
+                data = sock.recv(4096)
+            except OSError:
+                data = b""
+            if not data:
+                send_cmd(sock, {"type": "exit_hold"})
+                return
+
+
+def connect_socket():
+    path = os.environ.get("PACBOLT_UI_SOCK", "")
+    if not path:
+        try:
+            sys.stderr.write(
+                "mission-control: PACBOLT_UI_SOCK is not set; launch via `pacbolt update --ui <skin>` or `pacbolt ui demo --ui <skin>`\n"
+            )
+        except OSError:
+            pass
+        return None
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    last_err = None
+    for attempt in range(40):
+        try:
+            sock.connect(path)
+            return sock
+        except OSError as exc:
+            last_err = exc
+            if attempt == 39:
+                break
+            time.sleep(0.025)
+    try:
+        sock.close()
+    except OSError:
+        pass
+    try:
+        sys.stderr.write(
+            f"mission-control: cannot connect to PACBOLT_UI_SOCK {path!r}: {last_err}\n"
+        )
+    except OSError:
+        pass
+    return None
+
+
+def main():
+    global RESIZED
+    sock = connect_socket()
+    if sock is None:
+        return 2
+    term = Terminal()
+    state = {
+        "hello": None,
+        "nodes": {},
+        "node_order": [],
+        "collapsed": set(),
+        "telemetry": {
+            "total_pkgs": 0,
+            "done_pkgs": 0,
+            "cached_pkgs": 0,
+            "bytes_done": 0,
+            "bytes_total": 0,
+            "speed_bps": 0,
+            "active_conns": 0,
+            "fetch_active": None,
+            "aur_outdated": None,
+            "active_workers": None,
+            "aur_done": None,
+            "aur_total": None,
+            "aur_layer_cur": None,
+            "aur_layer_total": None,
+            "aur_failed": None,
+            "aur_skipped": None,
+            "ledger_note": None,
+        },
+        "mirrors": [],
+        "logs": collections.deque(maxlen=200),
+        "finish": None,
+        "suspended": False,
+        "cancel_sent": False,
+        "started": time.monotonic(),
+        "discard_line": False,
+        "proto_warn": None,
+    }
+    if hasattr(signal, "SIGWINCH"):
+        signal.signal(signal.SIGWINCH, on_winch)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, on_term)
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGINT, on_term)
+    buf = b""
+    try:
+        if term.tty:
+            term.enter()
+        sock.setblocking(False)
+        last_draw = 0.0
+        dirty = True
+        if not term.tty:
+            sock.setblocking(True)
+            sock.settimeout(0.2)
+            while not TERMINATE:
+                try:
+                    buf, action = pump(sock, buf, state, term)
+                except socket.timeout:
+                    action = None
+                if action == "eof":
+                    break
+                if action == "finish":
+                    ev = state.get("finish") or {}
+                    print_finish_plain(ev)
+                    send_cmd(sock, {"type": "exit_hold"})
+                    return 0
+        else:
+            while not TERMINATE:
+                if RESIZED:
+                    RESIZED = False
+                    dirty = True
+                now = time.monotonic()
+                running = not state["suspended"] and state["finish"] is None
+                if running and (dirty or now - last_draw >= 0.1):
+                    draw(term, state, now - state["started"])
+                    last_draw = now
+                    dirty = False
+                rlist = [sock]
+                if running and term.active:
+                    rlist.append(term.fd)
+                try:
+                    ready, _, _ = select.select(rlist, [], [], 0.1)
+                except InterruptedError:
+                    continue
+                except OSError as exc:
+                    if exc.errno == errno.EBADF:
+                        break
+                    continue
+                if sock in ready:
+                    try:
+                        buf, action = pump(sock, buf, state, term)
+                    except (BlockingIOError, InterruptedError):
+                        action = None
+                    if action == "eof":
+                        break
+                    if action == "finish":
+                        if not term.active:
+                            term.enter()
+                        hold_loop(term, sock, state)
+                        return 0
+                    dirty = True
+                if term.fd in ready and running and term.active:
+                    try:
+                        keys = os.read(term.fd, 32)
+                    except OSError:
+                        break
+                    if not keys:
+                        break
+                    if any(k in (0x03, ord("q"), ord("Q")) for k in keys):
+                        if not state["cancel_sent"]:
+                            state["cancel_sent"] = True
+                            send_cmd(sock, {"type": "cancel"})
+                        dirty = True
+        return 0
+    finally:
+        try:
+            term.leave()
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(0)

@@ -1,0 +1,4 @@
+name = "mission-control"
+version = "0.1.0"
+description = "Zero-dep NASA/Starship Mission Control external UI reference skin"
+command = "run"
